@@ -54,7 +54,7 @@ static NTSTATUS pnp_remove_device(PDEVICE_OBJECT DeviceObject) {
     device_extension* Vcb = DeviceObject->DeviceExtension;
     NTSTATUS Status;
 
-    if (DeviceObject->Vpb->Flags & VPB_MOUNTED) {
+    if (DeviceObject->Vpb && DeviceObject->Vpb->Flags & VPB_MOUNTED) {
         Status = FsRtlNotifyVolumeEvent(Vcb->root_file, FSRTL_VOLUME_DISMOUNT);
         if (!NT_SUCCESS(Status)) {
             WARN("FsRtlNotifyVolumeEvent returned %08lx\n", Status);
@@ -81,7 +81,7 @@ NTSTATUS pnp_surprise_removal(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
     UNUSED(Irp);
 
-    if (DeviceObject->Vpb->Flags & VPB_MOUNTED) {
+    if (DeviceObject->Vpb && DeviceObject->Vpb->Flags & VPB_MOUNTED) {
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
         if (Vcb->vde)

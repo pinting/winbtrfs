@@ -806,6 +806,7 @@ typedef struct _device_extension {
     LIST_ENTRY dirty_subvols;
     ERESOURCE dirty_subvols_lock;
     ERESOURCE chunk_lock;
+    PDEVICE_OBJECT mounted_on;
     HANDLE flush_thread_handle;
     KTIMER flush_thread_timer;
     KEVENT flush_thread_finished;

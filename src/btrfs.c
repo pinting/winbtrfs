@@ -2010,6 +2010,7 @@ static NTSTATUS close_file(_In_ PFILE_OBJECT FileObject, _In_ PIRP Irp) {
 
 void uninit(_In_ device_extension* Vcb) {
     uint64_t i;
+    PDEVICE_OBJECT mounted_on;
     KIRQL irql;
     NTSTATUS Status;
     LIST_ENTRY* le;
@@ -2218,7 +2219,24 @@ void uninit(_In_ device_extension* Vcb) {
     if (Vcb->devobj->AttachedDevice)
         IoDetachDevice(Vcb->devobj);
 
+    // The I/O manager frees a device's VPB when it deletes the device, but this one is still used by
+    // the device we were mounted on - unless it's been given a new one.
+
+    IoAcquireVpbSpinLock(&irql);
+
+    if (Vcb->Vpb->RealDevice->Vpb == Vcb->Vpb) {
+        Vcb->devobj->Vpb = NULL;
+        Vcb->Vpb->ReferenceCount--;
+    }
+
+    IoReleaseVpbSpinLock(irql);
+
+    mounted_on = Vcb->mounted_on;
+
     IoDeleteDevice(Vcb->devobj);
+
+    // release the reference that the I/O manager took when mounting
+    ObDereferenceObject(mounted_on);
 }
 
 static NTSTATUS delete_fileref_fcb(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject, _In_opt_ PIRP Irp, _In_ LIST_ENTRY* rollback) {
@@ -5060,6 +5078,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
         vde->mounted_device = NewDeviceObject;
 
     Vcb->devobj = NewDeviceObject;
+    Vcb->mounted_on = DeviceToMount;
 
     ExInitializeResourceLite(&Vcb->send_load_lock);
 
@@ -5114,8 +5133,18 @@ exit:
             }
         }
 
-        if (NewDeviceObject)
+        if (NewDeviceObject) {
+            if (NewDeviceObject->Vpb) { // not ours to be freed
+                IoAcquireVpbSpinLock(&irql);
+                NewDeviceObject->Vpb->Flags &= ~VPB_MOUNTED;
+                NewDeviceObject->Vpb->DeviceObject = NULL;
+                NewDeviceObject->Vpb->ReferenceCount--;
+                NewDeviceObject->Vpb = NULL;
+                IoReleaseVpbSpinLock(irql);
+            }
+
             IoDeleteDevice(NewDeviceObject);
+        }
     } else {
         ExAcquireResourceExclusiveLite(&global_loading_lock, true);
         InsertTailList(&VcbList, &Vcb->list_entry);
