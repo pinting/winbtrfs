@@ -2040,6 +2040,30 @@ static NTSTATUS close_file(_In_ PFILE_OBJECT FileObject, _In_ PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
+static void free_root_file(_In_ PFILE_OBJECT root_file) {
+    CACHE_UNINITIALIZE_EVENT event;
+    LARGE_INTEGER zero;
+
+    // The cache manager has its own reference to the file object, meaning that otherwise it - and
+    // the device it's been opened on - would never go away.
+
+    KeInitializeEvent(&event.Event, NotificationEvent, false);
+    zero.QuadPart = 0;
+
+    CcUninitializeCacheMap(root_file, &zero, &event);
+    KeWaitForSingleObject(&event.Event, Executive, KernelMode, false, NULL);
+
+    // Our volume is gone, so it's somebody else who will get the IRP_MJ_CLOSE for this.
+
+    ExFreePool(root_file->FsContext2);
+
+    root_file->FsContext = NULL;
+    root_file->FsContext2 = NULL;
+    root_file->SectionObjectPointer = NULL;
+
+    ObDereferenceObject(root_file);
+}
+
 void uninit(_In_ device_extension* Vcb) {
     uint64_t i;
     PDEVICE_OBJECT mounted_on;
@@ -2136,7 +2160,7 @@ void uninit(_In_ device_extension* Vcb) {
     reap_fcb(Vcb->dummy_fcb);
 
     if (Vcb->root_file)
-        ObDereferenceObject(Vcb->root_file);
+        free_root_file(Vcb->root_file);
 
     le = Vcb->chunks.Flink;
     while (le != &Vcb->chunks) {
@@ -5134,7 +5158,7 @@ exit:
             }
 
             if (Vcb->root_file)
-                ObDereferenceObject(Vcb->root_file);
+                free_root_file(Vcb->root_file);
             else if (Vcb->root_fileref)
                 free_fileref(Vcb->root_fileref);
             else if (root_fcb)
