@@ -551,6 +551,32 @@ end:
     return Status;
 }
 
+/* Writes out the current transaction, so that what's been flushed is still there after a power
+ * cut - the data on its own is of no use if the metadata doesn't refer to it yet. */
+static NTSTATUS commit_for_flush(device_extension* Vcb, bool whole_volume, PIRP Irp) {
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+    if (!Vcb->removing && !Vcb->readonly) {
+        if (whole_volume)
+            flush_fcb_caches(Vcb);
+
+        if (Vcb->need_write) {
+            Status = do_write(Vcb, Irp);
+
+            if (!NT_SUCCESS(Status))
+                ERR("do_write returned %08lx\n", Status);
+
+            free_trees(Vcb);
+        }
+    }
+
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    return Status;
+}
+
 _Dispatch_type_(IRP_MJ_FLUSH_BUFFERS)
 _Function_class_(DRIVER_DISPATCH)
 static NTSTATUS __stdcall drv_flush_buffers(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
@@ -581,14 +607,15 @@ static NTSTATUS __stdcall drv_flush_buffers(_In_ PDEVICE_OBJECT DeviceObject, _I
         goto end;
     }
 
+    Irp->IoStatus.Information = 0;
+
     if (fcb == Vcb->volume_fcb) {
-        Status = STATUS_SUCCESS;
+        Status = commit_for_flush(Vcb, true, Irp);
+        Irp->IoStatus.Status = Status;
         goto end;
     }
 
     FsRtlCheckOplock(fcb_oplock(fcb), Irp, NULL, NULL, NULL);
-
-    Irp->IoStatus.Information = 0;
 
     fcb->Header.IsFastIoPossible = fast_io_possible(fcb);
 
@@ -604,6 +631,11 @@ static NTSTATUS __stdcall drv_flush_buffers(_In_ PDEVICE_OBJECT DeviceObject, _I
         }
 
         Status = Irp->IoStatus.Status;
+    }
+
+    if (NT_SUCCESS(Status)) {
+        Status = commit_for_flush(Vcb, false, Irp);
+        Irp->IoStatus.Status = Status;
     }
 
 end:

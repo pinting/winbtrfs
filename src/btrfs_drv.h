@@ -1423,6 +1423,7 @@ void trim_whole_device(device* dev);
 void flush_subvol_fcbs(root* subvol);
 bool fcb_is_inline(fcb* fcb);
 NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp);
+void flush_fcb_caches(device_extension* Vcb);
 
 // in flushthread.c
 

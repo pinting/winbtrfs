@@ -2225,7 +2225,7 @@ static NTSTATUS get_object_id(PFILE_OBJECT FileObject, FILE_OBJECTID_BUFFER* buf
     return STATUS_SUCCESS;
 }
 
-static void flush_fcb_caches(device_extension* Vcb) {
+void flush_fcb_caches(device_extension* Vcb) {
     LIST_ENTRY* le;
 
     le = Vcb->all_fcbs.Flink;
