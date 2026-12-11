@@ -373,7 +373,11 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
         return false;
     }
 
-    ret = FsRtlCopyWrite(FileObject, FileOffset, Length, Wait, LockKey, Buffer, IoStatus, DeviceObject);
+    /* Never wait here: FsRtlCopyWrite would do so in CcCanIWrite, until enough dirty pages have been
+     * written. That needs tree_lock, which we're holding - so if the flush thread is waiting for it
+     * exclusively, nobody else gets it any more and it's a deadlock. If we return false, we'll get an
+     * IRP instead, and write_file2 calls CcCanIWrite before it takes any locks. */
+    ret = FsRtlCopyWrite(FileObject, FileOffset, Length, false, LockKey, Buffer, IoStatus, DeviceObject);
 
     if (ret)
         fcb->inode_item.size = fcb->Header.FileSize.QuadPart;
