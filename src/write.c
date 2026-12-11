@@ -3328,6 +3328,60 @@ static NTSTATUS insert_extent(device_extension* Vcb, fcb* fcb, uint64_t start_da
     return STATUS_DISK_FULL;
 }
 
+// Zeroes the rest of the sector that a file will end in. Otherwise what was there would be back
+// if the file got longer again.
+static NTSTATUS zero_end_of_sector(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
+    NTSTATUS Status;
+    uint32_t sectorsize = fcb->Vcb->superblock.sectorsize;
+    uint64_t start = end & ~(uint64_t)(sectorsize - 1);
+    LIST_ENTRY* le;
+    bool found = false;
+    uint8_t* buf;
+
+    for (le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+        extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+        struct btrfs_file_extent_item* ed = &ext->extent_data;
+
+        if (ext->ignore)
+            continue;
+
+        if (ext->offset > start)
+            break;
+
+        // sparse and preallocated extents read as zeroes anyway
+        if (ed->type == BTRFS_FILE_EXTENT_REG && ed->disk_bytenr != 0 && start < ext->offset + ed->num_bytes) {
+            found = true;
+            break;
+        }
+    }
+
+    if (!found)
+        return STATUS_SUCCESS;
+
+    buf = ExAllocatePoolWithTag(PagedPool, sectorsize, ALLOC_TAG);
+    if (!buf) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    Status = read_file(fcb, buf, start, end - start, NULL, Irp);
+    if (!NT_SUCCESS(Status)) {
+        ERR("read_file returned %08lx\n", Status);
+        ExFreePool(buf);
+        return Status;
+    }
+
+    RtlZeroMemory(buf + (end - start), (ULONG)(start + sectorsize - end));
+
+    Status = do_write_file(fcb, start, start + sectorsize, buf, Irp, false, 0, rollback);
+    if (!NT_SUCCESS(Status))
+        ERR("do_write_file returned %08lx\n", Status);
+
+    ExFreePool(buf);
+
+    return Status;
+}
+
 __attribute__((nonnull(1,4)))
 NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
     NTSTATUS Status;
@@ -3413,6 +3467,14 @@ NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
 
         ExFreePool(buf);
         return STATUS_SUCCESS;
+    }
+
+    if (end & (fcb->Vcb->superblock.sectorsize - 1)) {
+        Status = zero_end_of_sector(fcb, end, Irp, rollback);
+        if (!NT_SUCCESS(Status)) {
+            ERR("zero_end_of_sector returned %08lx\n", Status);
+            return Status;
+        }
     }
 
     Status = excise_extents(fcb->Vcb, fcb, sector_align(end, fcb->Vcb->superblock.sectorsize),
