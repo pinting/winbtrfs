@@ -56,8 +56,7 @@ typedef struct {
 } reserved_range;
 
 #define DATA_AVAIL_MAX_AGE 10000000 // 1 second, in units of 100 ns
-#define META_MIN_FREE 0x800000 // 8 MB
-#define META_MAX_FREE 0x20000000 // 512 MB
+#define META_MARGIN 0x800000 // 8 MB
 
 static void profile_factor(device_extension* Vcb, uint64_t flags, uint64_t* nfactor, uint64_t* dfactor) {
     uint64_t num_devices = Vcb->superblock.num_devices;
@@ -83,11 +82,13 @@ static void profile_factor(device_extension* Vcb, uint64_t flags, uint64_t* nfac
     }
 }
 
-// How much data could be written now: what's free in the data chunks, and the unallocated space,
-// except for what metadata needs. Data is refused before metadata runs out, as the volume would
-// drop into readonly mode then, and deleting files needs metadata space too.
+/* How much data could be written now: what's free in the data chunks, and the unallocated space,
+ * except for what metadata needs. A commit fails, and the volume drops into readonly mode, if the
+ * metadata left free and the metadata chunks that could still be allocated are less than the reserve
+ * test_not_full works out - so data has to leave that much, and some more for the metadata that's
+ * written in the meantime. */
 static uint64_t data_space_available(device_extension* Vcb) {
-    uint64_t data_free = 0, meta_free = 0, unalloc = 0, total = 0, meta_need, meta_chunk, keep, nfactor, dfactor;
+    uint64_t data_free = 0, meta_free = 0, unalloc = 0, meta_need, keep, nfactor, dfactor;
     bool mixed = Vcb->data_flags & BTRFS_BLOCK_GROUP_METADATA;
     LIST_ENTRY* le;
 
@@ -111,8 +112,6 @@ static uint64_t data_space_available(device_extension* Vcb) {
     while (le != &Vcb->devices) {
         device* dev = CONTAINING_RECORD(le, device, list_entry);
 
-        total += dev->devitem.total_bytes;
-
         if (dev->devobj && !dev->readonly && !dev->reloc) {
             LIST_ENTRY* le2 = dev->space.Flink;
 
@@ -130,7 +129,14 @@ static uint64_t data_space_available(device_extension* Vcb) {
 
     ExReleaseResourceLite(&Vcb->chunk_lock);
 
-    meta_need = min(META_MIN_FREE + (total / 128), META_MAX_FREE);
+    // the same reserve as in test_not_full
+    meta_need = Vcb->extent_root->root_item.bytes_used + Vcb->root_root->root_item.bytes_used;
+    if (Vcb->checksum_root)
+        meta_need += Vcb->checksum_root->root_item.bytes_used;
+
+    meta_need = max(meta_need, 0x1000000); // 16 MB
+    meta_need = min(meta_need, 0x20000000); // 512 MB
+    meta_need += max(META_MARGIN, meta_need / 4);
 
     if (mixed) {
         profile_factor(Vcb, Vcb->data_flags, &nfactor, &dfactor);
@@ -142,19 +148,13 @@ static uint64_t data_space_available(device_extension* Vcb) {
     if (meta_free >= meta_need)
         keep = 0;
     else {
-        // keep room for a new metadata chunk (sized as alloc_chunk does)
+        // the unallocated space that metadata chunks need
         profile_factor(Vcb, Vcb->metadata_flags, &nfactor, &dfactor);
 
         if (meta_free + (unalloc * nfactor / dfactor) < meta_need)
             return 0;
 
-        meta_chunk = total > 0xC80000000 ? 0x40000000 : 0x10000000;
-        if (meta_chunk > total / 10)
-            meta_chunk = total / 10;
-
-        keep = max(meta_chunk, meta_need - meta_free) * dfactor / nfactor;
-        if (keep > unalloc)
-            keep = unalloc;
+        keep = (meta_need - meta_free) * dfactor / nfactor;
     }
 
     profile_factor(Vcb, Vcb->data_flags, &nfactor, &dfactor);
