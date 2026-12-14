@@ -1779,6 +1779,8 @@ void free_fcb(_Inout_ fcb* fcb) {
 void reap_fcb(fcb* fcb) {
     uint8_t c = fcb->hash >> 24;
 
+    release_data_space(fcb, 0, UINT64_MAX);
+
     if (fcb->subvol && fcb->subvol->fcbs_ptrs[c] == &fcb->list_entry) {
         if (fcb->list_entry.Flink != &fcb->subvol->fcbs && (CONTAINING_RECORD(fcb->list_entry.Flink, struct _fcb, list_entry)->hash >> 24) == c)
             fcb->subvol->fcbs_ptrs[c] = fcb->list_entry.Flink;
@@ -4642,6 +4644,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     ExInitializeResourceLite(&Vcb->fcb_lock);
     ExInitializeResourceLite(&Vcb->fileref_lock);
     ExInitializeResourceLite(&Vcb->chunk_lock);
+    ExInitializeFastMutex(&Vcb->reserve_mutex);
     ExInitializeResourceLite(&Vcb->dirty_fcbs_lock);
     ExInitializeResourceLite(&Vcb->dirty_filerefs_lock);
     ExInitializeResourceLite(&Vcb->dirty_subvols_lock);

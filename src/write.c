@@ -35,6 +35,384 @@ extern tCcCopyWriteEx fCcCopyWriteEx;
 extern tFsRtlUpdateDiskCounters fFsRtlUpdateDiskCounters;
 extern bool diskacc;
 
+/* Space for cached writes.
+ *
+ * A cached write only copies its data into the cache: the extents are allocated when the pages are
+ * written out, which can be many seconds later. If there's no room left by then, that paging write
+ * fails, and the dirty pages can be neither written nor dropped - while the program has been told that
+ * its data was written. The cache manager then holds back every writer of the volume in CcCanIWrite,
+ * for good. So the space is reserved when the data enters the cache, and a write that doesn't fit
+ * fails there with STATUS_DISK_FULL.
+ *
+ * Each FCB keeps a sorted list of the ranges of its cached data that space has been reserved for, and
+ * Vcb->data_reserved is their total. A range is released when it's been written out, or when the file is
+ * truncated or freed. As Btrfs copies on write, an overwrite needs space as much as an extension does,
+ * except where the data is written in place (see reserve_except_in_place). */
+
+typedef struct {
+    LIST_ENTRY list_entry;
+    uint64_t start;
+    uint64_t end;
+} reserved_range;
+
+#define DATA_AVAIL_MAX_AGE 10000000 // 1 second, in units of 100 ns
+#define META_MIN_FREE 0x800000 // 8 MB
+#define META_MAX_FREE 0x20000000 // 512 MB
+
+static void profile_factor(device_extension* Vcb, uint64_t flags, uint64_t* nfactor, uint64_t* dfactor) {
+    uint64_t num_devices = Vcb->superblock.num_devices;
+
+    if (flags & (BTRFS_BLOCK_GROUP_DUP | BTRFS_BLOCK_GROUP_RAID1 | BTRFS_BLOCK_GROUP_RAID10)) {
+        *nfactor = 1;
+        *dfactor = 2;
+    } else if (flags & BTRFS_BLOCK_GROUP_RAID5 && num_devices > 1) {
+        *nfactor = num_devices - 1;
+        *dfactor = num_devices;
+    } else if (flags & BTRFS_BLOCK_GROUP_RAID6 && num_devices > 2) {
+        *nfactor = num_devices - 2;
+        *dfactor = num_devices;
+    } else if (flags & BTRFS_BLOCK_GROUP_RAID1C3) {
+        *nfactor = 1;
+        *dfactor = 3;
+    } else if (flags & BTRFS_BLOCK_GROUP_RAID1C4) {
+        *nfactor = 1;
+        *dfactor = 4;
+    } else {
+        *nfactor = 1;
+        *dfactor = 1;
+    }
+}
+
+// How much data could be written now: what's free in the data chunks, and the unallocated space,
+// except for what metadata needs. Data is refused before metadata runs out, as the volume would
+// drop into readonly mode then, and deleting files needs metadata space too.
+static uint64_t data_space_available(device_extension* Vcb) {
+    uint64_t data_free = 0, meta_free = 0, unalloc = 0, total = 0, meta_need, meta_chunk, keep, nfactor, dfactor;
+    bool mixed = Vcb->data_flags & BTRFS_BLOCK_GROUP_METADATA;
+    LIST_ENTRY* le;
+
+    ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
+
+    le = Vcb->chunks.Flink;
+    while (le != &Vcb->chunks) {
+        chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
+
+        if (!c->readonly && !c->reloc && c->used < c->chunk_item->length) {
+            if (c->chunk_item->type & BTRFS_BLOCK_GROUP_DATA)
+                data_free += c->chunk_item->length - c->used;
+            else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_METADATA)
+                meta_free += c->chunk_item->length - c->used;
+        }
+
+        le = le->Flink;
+    }
+
+    le = Vcb->devices.Flink;
+    while (le != &Vcb->devices) {
+        device* dev = CONTAINING_RECORD(le, device, list_entry);
+
+        total += dev->devitem.total_bytes;
+
+        if (dev->devobj && !dev->readonly && !dev->reloc) {
+            LIST_ENTRY* le2 = dev->space.Flink;
+
+            while (le2 != &dev->space) {
+                space* s = CONTAINING_RECORD(le2, space, list_entry);
+
+                unalloc += s->size;
+
+                le2 = le2->Flink;
+            }
+        }
+
+        le = le->Flink;
+    }
+
+    ExReleaseResourceLite(&Vcb->chunk_lock);
+
+    meta_need = min(META_MIN_FREE + (total / 128), META_MAX_FREE);
+
+    if (mixed) {
+        profile_factor(Vcb, Vcb->data_flags, &nfactor, &dfactor);
+        data_free += unalloc * nfactor / dfactor;
+
+        return data_free > meta_need ? data_free - meta_need : 0;
+    }
+
+    if (meta_free >= meta_need)
+        keep = 0;
+    else {
+        // keep room for a new metadata chunk (sized as alloc_chunk does)
+        profile_factor(Vcb, Vcb->metadata_flags, &nfactor, &dfactor);
+
+        if (meta_free + (unalloc * nfactor / dfactor) < meta_need)
+            return 0;
+
+        meta_chunk = total > 0xC80000000 ? 0x40000000 : 0x10000000;
+        if (meta_chunk > total / 10)
+            meta_chunk = total / 10;
+
+        keep = max(meta_chunk, meta_need - meta_free) * dfactor / nfactor;
+        if (keep > unalloc)
+            keep = unalloc;
+    }
+
+    profile_factor(Vcb, Vcb->data_flags, &nfactor, &dfactor);
+
+    return data_free + ((unalloc - keep) * nfactor / dfactor);
+}
+
+static uint64_t reserved_overlap(fcb* fcb, uint64_t start, uint64_t end) {
+    uint64_t overlap = 0;
+    LIST_ENTRY* le = fcb->reserved.Flink;
+
+    while (le != &fcb->reserved) {
+        reserved_range* rr = CONTAINING_RECORD(le, reserved_range, list_entry);
+
+        if (rr->start >= end)
+            break;
+
+        if (rr->end > start)
+            overlap += min(rr->end, end) - max(rr->start, start);
+
+        le = le->Flink;
+    }
+
+    return overlap;
+}
+
+// adds [start, end) to the FCB's list, merging it with the ranges it touches
+static NTSTATUS add_reserved_range(fcb* fcb, uint64_t start, uint64_t end) {
+    reserved_range* merged = NULL;
+    LIST_ENTRY* le = fcb->reserved.Flink;
+
+    while (le != &fcb->reserved) {
+        reserved_range* rr = CONTAINING_RECORD(le, reserved_range, list_entry);
+        LIST_ENTRY* next = le->Flink;
+
+        if (rr->start > end)
+            break;
+
+        if (rr->end >= start) {
+            if (!merged) {
+                merged = rr;
+                merged->start = min(merged->start, start);
+                merged->end = max(merged->end, end);
+            } else {
+                merged->end = max(merged->end, rr->end);
+                RemoveEntryList(&rr->list_entry);
+                ExFreePool(rr);
+            }
+        }
+
+        le = next;
+    }
+
+    if (!merged) {
+        reserved_range* rr = ExAllocatePoolWithTag(PagedPool, sizeof(reserved_range), ALLOC_TAG);
+
+        if (!rr) {
+            ERR("out of memory\n");
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        rr->start = start;
+        rr->end = end;
+        InsertTailList(le, &rr->list_entry); // i.e. before the first range after it
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/* Reserves space for the data that's about to be cached in [start, end) of the file. With may_recalc
+ * false (fast I/O), it relies on the figure worked out last time, and never waits for a lock but
+ * the reservations' own. */
+NTSTATUS reserve_data_space(fcb* fcb, uint64_t start, uint64_t end, bool may_recalc) {
+    device_extension* Vcb = fcb->Vcb;
+    uint64_t sector = Vcb->superblock.sectorsize, uncovered, avail = 0;
+    NTSTATUS Status;
+    unsigned int pass;
+
+    start &= ~(sector - 1);
+    end = sector_align(end, sector);
+
+    if (end <= start)
+        return STATUS_SUCCESS;
+
+    for (pass = 0; pass < 2; pass++) {
+        bool fresh = false, stale;
+
+        stale = KeQueryInterruptTime() - Vcb->data_avail_time > DATA_AVAIL_MAX_AGE;
+
+        if (may_recalc && (stale || pass > 0)) {
+            avail = data_space_available(Vcb);
+            fresh = true;
+        }
+
+        ExAcquireFastMutex(&Vcb->reserve_mutex);
+
+        if (fresh) {
+            Vcb->data_avail = avail;
+            Vcb->data_avail_time = KeQueryInterruptTime();
+        }
+
+        uncovered = (end - start) - reserved_overlap(fcb, start, end);
+
+        if (uncovered == 0) {
+            ExReleaseFastMutex(&Vcb->reserve_mutex);
+            return STATUS_SUCCESS;
+        }
+
+        if ((fresh || !stale) && Vcb->data_reserved + uncovered <= Vcb->data_avail) {
+            Status = add_reserved_range(fcb, start, end);
+
+            if (NT_SUCCESS(Status))
+                Vcb->data_reserved += uncovered;
+
+            ExReleaseFastMutex(&Vcb->reserve_mutex);
+
+            return Status;
+        }
+
+        ExReleaseFastMutex(&Vcb->reserve_mutex);
+
+        if (!may_recalc)
+            break;
+    }
+
+    return STATUS_DISK_FULL;
+}
+
+/* Releases the reservations in [start, end) of the file. written says whether the data has been
+ * written out: it's taken up about as much space as was reserved for it then. */
+static void release_data_space2(fcb* fcb, uint64_t start, uint64_t end, bool written) {
+    device_extension* Vcb = fcb->Vcb;
+    uint64_t sector, freed = 0;
+    LIST_ENTRY* le;
+
+    if (!fcb->reserved.Flink || IsListEmpty(&fcb->reserved))
+        return;
+
+    sector = Vcb->superblock.sectorsize;
+    start &= ~(sector - 1);
+    if (end != UINT64_MAX)
+        end = sector_align(end, sector);
+
+    ExAcquireFastMutex(&Vcb->reserve_mutex);
+
+    le = fcb->reserved.Flink;
+    while (le != &fcb->reserved) {
+        reserved_range* rr = CONTAINING_RECORD(le, reserved_range, list_entry);
+        LIST_ENTRY* next = le->Flink;
+        uint64_t s, e;
+
+        if (rr->start >= end)
+            break;
+
+        if (rr->end > start) {
+            s = max(rr->start, start);
+            e = min(rr->end, end);
+
+            if (s == rr->start && e == rr->end) {
+                RemoveEntryList(&rr->list_entry);
+                ExFreePool(rr);
+                freed += e - s;
+            } else if (s == rr->start) {
+                rr->start = e;
+                freed += e - s;
+            } else if (e == rr->end) {
+                rr->end = s;
+                freed += e - s;
+            } else {
+                reserved_range* rr2 = ExAllocatePoolWithTag(PagedPool, sizeof(reserved_range), ALLOC_TAG);
+
+                // if there's no memory, the whole range stays reserved, which is merely too careful
+                if (rr2) {
+                    rr2->start = e;
+                    rr2->end = rr->end;
+                    rr->end = s;
+                    InsertHeadList(&rr->list_entry, &rr2->list_entry);
+                    freed += e - s;
+                }
+            }
+        }
+
+        le = next;
+    }
+
+    Vcb->data_reserved = Vcb->data_reserved > freed ? Vcb->data_reserved - freed : 0;
+
+    if (written)
+        Vcb->data_avail = Vcb->data_avail > freed ? Vcb->data_avail - freed : 0;
+
+    ExReleaseFastMutex(&Vcb->reserve_mutex);
+}
+
+void release_data_space(fcb* fcb, uint64_t start, uint64_t end) {
+    release_data_space2(fcb, start, end, false);
+}
+
+/* Data written into an extent that's preallocated, or of a nodatacow file, goes where the extent
+ * is - as do_write_file decides - and needs no new space. So when there's not enough space, try again
+ * without such extents. Takes the FCB's lock, so the caller mustn't hold any of its locks. */
+static NTSTATUS reserve_except_in_place(fcb* fcb, uint64_t start, uint64_t end) {
+    NTSTATUS Status = STATUS_SUCCESS;
+    uint64_t pos = start;
+    bool nodatacow = fcb->inode_item.flags & BTRFS_INODE_NODATACOW;
+    LIST_ENTRY* le;
+
+    ExAcquireResourceSharedLite(fcb->Header.Resource, true);
+
+    le = fcb->extents.Flink;
+    while (le != &fcb->extents && pos < end) {
+        extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+        struct btrfs_file_extent_item* ed = &ext->extent_data;
+
+        if (!ext->ignore && ext->unique && ed->compression == BTRFS_COMPRESS_NONE &&
+            (ed->type == BTRFS_FILE_EXTENT_PREALLOC || (ed->type == BTRFS_FILE_EXTENT_REG && nodatacow && ed->disk_bytenr != 0))) {
+            uint64_t ext_end = ext->offset + ed->num_bytes;
+
+            if (ext->offset >= end)
+                break;
+
+            if (ext_end > pos) {
+                if (ext->offset > pos) {
+                    Status = reserve_data_space(fcb, pos, ext->offset, true);
+                    if (!NT_SUCCESS(Status))
+                        break;
+                }
+
+                pos = ext_end;
+            }
+        }
+
+        le = le->Flink;
+    }
+
+    if (NT_SUCCESS(Status) && pos < end)
+        Status = reserve_data_space(fcb, pos, end, true);
+
+    ExReleaseResourceLite(fcb->Header.Resource);
+
+    return Status;
+}
+
+// Space that's been freed only becomes usable once the transaction that freed it has been written.
+static void commit_for_space(device_extension* Vcb, PIRP Irp) {
+    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+    if (!Vcb->removing && !Vcb->readonly && Vcb->need_write) {
+        NTSTATUS Status = do_write(Vcb, Irp);
+
+        if (!NT_SUCCESS(Status))
+            ERR("do_write returned %08lx\n", Status);
+
+        free_trees(Vcb);
+    }
+
+    ExReleaseResourceLite(&Vcb->tree_lock);
+}
+
 __attribute__((nonnull(1, 2, 4)))
 bool find_data_address_in_chunk(device_extension* Vcb, chunk* c, uint64_t length, uint64_t* address) {
     LIST_ENTRY* le;
@@ -3386,6 +3764,9 @@ __attribute__((nonnull(1,4)))
 NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
     NTSTATUS Status;
 
+    // cached data beyond the end won't be written now
+    release_data_space(fcb, sector_align(end, fcb->Vcb->superblock.sectorsize), UINT64_MAX);
+
     // FIXME - convert into inline extent if short enough
 
     if (end > 0 && fcb_is_inline(fcb)) {
@@ -4493,8 +4874,8 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
     fcb* fcb;
     ccb* ccb;
     file_ref* fileref;
-    bool paging_lock = false, acquired_fcb_lock = false, acquired_tree_lock = false, pagefile;
-    ULONG filter = 0;
+    bool paging_lock = false, acquired_fcb_lock = false, acquired_tree_lock = false, pagefile, reserved = false;
+    ULONG filter = 0, orig_length = *length;
 
     TRACE("(%p, %p, %I64x, %p, %lx, %u, %u)\n", Vcb, FileObject, offset.QuadPart, buf, *length, paging_io, no_cache);
 
@@ -4529,6 +4910,31 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
 
     if (!wait && no_cache)
         return STATUS_PENDING;
+
+    if (!paging_io && !fcb->ads && !Vcb->readonly) {
+        Status = reserve_data_space(fcb, off64, off64 + *length, true);
+
+        if (Status == STATUS_DISK_FULL && (!IoGetTopLevelIrp() || IoGetTopLevelIrp() == Irp) &&
+            !ExIsResourceAcquiredSharedLite(&Vcb->tree_lock) && !ExIsResourceAcquiredSharedLite(fcb->Header.Resource) &&
+            !ExIsResourceAcquiredSharedLite(fcb->Header.PagingIoResource)) {
+            if (!wait)
+                return STATUS_PENDING;
+
+            Status = reserve_except_in_place(fcb, off64, off64 + *length);
+
+            if (Status == STATUS_DISK_FULL) {
+                commit_for_space(Vcb, Irp);
+                Status = reserve_except_in_place(fcb, off64, off64 + *length);
+            }
+        }
+
+        if (!NT_SUCCESS(Status)) {
+            TRACE("no space for %lx bytes at %I64x\n", *length, off64);
+            return Status;
+        }
+
+        reserved = true;
+    }
 
     if (no_cache && !paging_io && FileObject->SectionObjectPointer->DataSectionObject) {
         IO_STATUS_BLOCK iosb;
@@ -4967,6 +5373,11 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
                                fcb->ads && fileref->dc ? &fileref->dc->name : NULL);
 
 end:
+    // A non-cached write has allocated its space by now (or failed), and a paging write has written
+    // out the data that space was reserved for.
+    if ((reserved && no_cache) || (paging_io && NT_SUCCESS(Status) && !fcb->ads))
+        release_data_space2(fcb, off64, off64 + orig_length, NT_SUCCESS(Status));
+
     if (NT_SUCCESS(Status) && FileObject->Flags & FO_SYNCHRONOUS_IO && !paging_io) {
         TRACE("CurrentByteOffset was: %I64x\n", FileObject->CurrentByteOffset.QuadPart);
         FileObject->CurrentByteOffset.QuadPart = offset.QuadPart + (NT_SUCCESS(Status) ? *length : 0);

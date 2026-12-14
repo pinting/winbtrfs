@@ -361,6 +361,30 @@ static NTSTATUS __stdcall fast_io_release_for_ccflush(PFILE_OBJECT FileObject, P
     return STATUS_SUCCESS;
 }
 
+// see reserve_data_space
+static bool reserve_for_fast_io(fcb* fcb, PLARGE_INTEGER FileOffset, ULONG Length) {
+    uint64_t off;
+
+    if (!fcb || fcb->ads || Length == 0)
+        return true;
+
+    if (FileOffset->LowPart == FILE_WRITE_TO_END_OF_FILE && FileOffset->HighPart == -1)
+        off = fcb->Header.FileSize.QuadPart;
+    else
+        off = FileOffset->QuadPart;
+
+    return NT_SUCCESS(reserve_data_space(fcb, off, off + Length, false));
+}
+
+_Function_class_(FAST_IO_PREPARE_MDL_WRITE)
+static BOOLEAN __stdcall fast_io_prepare_mdl_write(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset, ULONG Length, ULONG LockKey, PMDL* MdlChain,
+                                                   PIO_STATUS_BLOCK IoStatus, PDEVICE_OBJECT DeviceObject) {
+    if (!reserve_for_fast_io(FileObject->FsContext, FileOffset, Length))
+        return false;
+
+    return FsRtlPrepareMdlWriteDev(FileObject, FileOffset, Length, LockKey, MdlChain, IoStatus, DeviceObject);
+}
+
 _Function_class_(FAST_IO_WRITE)
 static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset, ULONG Length, BOOLEAN Wait, ULONG LockKey, PVOID Buffer, PIO_STATUS_BLOCK IoStatus, PDEVICE_OBJECT DeviceObject) {
     fcb* fcb = FileObject->FsContext;
@@ -369,6 +393,13 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
     FsRtlEnterFileSystem();
 
     if (!ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, Wait)) {
+        FsRtlExitFileSystem();
+        return false;
+    }
+
+    // if there mightn't be room for it, the IRP will find out
+    if (!reserve_for_fast_io(fcb, FileOffset, Length)) {
+        ExReleaseResourceLite(&fcb->Vcb->tree_lock);
         FsRtlExitFileSystem();
         return false;
     }
@@ -569,7 +600,7 @@ void init_fast_io_dispatch(FAST_IO_DISPATCH** fiod) {
     FastIoDispatch.AcquireForModWrite = fast_io_acquire_for_mod_write;
     FastIoDispatch.MdlRead = FsRtlMdlReadDev;
     FastIoDispatch.MdlReadComplete = FsRtlMdlReadCompleteDev;
-    FastIoDispatch.PrepareMdlWrite = FsRtlPrepareMdlWriteDev;
+    FastIoDispatch.PrepareMdlWrite = fast_io_prepare_mdl_write;
     FastIoDispatch.MdlWriteComplete = FsRtlMdlWriteCompleteDev;
     FastIoDispatch.ReleaseForModWrite = fast_io_release_for_mod_write;
     FastIoDispatch.AcquireForCcFlush = fast_io_acquire_for_ccflush;

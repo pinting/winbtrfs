@@ -275,6 +275,7 @@ typedef struct _fcb {
     FILE_LOCK lock;
     bool deleted;
     PKTHREAD lazy_writer_thread;
+    LIST_ENTRY reserved; // ranges of cached data that space has been reserved for, see reserve_data_space
     ULONG atts;
     SHARE_ACCESS share_access;
     bool csum_loaded;
@@ -806,6 +807,10 @@ typedef struct _device_extension {
     LIST_ENTRY dirty_subvols;
     ERESOURCE dirty_subvols_lock;
     ERESOURCE chunk_lock;
+    FAST_MUTEX reserve_mutex;
+    uint64_t data_reserved;
+    uint64_t data_avail;
+    uint64_t data_avail_time;
     PDEVICE_OBJECT mounted_on;
     HANDLE flush_thread_handle;
     KTIMER flush_thread_timer;
@@ -1301,6 +1306,8 @@ NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_wr
 NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void* buf, ULONG* length, bool paging_io, bool no_cache,
                      bool wait, bool deferred_write, bool write_irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,2,4,5,11)));
 NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,4)));
+NTSTATUS reserve_data_space(fcb* fcb, uint64_t start, uint64_t end, bool may_recalc) __attribute__((nonnull(1)));
+void release_data_space(fcb* fcb, uint64_t start, uint64_t end) __attribute__((nonnull(1)));
 NTSTATUS extend_file(fcb* fcb, file_ref* fileref, uint64_t end, bool prealloc, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,6)));
 NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data, uint64_t end_data, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,2)));
 chunk* get_chunk_from_address(device_extension* Vcb, uint64_t address) __attribute__((nonnull(1)));
