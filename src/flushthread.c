@@ -3276,6 +3276,9 @@ static NTSTATUS split_tree_at(device_extension* Vcb, tree* t, tree_data* newfirs
     t->parent = pt;
     nt->parent = pt;
 
+    // the new root is a node of its own too
+    t->root->root_item.bytes_used += Vcb->superblock.nodesize;
+
 #ifdef DEBUG_PARANOID
     if (t->parent && t->parent->header.level <= t->header.level) int3;
     if (nt->parent && nt->parent->header.level <= nt->header.level) int3;
