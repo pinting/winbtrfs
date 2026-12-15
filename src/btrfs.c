@@ -2274,8 +2274,10 @@ void uninit(_In_ device_extension* Vcb) {
 
     ZwClose(Vcb->flush_thread_handle);
 
-    if (Vcb->devobj->AttachedDevice)
-        IoDetachDevice(Vcb->devobj);
+    /* Not IoDetachDevice(Vcb->devobj): what's attached to our device - the filter manager - isn't
+     * ours to detach. Deleting the device tells it (FastIoDetachDevice), and it frees its volume
+     * then, and lets go of the device we were mounted on; detached behind its back, it never does,
+     * so that device - and its driver - stayed until a restart. */
 
     // The I/O manager frees a device's VPB when it deletes the device, but this one is still used by
     // the device we were mounted on - unless it's been given a new one.
