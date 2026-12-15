@@ -5411,7 +5411,7 @@ end:
 }
 
 __attribute__((nonnull(1,2)))
-NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_write) {
+static NTSTATUS write_file_once(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_write) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     void* buf;
     NTSTATUS Status;
@@ -5479,6 +5479,32 @@ exit:
         clear_rollback(&rollback);
     else
         do_rollback(Vcb, &rollback);
+
+    return Status;
+}
+
+NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_write) {
+    NTSTATUS Status = write_file_once(Vcb, Irp, wait, deferred_write);
+
+    // The cache and memory managers can raise STATUS_CANT_WAIT out of a copy that was allowed to
+    // wait (a write-through write's flush, say). write_file2 catches it and lets go of every lock:
+    // run the request again, as it would run if it had been posted, rather than fail it.
+    if (Status == STATUS_CANT_WAIT && !(Irp->Flags & IRP_PAGING_IO) && IoGetTopLevelIrp() == Irp) {
+        ULONG tries = 0;
+
+        do {
+            LARGE_INTEGER delay;
+
+            if (tries == 0)
+                WARN("the cache manager couldn't wait; trying the write again\n");
+
+            tries++;
+            delay.QuadPart = -10000LL * (tries < 20 ? tries : 20); // ms
+            KeDelayExecutionThread(KernelMode, false, &delay);
+
+            Status = write_file_once(Vcb, Irp, wait, deferred_write);
+        } while (Status == STATUS_CANT_WAIT && tries < 50);
+    }
 
     return Status;
 }

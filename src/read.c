@@ -3581,6 +3581,13 @@ NTSTATUS __stdcall drv_read(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         goto exit2;
     }
 
+    // The volume has been dismounted (or lost its disk), and its files' caches purged: a read through a
+    // handle that is still open would only set them up again, and keep the volume.
+    if (Vcb->removing && !(Irp->Flags & IRP_PAGING_IO)) {
+        Status = STATUS_VOLUME_DISMOUNTED;
+        goto end;
+    }
+
     if (!(Irp->Flags & IRP_PAGING_IO))
         FsRtlCheckOplock(fcb_oplock(fcb), Irp, NULL, NULL, NULL);
 

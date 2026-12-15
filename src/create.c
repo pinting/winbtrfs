@@ -4888,7 +4888,7 @@ exit:
 static NTSTATUS verify_vcb(device_extension* Vcb, PIRP Irp) {
     NTSTATUS Status;
     LIST_ENTRY* le;
-    bool need_verify = false;
+    bool need_verify = false, lost = false;
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
@@ -4907,6 +4907,12 @@ static NTSTATUS verify_vcb(device_extension* Vcb, PIRP Irp) {
                 need_verify = true;
             } else if (!NT_SUCCESS(Status)) {
                 ERR("IOCTL_STORAGE_CHECK_VERIFY returned %08lx\n", Status);
+
+                // the disk itself is gone, not its medium
+                if ((Status == STATUS_NO_SUCH_DEVICE || Status == STATUS_DEVICE_DOES_NOT_EXIST || Status == STATUS_DEVICE_REMOVED) &&
+                    (Vcb->superblock.num_devices == 1 || !Vcb->options.allow_degraded))
+                    lost = true;
+
                 goto end;
             } else if (iosb.Information < sizeof(ULONG)) {
                 ERR("iosb.Information was too short\n");
@@ -4924,6 +4930,11 @@ static NTSTATUS verify_vcb(device_extension* Vcb, PIRP Irp) {
 
 end:
     ExReleaseResourceLite(&Vcb->tree_lock);
+
+    if (lost) {
+        volume_lost(Vcb); // (may free Vcb)
+        return Status;
+    }
 
     if (need_verify) {
         PDEVICE_OBJECT devobj;

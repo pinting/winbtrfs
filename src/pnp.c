@@ -60,14 +60,21 @@ static NTSTATUS pnp_remove_device(PDEVICE_OBJECT DeviceObject) {
             WARN("FsRtlNotifyVolumeEvent returned %08lx\n", Status);
         }
 
-        if (Vcb->vde)
-            Vcb->vde->mounted_device = NULL;
-
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+        if (Vcb->vde) {
+            Vcb->vde->mounted_device = NULL;
+            Vcb->vde = NULL; // the volume device is no longer ours: it may go before we do
+        }
+
+        // our own count, so that no close can free the volume before we're done with it
+        InterlockedIncrement(&Vcb->open_files);
         Vcb->removing = true;
         ExReleaseResourceLite(&Vcb->tree_lock);
 
-        if (Vcb->open_files == 0)
+        purge_fcb_caches(Vcb);
+
+        if (InterlockedDecrement(&Vcb->open_files) == 0)
             uninit(Vcb);
     }
 
@@ -84,14 +91,20 @@ NTSTATUS pnp_surprise_removal(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     if (DeviceObject->Vpb && DeviceObject->Vpb->Flags & VPB_MOUNTED) {
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
-        if (Vcb->vde)
+        if (Vcb->vde) {
             Vcb->vde->mounted_device = NULL;
+            Vcb->vde = NULL; // the volume device is no longer ours: it may go before we do
+        }
 
+        // our own count, so that no close can free the volume before we're done with it
+        InterlockedIncrement(&Vcb->open_files);
         Vcb->removing = true;
 
         ExReleaseResourceLite(&Vcb->tree_lock);
 
-        if (Vcb->open_files == 0)
+        purge_fcb_caches(Vcb);
+
+        if (InterlockedDecrement(&Vcb->open_files) == 0)
             uninit(Vcb);
     }
 

@@ -539,6 +539,29 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
             IoUnregisterPlugPlayNotification(vc->notification_entry);
     }
 
+    // The disk is going: the mounted volume mustn't keep a pointer to its device, which is freed once
+    // our reference (vc->fileobj, released below) is gone. Mark it missing, as a degraded mount does,
+    // and before pnp_surprise_removal, which may uninit the volume.
+    if (Vcb && !skip_dev) {
+        LIST_ENTRY* le;
+
+        ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+        le = Vcb->devices.Flink;
+        while (le != &Vcb->devices) {
+            device* dev = CONTAINING_RECORD(le, device, list_entry);
+
+            if (dev->devobj == vc->devobj) {
+                dev->devobj = NULL; // mark as missing
+                break;
+            }
+
+            le = le->Flink;
+        }
+
+        ExReleaseResourceLite(&Vcb->tree_lock);
+    }
+
     if (vde->mounted_device && (!Vcb || !Vcb->options.allow_degraded)) {
         Status = pnp_surprise_removal(vde->mounted_device, NULL);
         if (!NT_SUCCESS(Status))

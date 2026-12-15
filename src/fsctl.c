@@ -2242,6 +2242,66 @@ void flush_fcb_caches(device_extension* Vcb) {
     }
 }
 
+// Lets go of the files of a volume that's going away. After the last handle to a file is closed, the
+// memory manager keeps its data section - and the file object the cache was set up with - for as long
+// as it likes, and with that the volume, its device and the device it was mounted on (a WinLUKS
+// volume could never be closed). So purge every file's cache and close its sections, as file systems
+// do when they're dismounted; a file mapped by somebody stays. The volume has to be marked removing,
+// and the caller has to hold a count on Vcb->open_files, so that a close here can't free it.
+void purge_fcb_caches(device_extension* Vcb) {
+    LIST_ENTRY* le;
+    ULONG count = 0, i;
+    struct _fcb** fcbs;
+
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+    acquire_fcb_lock_shared(Vcb);
+
+    for (le = Vcb->all_fcbs.Flink; le != &Vcb->all_fcbs; le = le->Flink) {
+        struct _fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_all);
+
+        if (fcb->nonpaged->segment_object.DataSectionObject || fcb->nonpaged->segment_object.ImageSectionObject)
+            count++;
+    }
+
+    fcbs = count > 0 ? ExAllocatePoolWithTag(NonPagedPool, count * sizeof(struct _fcb*), ALLOC_TAG) : NULL;
+
+    if (count > 0 && !fcbs)
+        ERR("out of memory\n");
+
+    i = 0;
+
+    if (fcbs) {
+        for (le = Vcb->all_fcbs.Flink; le != &Vcb->all_fcbs && i < count; le = le->Flink) {
+            struct _fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_all);
+
+            if (fcb->nonpaged->segment_object.DataSectionObject || fcb->nonpaged->segment_object.ImageSectionObject) {
+                InterlockedIncrement(&fcb->refcount);
+                fcbs[i] = fcb;
+                i++;
+            }
+        }
+    }
+
+    release_fcb_lock(Vcb);
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    count = i;
+
+    // Each file is held exclusively, as for a write: readers - FsRtlCopyRead among them - use the cache
+    // maps this tears down. No paging write can be under way meanwhile (the lazy and the modified page
+    // writers hold the same resource), and a close that this sets off takes no lock of the file's.
+    for (i = 0; i < count; i++) {
+        ExAcquireResourceExclusiveLite(fcbs[i]->Header.Resource, true);
+        CcPurgeCacheSection(&fcbs[i]->nonpaged->segment_object, NULL, 0, true);
+        MmForceSectionClosed(&fcbs[i]->nonpaged->segment_object, true);
+        ExReleaseResourceLite(fcbs[i]->Header.Resource);
+        free_fcb(fcbs[i]);
+    }
+
+    if (fcbs)
+        ExFreePool(fcbs);
+}
+
 static NTSTATUS lock_volume(device_extension* Vcb, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS Status;
@@ -2589,9 +2649,73 @@ static void update_volumes(device_extension* Vcb) {
     ExReleaseResourceLite(&Vcb->tree_lock);
 }
 
+// The end of a dismount, with tree_lock held exclusively (and released here): the volume lets go of
+// its device, and goes when its last file is closed.
+static void let_go_of_volume(device_extension* Vcb, bool shutdown) {
+    bool open_files;
+
+    free_trees(Vcb);
+
+    open_files = Vcb->open_files > 0;
+
+    // our own count, so that no close can free the volume before we're done with it
+    InterlockedIncrement(&Vcb->open_files);
+
+    Vcb->removing = true;
+
+    if (Vcb->vde) {
+        update_volumes(Vcb);
+        Vcb->vde->mounted_device = NULL;
+        Vcb->vde = NULL; // the volume device is no longer ours: it may go before we do
+    }
+
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    // Files still open keep this volume until they're closed, but it is dismounted: give the device a
+    // new VPB, so that the next open mounts the volume again rather than finding this one, which
+    // refuses everything (as invalidate_volumes does; uninit frees the old VPB). Without it, the volume
+    // stayed out of reach for as long as anybody - Explorer, an antivirus scanner - had a file open.
+    if (open_files && !shutdown) {
+        PDEVICE_OBJECT devobj = Vcb->Vpb->RealDevice;
+        PVPB newvpb = ExAllocatePoolWithTag(NonPagedPool, sizeof(VPB), ALLOC_TAG);
+        KIRQL irql;
+
+        if (!newvpb)
+            ERR("out of memory\n");
+        else {
+            bool swapped = false;
+
+            RtlZeroMemory(newvpb, sizeof(VPB));
+
+            IoAcquireVpbSpinLock(&irql);
+
+            if (devobj->Vpb == Vcb->Vpb && devobj->Vpb->Flags & VPB_MOUNTED) {
+                newvpb->Type = IO_TYPE_VPB;
+                newvpb->Size = sizeof(VPB);
+                newvpb->RealDevice = devobj;
+                newvpb->Flags = devobj->Vpb->Flags & VPB_REMOVE_PENDING;
+
+                devobj->Vpb = newvpb;
+                swapped = true;
+            }
+
+            IoReleaseVpbSpinLock(irql);
+
+            if (!swapped)
+                ExFreePool(newvpb);
+        }
+    }
+
+    if (!shutdown)
+        purge_fcb_caches(Vcb);
+
+    if (InterlockedDecrement(&Vcb->open_files) == 0)
+        uninit(Vcb);
+
+}
+
 NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
     NTSTATUS Status;
-    bool open_files;
 
     TRACE("FSCTL_DISMOUNT_VOLUME\n");
 
@@ -2612,7 +2736,9 @@ NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
-    if (!Vcb->locked) {
+    // A volume already being removed has been flushed by its dismount, or has lost its disk:
+    // there is nothing to write, and maybe nowhere to write it (at shutdown, for one).
+    if (!Vcb->locked && !Vcb->removing) {
         flush_fcb_caches(Vcb);
 
         if (Vcb->need_write && !Vcb->readonly) {
@@ -2623,23 +2749,27 @@ NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
         }
     }
 
-    free_trees(Vcb);
-
-    Vcb->removing = true;
-
-    open_files = Vcb->open_files > 0;
-
-    if (Vcb->vde) {
-        update_volumes(Vcb);
-        Vcb->vde->mounted_device = NULL;
-    }
-
-    ExReleaseResourceLite(&Vcb->tree_lock);
-
-    if (!open_files)
-        uninit(Vcb);
+    let_go_of_volume(Vcb, shutdown);
 
     return STATUS_SUCCESS;
+}
+
+// The volume's only disk has gone for good (a device that no longer exists, not a medium that may come
+// back): let go of it as a dismount would, without trying to write. The disk's driver can't dismount
+// us then - its open for the dismount fails like any other - and without this the volume stayed
+// mounted on a deleted device, which kept the device, and its driver, until a restart.
+void volume_lost(device_extension* Vcb) {
+    if (!(Vcb->Vpb->Flags & VPB_MOUNTED))
+        return;
+
+    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+    if (Vcb->removing) {
+        ExReleaseResourceLite(&Vcb->tree_lock);
+        return;
+    }
+
+    let_go_of_volume(Vcb, false);
 }
 
 static NTSTATUS is_device_part_of_mounted_btrfs_raid(PDEVICE_OBJECT devobj, PFILE_OBJECT fileobj) {
