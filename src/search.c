@@ -692,6 +692,8 @@ bool should_ignore_volume_arrival(_In_ PDEVICE_OBJECT devobj) {
     NTSTATUS Status;
     STORAGE_HOTPLUG_INFO shi;
     IO_STATUS_BLOCK iosb;
+    UNICODE_STRING pnp_name;
+    const GUID* guid;
 
     Status = dev_ioctl(devobj, IOCTL_STORAGE_GET_HOTPLUG_INFO, NULL, 0, &shi,
                        sizeof(STORAGE_HOTPLUG_INFO), true, &iosb);
@@ -704,7 +706,24 @@ bool should_ignore_volume_arrival(_In_ PDEVICE_OBJECT devobj) {
         return false;
     }
 
-    return shi.MediaRemovable || shi.DeviceHotplug;
+    if (!shi.MediaRemovable && !shi.DeviceHotplug)
+        return false;
+
+    // Windows mounts a file system by itself only on a volume that the mount manager knows. A
+    // partition of a type that Windows doesn't know (MBR 0x83, GPT "Linux filesystem", as Linux's
+    // tools make them) is a hidden volume: nothing ever mounts on it, so it needs a volume of our
+    // own, as on fixed disks.
+    Status = get_device_pnp_name(devobj, &pnp_name, &guid);
+    if (NT_SUCCESS(Status)) {
+        bool hidden = RtlCompareMemory(guid, &GUID_DEVINTERFACE_HIDDEN_VOLUME, sizeof(GUID)) == sizeof(GUID);
+
+        ExFreePool(pnp_name.Buffer);
+
+        if (hidden)
+            return false;
+    }
+
+    return true;
 }
 
 bool volume_arrival(PUNICODE_STRING devpath, bool fve_callback) {
