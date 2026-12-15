@@ -711,6 +711,8 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
             ULONG j;
 
             if (c->devices[i]->devobj) {
+                present_devices++;
+
                 // if first stripe is okay, we only need to check that the others are identical to it
                 if (good_stripe != 0xffffffff) {
                     if (RtlCompareMemory(context->stripes[i].buf, context->stripes[good_stripe].buf,
@@ -913,7 +915,7 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
     }
 
     for (i = 0; i < c->chunk_item->num_stripes; i++) {
-        if (c->devices[i]->devobj) {
+        if (c->devices[i]->devobj && context->stripes[i].csum_error) { // (only these have bad_csums)
             ULONG j;
 
             if (csum) {
