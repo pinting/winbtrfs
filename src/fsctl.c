@@ -2754,6 +2754,24 @@ NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
+// The volume's only disk has gone for good (a device that no longer exists, not a medium that may come
+// back): let go of it as a dismount would, without trying to write. The disk's driver can't dismount
+// us then - its open for the dismount fails like any other - and without this the volume stayed
+// mounted on a deleted device, which kept the device, and its driver, until a restart.
+void volume_lost(device_extension* Vcb) {
+    if (!(Vcb->Vpb->Flags & VPB_MOUNTED))
+        return;
+
+    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+    if (Vcb->removing) {
+        ExReleaseResourceLite(&Vcb->tree_lock);
+        return;
+    }
+
+    let_go_of_volume(Vcb, false);
+}
+
 static NTSTATUS is_device_part_of_mounted_btrfs_raid(PDEVICE_OBJECT devobj, PFILE_OBJECT fileobj) {
     NTSTATUS Status;
     ULONG to_read;
