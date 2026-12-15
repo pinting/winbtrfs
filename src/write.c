@@ -3470,7 +3470,8 @@ static NTSTATUS insert_chunk_fragmented(fcb* fcb, uint64_t start, uint64_t lengt
                         release_chunk_lock(c, fcb->Vcb);
                         ExReleaseResourceLite(&fcb->Vcb->chunk_lock);
                         return Status;
-                    }
+                    } else
+                        break; // the same piece would be tried again and again: on to the next chunk
                 }
             }
 
@@ -3539,26 +3540,31 @@ static NTSTATUS insert_prealloc_extent(fcb* fcb, uint64_t start, uint64_t length
 
         ExReleaseResourceLite(&fcb->Vcb->chunk_lock);
 
-        if (!NT_SUCCESS(Status)) {
+        // With no room left for another chunk, what's free in the existing ones may still be enough, in pieces.
+        if (Status == STATUS_DISK_FULL)
+            c = NULL;
+        else if (!NT_SUCCESS(Status)) {
             ERR("alloc_chunk returned %08lx\n", Status);
             return Status;
         }
 
-        acquire_chunk_lock(c, fcb->Vcb);
+        if (c) {
+            acquire_chunk_lock(c, fcb->Vcb);
 
-        if (c->chunk_item->type == flags && (c->chunk_item->length - c->used) >= extlen) {
-            Status = insert_extent_chunk(fcb->Vcb, fcb, c, start, extlen, !page_file,
-                                         NULL, NULL, rollback, BTRFS_COMPRESS_NONE,
-                                         extlen, false, 0);
-            if (NT_SUCCESS(Status))
-                goto cont;
-            else if (Status != STATUS_DISK_FULL) {
-                release_chunk_lock(c, fcb->Vcb);
-                return Status;
+            if (c->chunk_item->type == flags && (c->chunk_item->length - c->used) >= extlen) {
+                Status = insert_extent_chunk(fcb->Vcb, fcb, c, start, extlen, !page_file,
+                                             NULL, NULL, rollback, BTRFS_COMPRESS_NONE,
+                                             extlen, false, 0);
+                if (NT_SUCCESS(Status))
+                    goto cont;
+                else if (Status != STATUS_DISK_FULL) {
+                    release_chunk_lock(c, fcb->Vcb);
+                    return Status;
+                }
             }
-        }
 
-        release_chunk_lock(c, fcb->Vcb);
+            release_chunk_lock(c, fcb->Vcb);
+        }
 
         Status = insert_chunk_fragmented(fcb, start, length, NULL, true, rollback);
         if (!NT_SUCCESS(Status))
@@ -3661,7 +3667,12 @@ static NTSTATUS insert_extent(device_extension* Vcb, fcb* fcb, uint64_t start_da
 
         ExReleaseResourceLite(&Vcb->chunk_lock);
 
-        if (!NT_SUCCESS(Status)) {
+        /* With no room left for another chunk, what's free in the existing ones may still be enough,
+         * in pieces: see insert_chunk_fragmented below. Failing here instead, a paging write would lose
+         * the cached data that the program was told had been written. */
+        if (Status == STATUS_DISK_FULL)
+            c = NULL;
+        else if (!NT_SUCCESS(Status)) {
             ERR("alloc_chunk returned %08lx\n", Status);
             return Status;
         }
