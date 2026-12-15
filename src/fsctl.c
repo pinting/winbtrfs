@@ -2242,6 +2242,66 @@ void flush_fcb_caches(device_extension* Vcb) {
     }
 }
 
+// Lets go of the files of a volume that's going away. After the last handle to a file is closed, the
+// memory manager keeps its data section - and the file object the cache was set up with - for as long
+// as it likes, and with that the volume, its device and the device it was mounted on (a WinLUKS
+// volume could never be closed). So purge every file's cache and close its sections, as file systems
+// do when they're dismounted; a file mapped by somebody stays. The volume has to be marked removing,
+// and the caller has to hold a count on Vcb->open_files, so that a close here can't free it.
+void purge_fcb_caches(device_extension* Vcb) {
+    LIST_ENTRY* le;
+    ULONG count = 0, i;
+    struct _fcb** fcbs;
+
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+    acquire_fcb_lock_shared(Vcb);
+
+    for (le = Vcb->all_fcbs.Flink; le != &Vcb->all_fcbs; le = le->Flink) {
+        struct _fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_all);
+
+        if (fcb->nonpaged->segment_object.DataSectionObject || fcb->nonpaged->segment_object.ImageSectionObject)
+            count++;
+    }
+
+    fcbs = count > 0 ? ExAllocatePoolWithTag(NonPagedPool, count * sizeof(struct _fcb*), ALLOC_TAG) : NULL;
+
+    if (count > 0 && !fcbs)
+        ERR("out of memory\n");
+
+    i = 0;
+
+    if (fcbs) {
+        for (le = Vcb->all_fcbs.Flink; le != &Vcb->all_fcbs && i < count; le = le->Flink) {
+            struct _fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_all);
+
+            if (fcb->nonpaged->segment_object.DataSectionObject || fcb->nonpaged->segment_object.ImageSectionObject) {
+                InterlockedIncrement(&fcb->refcount);
+                fcbs[i] = fcb;
+                i++;
+            }
+        }
+    }
+
+    release_fcb_lock(Vcb);
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    count = i;
+
+    // Each file is held exclusively, as for a write: readers - FsRtlCopyRead among them - use the cache
+    // maps this tears down. No paging write can be under way meanwhile (the lazy and the modified page
+    // writers hold the same resource), and a close that this sets off takes no lock of the file's.
+    for (i = 0; i < count; i++) {
+        ExAcquireResourceExclusiveLite(fcbs[i]->Header.Resource, true);
+        CcPurgeCacheSection(&fcbs[i]->nonpaged->segment_object, NULL, 0, true);
+        MmForceSectionClosed(&fcbs[i]->nonpaged->segment_object, true);
+        ExReleaseResourceLite(fcbs[i]->Header.Resource);
+        free_fcb(fcbs[i]);
+    }
+
+    if (fcbs)
+        ExFreePool(fcbs);
+}
+
 static NTSTATUS lock_volume(device_extension* Vcb, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS Status;
@@ -2589,47 +2649,19 @@ static void update_volumes(device_extension* Vcb) {
     ExReleaseResourceLite(&Vcb->tree_lock);
 }
 
-NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
-    NTSTATUS Status;
+// The end of a dismount, with tree_lock held exclusively (and released here): the volume lets go of
+// its device, and goes when its last file is closed.
+static void let_go_of_volume(device_extension* Vcb, bool shutdown) {
     bool open_files;
-
-    TRACE("FSCTL_DISMOUNT_VOLUME\n");
-
-    if (!(Vcb->Vpb->Flags & VPB_MOUNTED))
-        return STATUS_SUCCESS;
-
-    if (!shutdown) {
-        if (Vcb->disallow_dismount || Vcb->page_file_count != 0) {
-            WARN("attempting to dismount boot volume or one containing a pagefile\n");
-            return STATUS_ACCESS_DENIED;
-        }
-
-        Status = FsRtlNotifyVolumeEvent(Vcb->root_file, FSRTL_VOLUME_DISMOUNT);
-        if (!NT_SUCCESS(Status)) {
-            WARN("FsRtlNotifyVolumeEvent returned %08lx\n", Status);
-        }
-    }
-
-    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
-
-    // A volume already being removed has been flushed by its dismount, or has lost its disk:
-    // there is nothing to write, and maybe nowhere to write it (at shutdown, for one).
-    if (!Vcb->locked && !Vcb->removing) {
-        flush_fcb_caches(Vcb);
-
-        if (Vcb->need_write && !Vcb->readonly) {
-            Status = do_write(Vcb, Irp);
-
-            if (!NT_SUCCESS(Status))
-                ERR("do_write returned %08lx\n", Status);
-        }
-    }
 
     free_trees(Vcb);
 
-    Vcb->removing = true;
-
     open_files = Vcb->open_files > 0;
+
+    // our own count, so that no close can free the volume before we're done with it
+    InterlockedIncrement(&Vcb->open_files);
+
+    Vcb->removing = true;
 
     if (Vcb->vde) {
         update_volumes(Vcb);
@@ -2674,8 +2706,50 @@ NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
         }
     }
 
-    if (!open_files)
+    if (!shutdown)
+        purge_fcb_caches(Vcb);
+
+    if (InterlockedDecrement(&Vcb->open_files) == 0)
         uninit(Vcb);
+
+}
+
+NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
+    NTSTATUS Status;
+
+    TRACE("FSCTL_DISMOUNT_VOLUME\n");
+
+    if (!(Vcb->Vpb->Flags & VPB_MOUNTED))
+        return STATUS_SUCCESS;
+
+    if (!shutdown) {
+        if (Vcb->disallow_dismount || Vcb->page_file_count != 0) {
+            WARN("attempting to dismount boot volume or one containing a pagefile\n");
+            return STATUS_ACCESS_DENIED;
+        }
+
+        Status = FsRtlNotifyVolumeEvent(Vcb->root_file, FSRTL_VOLUME_DISMOUNT);
+        if (!NT_SUCCESS(Status)) {
+            WARN("FsRtlNotifyVolumeEvent returned %08lx\n", Status);
+        }
+    }
+
+    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+    // A volume already being removed has been flushed by its dismount, or has lost its disk:
+    // there is nothing to write, and maybe nowhere to write it (at shutdown, for one).
+    if (!Vcb->locked && !Vcb->removing) {
+        flush_fcb_caches(Vcb);
+
+        if (Vcb->need_write && !Vcb->readonly) {
+            Status = do_write(Vcb, Irp);
+
+            if (!NT_SUCCESS(Status))
+                ERR("do_write returned %08lx\n", Status);
+        }
+    }
+
+    let_go_of_volume(Vcb, shutdown);
 
     return STATUS_SUCCESS;
 }
