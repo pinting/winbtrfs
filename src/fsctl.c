@@ -2639,6 +2639,41 @@ NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
 
     ExReleaseResourceLite(&Vcb->tree_lock);
 
+    // Files still open keep this volume until they're closed, but it is dismounted: give the device a
+    // new VPB, so that the next open mounts the volume again rather than finding this one, which
+    // refuses everything (as invalidate_volumes does; uninit frees the old VPB). Without it, the volume
+    // stayed out of reach for as long as anybody - Explorer, an antivirus scanner - had a file open.
+    if (open_files && !shutdown) {
+        PDEVICE_OBJECT devobj = Vcb->Vpb->RealDevice;
+        PVPB newvpb = ExAllocatePoolWithTag(NonPagedPool, sizeof(VPB), ALLOC_TAG);
+        KIRQL irql;
+
+        if (!newvpb)
+            ERR("out of memory\n");
+        else {
+            bool swapped = false;
+
+            RtlZeroMemory(newvpb, sizeof(VPB));
+
+            IoAcquireVpbSpinLock(&irql);
+
+            if (devobj->Vpb == Vcb->Vpb && devobj->Vpb->Flags & VPB_MOUNTED) {
+                newvpb->Type = IO_TYPE_VPB;
+                newvpb->Size = sizeof(VPB);
+                newvpb->RealDevice = devobj;
+                newvpb->Flags = devobj->Vpb->Flags & VPB_REMOVE_PENDING;
+
+                devobj->Vpb = newvpb;
+                swapped = true;
+            }
+
+            IoReleaseVpbSpinLock(irql);
+
+            if (!swapped)
+                ExFreePool(newvpb);
+        }
+    }
+
     if (!open_files)
         uninit(Vcb);
 

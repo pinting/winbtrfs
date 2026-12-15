@@ -5567,6 +5567,13 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         goto exit;
     }
 
+    // The volume was dismounted while this file was open, and the device has another VPB now, which a
+    // fresh mount of the same disk may be using: a write here would be a second writer to that disk.
+    if (Vcb->removing && Vcb->Vpb->RealDevice->Vpb != Vcb->Vpb) {
+        Status = STATUS_VOLUME_DISMOUNTED;
+        goto end;
+    }
+
     if (is_subvol_readonly(fcb->subvol, Irp)) {
         Status = STATUS_ACCESS_DENIED;
         goto end;
