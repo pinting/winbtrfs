@@ -4947,24 +4947,6 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         reserved = true;
     }
 
-    if (no_cache && !paging_io && FileObject->SectionObjectPointer->DataSectionObject) {
-        IO_STATUS_BLOCK iosb;
-
-        ExAcquireResourceExclusiveLite(fcb->Header.PagingIoResource, true);
-
-        CcFlushCache(FileObject->SectionObjectPointer, &offset, *length, &iosb);
-
-        if (!NT_SUCCESS(iosb.Status)) {
-            ExReleaseResourceLite(fcb->Header.PagingIoResource);
-            ERR("CcFlushCache returned %08lx\n", iosb.Status);
-            return iosb.Status;
-        }
-
-        paging_lock = true;
-
-        CcPurgeCacheSection(FileObject->SectionObjectPointer, &offset, *length, false);
-    }
-
     if (paging_io) {
         if (!ExAcquireResourceSharedLite(fcb->Header.PagingIoResource, wait)) {
             Status = STATUS_PENDING;
@@ -4995,6 +4977,27 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
             goto end;
         } else
             acquired_fcb_lock = true;
+    }
+
+    // Only now, after tree_lock and the main resource: the lazy writer takes those two first
+    // (acquire_for_lazy_write) and PagingIoResource after them (in its paging write), so taking
+    // PagingIoResource first deadlocked a non-cached write against a lazy write of the same file.
+    // The flush's paging writes come back on this thread, which already owns all three.
+    if (no_cache && !paging_io && FileObject->SectionObjectPointer->DataSectionObject) {
+        IO_STATUS_BLOCK iosb;
+
+        ExAcquireResourceExclusiveLite(fcb->Header.PagingIoResource, true);
+        paging_lock = true;
+
+        CcFlushCache(FileObject->SectionObjectPointer, &offset, *length, &iosb);
+
+        if (!NT_SUCCESS(iosb.Status)) {
+            ERR("CcFlushCache returned %08lx\n", iosb.Status);
+            Status = iosb.Status;
+            goto end;
+        }
+
+        CcPurgeCacheSection(FileObject->SectionObjectPointer, &offset, *length, false);
     }
 
     newlength = fcb->ads ? fcb->adsdata.Length : fcb->inode_item.size;
