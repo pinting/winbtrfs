@@ -34,6 +34,7 @@
 
 #define SEF_AVOID_PRIVILEGE_CHECK 0x08 // on MSDN but not in any header files(?)
 
+#define SEF_DACL_AUTO_INHERIT 0x01
 #define SEF_SACL_AUTO_INHERIT 0x02
 
 extern LIST_ENTRY VcbList;
@@ -974,7 +975,8 @@ static NTSTATUS create_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, vo
 
     ExAcquireResourceSharedLite(fcb->Header.Resource, true);
 
-    Status = SeAssignSecurity(fcb->sd, NULL, (void**)&rootfcb->sd, true, &subjcont, IoGetFileObjectGenericMapping(), PagedPool);
+    Status = SeAssignSecurityEx(fcb->sd, NULL, (void**)&rootfcb->sd, NULL, true, SEF_DACL_AUTO_INHERIT, &subjcont,
+                                IoGetFileObjectGenericMapping(), PagedPool);
 
     ExReleaseResourceLite(fcb->Header.Resource);
 
@@ -3989,7 +3991,7 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
     ExAcquireResourceSharedLite(parfileref->fcb->Header.Resource, true);
 
     Status = SeAssignSecurityEx(parfileref->fcb->sd, NULL, (void**)&fcb->sd, NULL, fcb->type == BTRFS_FT_DIR,
-                                SEF_SACL_AUTO_INHERIT, &subjcont, IoGetFileObjectGenericMapping(), PagedPool);
+                                SEF_DACL_AUTO_INHERIT | SEF_SACL_AUTO_INHERIT, &subjcont, IoGetFileObjectGenericMapping(), PagedPool);
 
     ExReleaseResourceLite(parfileref->fcb->Header.Resource);
 

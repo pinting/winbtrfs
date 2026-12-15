@@ -468,6 +468,11 @@ static NTSTATUS get_top_level_sd(fcb* fcb) {
         goto end;
     }
 
+    // As on an NTFS root: what's created below inherits with SE_DACL_AUTO_INHERITED, so that Windows
+    // can tell inherited ACEs from explicit ones. Without it, protecting a child's DACL ("icacls
+    // /inheritance:r") kept the inherited ACEs, Users' among them, as explicit ones.
+    sd.Control |= SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED;
+
     // FIXME - SACL_SECURITY_INFORMATION
 
     buflen = 0;
@@ -1008,7 +1013,7 @@ NTSTATUS fcb_get_new_sd(fcb* fcb, file_ref* parfileref, ACCESS_STATE* as) {
     ExAcquireResourceSharedLite(parfileref->fcb->Header.Resource, true);
 
     Status = SeAssignSecurityEx(parfileref->fcb->sd, as->SecurityDescriptor, (void**)&fcb->sd, NULL, fcb->type == BTRFS_FT_DIR,
-                                SEF_SACL_AUTO_INHERIT, &as->SubjectSecurityContext, IoGetFileObjectGenericMapping(), PagedPool);
+                                SEF_DACL_AUTO_INHERIT | SEF_SACL_AUTO_INHERIT, &as->SubjectSecurityContext, IoGetFileObjectGenericMapping(), PagedPool);
 
     ExReleaseResourceLite(parfileref->fcb->Header.Resource);
 

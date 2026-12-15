@@ -16,6 +16,10 @@
  * along with WinBtrfs.  If not, see <http://www.gnu.org/licenses/>. */
 
 #include "btrfs_drv.h"
+
+#ifndef SEF_DACL_AUTO_INHERIT
+#define SEF_DACL_AUTO_INHERIT 0x01
+#endif
 #include "crc32c.h"
 
 // not currently in mingw - introduced with Windows 10
@@ -769,7 +773,8 @@ static NTSTATUS create_directory_fcb(device_extension* Vcb, root* r, fcb* parfcb
 
     SeCaptureSubjectContext(&subjcont);
 
-    Status = SeAssignSecurity(parfcb->sd, NULL, (void**)&fcb->sd, true, &subjcont, IoGetFileObjectGenericMapping(), PagedPool);
+    Status = SeAssignSecurityEx(parfcb->sd, NULL, (void**)&fcb->sd, NULL, true, SEF_DACL_AUTO_INHERIT, &subjcont,
+                                IoGetFileObjectGenericMapping(), PagedPool);
 
     if (!NT_SUCCESS(Status)) {
         reap_fcb(fcb);
