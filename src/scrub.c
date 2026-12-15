@@ -3293,11 +3293,21 @@ NTSTATUS start_scrub(device_extension* Vcb, KPROCESSOR_MODE processor_mode) {
     KeInitializeEvent(&Vcb->scrub.event, NotificationEvent, !Vcb->scrub.paused);
     KeInitializeEvent(&Vcb->scrub.finished, NotificationEvent, false);
 
+    // query_scrub says "running" only while chunks are left, and the thread counts them only after
+    // it has written out what is pending: until then a query would find the scrub stopped already,
+    // and return what the last one found. One chunk left until the thread has counted them.
+    ExAcquireResourceExclusiveLite(&Vcb->scrub.stats_lock, true);
+    Vcb->scrub.chunks_left = 1;
+    ExReleaseResourceLite(&Vcb->scrub.stats_lock);
+
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
 
     Status = PsCreateSystemThread(&Vcb->scrub.thread, 0, &oa, NULL, NULL, scrub_thread, Vcb);
     if (!NT_SUCCESS(Status)) {
         ERR("PsCreateSystemThread returned %08lx\n", Status);
+        ExAcquireResourceExclusiveLite(&Vcb->scrub.stats_lock, true);
+        Vcb->scrub.chunks_left = 0;
+        ExReleaseResourceLite(&Vcb->scrub.stats_lock);
         return Status;
     }
 
