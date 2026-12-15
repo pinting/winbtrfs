@@ -2672,11 +2672,14 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
                     } else if (FileObject->Flags & FO_CACHE_SUPPORTED && FileObject->SectionObjectPointer->DataSectionObject)
                         flush_and_purge_cache = true;
                 }
-
-                if (fcb->Vcb && fcb != fcb->Vcb->volume_fcb)
-                    uninitialize_cache_map = true;
             }
         }
+
+        // Every file object's cleanup has to uninitialize its own cache map, not just the last
+        // handle's: one left over keeps the shared cache map, and with it the section and its file
+        // object, so the last IRP_MJ_CLOSE never comes and the volume can never be torn down.
+        if (fcb->Vcb && fcb != fcb->Vcb->volume_fcb)
+            uninitialize_cache_map = true;
 
         if (locked)
             ExReleaseResourceLite(fcb->Header.Resource);
