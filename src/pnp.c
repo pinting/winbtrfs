@@ -67,14 +67,10 @@ static NTSTATUS pnp_remove_device(PDEVICE_OBJECT DeviceObject) {
             Vcb->vde = NULL; // the volume device is no longer ours: it may go before we do
         }
 
-        // our own count, so that no close can free the volume before we're done with it
-        InterlockedIncrement(&Vcb->open_files);
         Vcb->removing = true;
         ExReleaseResourceLite(&Vcb->tree_lock);
 
-        purge_fcb_caches(Vcb);
-
-        if (InterlockedDecrement(&Vcb->open_files) == 0)
+        if (Vcb->open_files == 0)
             uninit(Vcb);
     }
 
@@ -96,15 +92,11 @@ NTSTATUS pnp_surprise_removal(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             Vcb->vde = NULL; // the volume device is no longer ours: it may go before we do
         }
 
-        // our own count, so that no close can free the volume before we're done with it
-        InterlockedIncrement(&Vcb->open_files);
         Vcb->removing = true;
 
         ExReleaseResourceLite(&Vcb->tree_lock);
 
-        purge_fcb_caches(Vcb);
-
-        if (InterlockedDecrement(&Vcb->open_files) == 0)
+        if (Vcb->open_files == 0)
             uninit(Vcb);
     }
 
