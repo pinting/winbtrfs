@@ -1465,7 +1465,7 @@ static NTSTATUS add_data_reloc(_Requires_exclusive_lock_held_(_Curr_->tree_lock)
                 ref->offset = eir->offset;
                 ref->sdr.count = sdr->count;
 
-                inline_rc++;
+                inline_rc += ref->sdr.count;
 
                 Status = add_metadata_reloc_parent(Vcb, metadata_items, ref->offset, &mr, rollback);
                 if (!NT_SUCCESS(Status)) {
