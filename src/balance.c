@@ -1465,7 +1465,7 @@ static NTSTATUS add_data_reloc(_Requires_exclusive_lock_held_(_Curr_->tree_lock)
                 ref->offset = eir->offset;
                 ref->sdr.count = sdr->count;
 
-                inline_rc += ref->sdr.count;
+                inline_rc++;
 
                 Status = add_metadata_reloc_parent(Vcb, metadata_items, ref->offset, &mr, rollback);
                 if (!NT_SUCCESS(Status)) {
@@ -1651,7 +1651,7 @@ static NTSTATUS add_data_reloc_extent_item(_Requires_exclusive_lock_held_(_Curr_
 
             case BTRFS_SHARED_DATA_REF_KEY:
                 extlen += sizeof(struct btrfs_shared_data_ref);
-                rc++;
+                rc += ref->sdr.count;
                 break;
         }
 
@@ -1783,6 +1783,47 @@ static NTSTATUS add_data_reloc_extent_item(_Requires_exclusive_lock_held_(_Curr_
     }
 
     return STATUS_SUCCESS;
+}
+
+// Point the extents of open files from the relocated extents' old addresses to their new ones (or back, after a
+// failed write). It has to happen before the write: a dirty file is flushed from its extent list, and with the old
+// addresses that writes extent data items for space the move freed, and changes refs on extent items that are gone.
+static void update_open_fcbs_reloc(device_extension* Vcb, LIST_ENTRY* items, bool back) {
+    LIST_ENTRY* le = Vcb->all_fcbs.Flink;
+
+    while (le != &Vcb->all_fcbs) {
+        struct _fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_all);
+        LIST_ENTRY* le2;
+
+        ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+        le2 = fcb->extents.Flink;
+        while (le2 != &fcb->extents) {
+            extent* ext = CONTAINING_RECORD(le2, extent, list_entry);
+
+            if (!ext->ignore && (ext->extent_data.type == BTRFS_FILE_EXTENT_REG || ext->extent_data.type == BTRFS_FILE_EXTENT_PREALLOC) &&
+                ext->extent_data.disk_num_bytes > 0) {
+                LIST_ENTRY* le3 = items->Flink;
+
+                while (le3 != items) {
+                    data_reloc* dr = CONTAINING_RECORD(le3, data_reloc, list_entry);
+
+                    if (ext->extent_data.disk_bytenr == (back ? dr->new_address : dr->address)) {
+                        ext->extent_data.disk_bytenr = back ? dr->address : dr->new_address;
+                        break;
+                    }
+
+                    le3 = le3->Flink;
+                }
+            }
+
+            le2 = le2->Flink;
+        }
+
+        ExReleaseResourceLite(fcb->Header.Resource);
+
+        le = le->Flink;
+    }
 }
 
 static NTSTATUS balance_data_chunk(device_extension* Vcb, chunk* c, bool* changed) {
@@ -2262,53 +2303,17 @@ end:
             le = le->Flink;
         }
 
+        update_open_fcbs_reloc(Vcb, &items, false);
+
         Status = do_write(Vcb, NULL);
-        if (!NT_SUCCESS(Status))
+        if (!NT_SUCCESS(Status)) {
             ERR("do_write returned %08lx\n", Status);
+            update_open_fcbs_reloc(Vcb, &items, true);
+        }
     }
 
     if (NT_SUCCESS(Status)) {
         clear_rollback(&rollback);
-
-        // update open FCBs
-        // FIXME - speed this up(?)
-
-        le = Vcb->all_fcbs.Flink;
-        while (le != &Vcb->all_fcbs) {
-            struct _fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_all);
-            LIST_ENTRY* le2;
-
-            ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
-
-            le2 = fcb->extents.Flink;
-            while (le2 != &fcb->extents) {
-                extent* ext = CONTAINING_RECORD(le2, extent, list_entry);
-
-                if (!ext->ignore) {
-                    if (ext->extent_data.type == BTRFS_FILE_EXTENT_REG || ext->extent_data.type == BTRFS_FILE_EXTENT_PREALLOC) {
-                        if (ext->extent_data.disk_num_bytes > 0 && ext->extent_data.disk_bytenr >= c->offset && ext->extent_data.disk_bytenr < c->offset + c->chunk_item->length) {
-                            LIST_ENTRY* le3 = items.Flink;
-                            while (le3 != &items) {
-                                data_reloc* dr = CONTAINING_RECORD(le3, data_reloc, list_entry);
-
-                                if (ext->extent_data.disk_bytenr == dr->address) {
-                                    ext->extent_data.disk_bytenr = dr->new_address;
-                                    break;
-                                }
-
-                                le3 = le3->Flink;
-                            }
-                        }
-                    }
-                }
-
-                le2 = le2->Flink;
-            }
-
-            ExReleaseResourceLite(fcb->Header.Resource);
-
-            le = le->Flink;
-        }
     } else
         do_rollback(Vcb, &rollback);
 
