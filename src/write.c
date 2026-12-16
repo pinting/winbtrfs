@@ -401,17 +401,24 @@ static NTSTATUS reserve_except_in_place(fcb* fcb, uint64_t start, uint64_t end) 
  * next commit. A paging write (the lazy writer's, or the flush of a mapped view) can't commit to make
  * room - it holds locks a commit needs - and fails with STATUS_DISK_FULL once the space held that way
  * has run out, although a commit would free plenty. So the flush thread is woken to commit early when
- * the data allocated since the last commit reaches a quarter of what was free then. */
+ * the data allocated since the last commit reaches a quarter of what data could use then (not of the
+ * volume's free space: what's free in metadata chunks, and kept for metadata, isn't for data). */
 void note_data_allocation(device_extension* Vcb, uint64_t length) {
     uint64_t since = (uint64_t)InterlockedExchangeAdd64(&Vcb->data_since_commit, (LONG64)length) + length;
-    uint64_t free_then = Vcb->superblock.total_bytes > Vcb->superblock.bytes_used ? Vcb->superblock.total_bytes - Vcb->superblock.bytes_used : 0;
 
-    if (since > free_then / 4 && !InterlockedExchange(&Vcb->commit_wanted, 1)) {
+    if (since > Vcb->data_free_at_commit / 4 && !InterlockedExchange(&Vcb->commit_wanted, 1)) {
         LARGE_INTEGER due;
 
         due.QuadPart = 0;
         KeSetTimer(&Vcb->flush_thread_timer, due, NULL);
     }
+}
+
+// After a commit: what it freed can be used now (see note_data_allocation).
+void note_commit(device_extension* Vcb) {
+    Vcb->data_free_at_commit = data_space_available(Vcb);
+    InterlockedExchange64(&Vcb->data_since_commit, 0);
+    InterlockedExchange(&Vcb->commit_wanted, 0);
 }
 
 // Space that's been freed only becomes usable once the transaction that freed it has been written.

@@ -8102,10 +8102,8 @@ NTSTATUS do_write(device_extension* Vcb, PIRP Irp) {
 
     Status = do_write2(Vcb, Irp);
 
-    if (NT_SUCCESS(Status)) {
-        InterlockedExchange64(&Vcb->data_since_commit, 0);
-        InterlockedExchange(&Vcb->commit_wanted, 0);
-    }
+    if (NT_SUCCESS(Status))
+        note_commit(Vcb);
 
     if (!NT_SUCCESS(Status)) {
         ERR("do_write2 returned %08lx, dropping into readonly mode\n", Status);
