@@ -739,9 +739,8 @@ static void get_registry_value(HANDLE h, WCHAR* string, ULONG type, void* val, U
     if ((Status == STATUS_BUFFER_TOO_SMALL || Status == STATUS_BUFFER_OVERFLOW) && kvfilen > 0) {
         kvfi = ExAllocatePoolWithTag(PagedPool, kvfilen, ALLOC_TAG);
 
-        if (!kvfi) {
+        if (!kvfi) { // the caller's handle: read_registry goes on with it, and closes it
             ERR("out of memory\n");
-            ZwClose(h);
             return;
         }
 
