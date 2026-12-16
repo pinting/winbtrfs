@@ -1800,7 +1800,8 @@ NTSTATUS do_tree_writes(device_extension* Vcb, LIST_ENTRY* tree_writes, bool no_
         if (!NT_SUCCESS(Status)) {
             ERR("write_data returned %08lx\n", Status);
 
-            for (i = 0; i < num_bits; i++) {
+            // only the contexts up to this one were initialised: the rest is uninitialised memory
+            for (i = 0; i <= bit_num; i++) {
                 free_write_data_stripes(&wtc[i]);
             }
             ExFreePool(wtc);

@@ -2772,6 +2772,7 @@ void free_write_data_stripes(write_data_context* wtc) {
             MmUnlockPages(wtc->parity1_mdl);
 
         IoFreeMdl(wtc->parity1_mdl);
+        wtc->parity1_mdl = NULL;
     }
 
     if (wtc->parity2_mdl) {
@@ -2779,6 +2780,7 @@ void free_write_data_stripes(write_data_context* wtc) {
             MmUnlockPages(wtc->parity2_mdl);
 
         IoFreeMdl(wtc->parity2_mdl);
+        wtc->parity2_mdl = NULL;
     }
 
     if (wtc->mdl) {
@@ -2786,16 +2788,24 @@ void free_write_data_stripes(write_data_context* wtc) {
             MmUnlockPages(wtc->mdl);
 
         IoFreeMdl(wtc->mdl);
+        wtc->mdl = NULL;
     }
 
-    if (wtc->parity1)
+    // NULLs: write_data frees a context it failed to fill, and its caller frees it again
+    if (wtc->parity1) {
         ExFreePool(wtc->parity1);
+        wtc->parity1 = NULL;
+    }
 
-    if (wtc->parity2)
+    if (wtc->parity2) {
         ExFreePool(wtc->parity2);
+        wtc->parity2 = NULL;
+    }
 
-    if (wtc->scratch)
+    if (wtc->scratch) {
         ExFreePool(wtc->scratch);
+        wtc->scratch = NULL;
+    }
 
     le = wtc->stripes.Flink;
     while (le != &wtc->stripes) {
