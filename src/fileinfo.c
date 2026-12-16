@@ -2327,8 +2327,12 @@ static NTSTATUS rename_file_to_stream(device_extension* Vcb, file_ref* fileref, 
             ExFreePool(adsdata.Buffer);
             goto end;
         }
-    } else
+    } else {
+        // an empty file makes an empty stream: the length was left as whatever was on the stack, and the
+        // flush copied that much from a NULL buffer
         adsdata.Buffer = NULL;
+        adsdata.Length = adsdata.MaximumLength = 0;
+    }
 
     dc = ExAllocatePoolWithTag(PagedPool, sizeof(dir_child), ALLOC_TAG);
     if (!dc) {
