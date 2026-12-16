@@ -981,6 +981,7 @@ void read_registry(PUNICODE_STRING regpath, bool refresh) {
 
         if (!log_file.Buffer) {
             ERR("out of memory\n");
+            log_file.Length = log_file.MaximumLength = 0;
             ZwClose(h);
             return;
         }
