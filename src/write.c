@@ -797,6 +797,8 @@ NTSTATUS alloc_chunk(device_extension* Vcb, uint64_t flags, chunk** pc, bool ful
     uint16_t cisize;
     chunk* c = NULL;
     space* s = NULL;
+    bool resources_init = false;
+    uint16_t stripes_used = 0;
     LIST_ENTRY* le;
 
     le = Vcb->devices.Flink;
@@ -1062,6 +1064,8 @@ NTSTATUS alloc_chunk(device_extension* Vcb, uint64_t flags, chunk** pc, bool ful
     ExInitializeResourceLite(&c->lock);
     ExInitializeResourceLite(&c->changed_extents_lock);
 
+    resources_init = true;
+
     s = ExAllocatePoolWithTag(NonPagedPool, sizeof(space), ALLOC_TAG);
     if (!s) {
         ERR("out of memory\n");
@@ -1079,13 +1083,14 @@ NTSTATUS alloc_chunk(device_extension* Vcb, uint64_t flags, chunk** pc, bool ful
         goto end;
 
     for (i = 0; i < num_stripes; i++) {
-        stripes[i].device->devitem.bytes_used += stripe_size;
-
         Status = space_list_subtract2(&stripes[i].device->space, NULL,
                                       c->chunk_item->stripe[i].offset,
                                       stripe_size, NULL, NULL);
         if (!NT_SUCCESS(Status))
             goto end;
+
+        stripes[i].device->devitem.bytes_used += stripe_size;
+        stripes_used++;
     }
 
     Status = STATUS_SUCCESS;
@@ -1094,11 +1099,35 @@ NTSTATUS alloc_chunk(device_extension* Vcb, uint64_t flags, chunk** pc, bool ful
         Vcb->superblock.incompat_flags |= BTRFS_FEATURE_INCOMPAT_RAID56;
 
 end:
-    if (stripes)
-        ExFreePool(stripes);
-
     if (!NT_SUCCESS(Status)) {
+        /* What a chunk that couldn't be made had taken back: the devices' bytes_used, which a later commit
+         * writes to their device items, and their free space (which can only be left out until the next mount
+         * if memory is too short for it); its locks, which Windows keeps a list of until they're deleted (Driver
+         * Verifier: bugcheck C4/0xD2 under its low-resources simulation); and all of its free space entries,
+         * which protect_superblocks may have split - or freed: s isn't freed on its own. */
+        for (i = 0; i < stripes_used; i++) {
+            stripes[i].device->devitem.bytes_used -= stripe_size;
+
+            if (!NT_SUCCESS(space_list_add2(&stripes[i].device->space, NULL, c->chunk_item->stripe[i].offset,
+                                            stripe_size, NULL, NULL)))
+                ERR("couldn't give back free space of device %I64x\n", stripes[i].device->devitem.devid);
+        }
+
         if (c) {
+            if (resources_init) {
+                while (!IsListEmpty(&c->space)) {
+                    space* s2 = CONTAINING_RECORD(RemoveHeadList(&c->space), space, list_entry);
+
+                    ExFreePool(s2);
+                }
+
+                ExDeleteResourceLite(&c->range_locks_lock);
+                ExDeleteResourceLite(&c->partial_stripes_lock);
+                ExDeleteResourceLite(&c->lock);
+                ExDeleteResourceLite(&c->changed_extents_lock);
+            } else if (s)
+                ExFreePool(s);
+
             if (c->devices)
                 ExFreePool(c->devices);
 
@@ -1107,8 +1136,6 @@ end:
 
             ExFreePool(c);
         }
-
-        if (s) ExFreePool(s);
     } else {
         bool done = false;
 
@@ -1135,6 +1162,9 @@ end:
 
         *pc = c;
     }
+
+    if (stripes)
+        ExFreePool(stripes);
 
     return Status;
 }
