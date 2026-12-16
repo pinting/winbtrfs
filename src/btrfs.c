@@ -1364,6 +1364,10 @@ NTSTATUS create_root(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) devi
 
             delete_tree_item(Vcb, &tp);
 
+            // it's on the volume's list of roots, and Windows has its lock on its list of resources
+            RemoveEntryList(&r->list_entry);
+            ExDeleteResourceLite(&r->nonpaged->load_tree_lock);
+
             ExFreePool(r->nonpaged);
             ExFreePool(r);
             ExFreePool(ri);
