@@ -176,6 +176,46 @@ end:
     return Status;
 }
 
+// The data of a Btrfs symlink is its target, which Linux keeps in one inline extent and never lets anybody
+// write to. Before Windows writes data to a symlink or changes its size (NTFS allows both on a symlink
+// reparse point), it becomes the regular file that deleting its reparse point leaves: the target as text.
+// The caller holds the locks under which it changes the inode.
+void symlink_to_file(fcb* fcb, file_ref* fileref, ccb* ccb) {
+    LARGE_INTEGER time;
+    struct btrfs_timespec now;
+
+    KeQuerySystemTime(&time);
+    win_time_to_unix(time, &now);
+
+    fcb->type = BTRFS_FT_REG_FILE;
+    fcb->inode_item.mode &= ~__S_IFLNK;
+    fcb->inode_item.mode |= __S_IFREG;
+    fcb->inode_item.generation = fcb->Vcb->superblock.generation; // so we don't confuse btrfs send on Linux
+    fcb->inode_item.transid = fcb->Vcb->superblock.generation;
+    fcb->inode_item.sequence++;
+
+    if (!ccb || !ccb->user_set_change_time)
+        fcb->inode_item.ctime = now;
+
+    if (!ccb || !ccb->user_set_write_time)
+        fcb->inode_item.mtime = now;
+
+    fcb->atts &= ~FILE_ATTRIBUTE_REPARSE_POINT;
+
+    if (fileref) {
+        if (fileref->dc)
+            fileref->dc->type = fcb->type;
+
+        mark_fileref_dirty(fileref);
+    }
+
+    fcb->inode_item_changed = true;
+    mark_fcb_dirty(fcb);
+
+    fcb->subvol->root_item.ctransid = fcb->Vcb->superblock.generation;
+    fcb->subvol->root_item.ctime = now;
+}
+
 static NTSTATUS set_symlink(PIRP Irp, file_ref* fileref, fcb* fcb, ccb* ccb, REPARSE_DATA_BUFFER* rdb, ULONG buflen, LIST_ENTRY* rollback) {
     NTSTATUS Status;
     ULONG tlength;
@@ -254,14 +294,6 @@ static NTSTATUS set_symlink(PIRP Irp, file_ref* fileref, fcb* fcb, ccb* ccb, REP
         return STATUS_INTERNAL_ERROR;
     }
 
-    fcb->type = BTRFS_FT_SYMLINK;
-    fcb->inode_item.mode &= ~__S_IFMT;
-    fcb->inode_item.mode |= __S_IFLNK;
-    fcb->inode_item.generation = fcb->Vcb->superblock.generation; // so we don't confuse btrfs send on Linux
-
-    if (fileref && fileref->dc)
-        fileref->dc->type = fcb->type;
-
     Status = truncate_file(fcb, 0, Irp, rollback);
     if (!NT_SUCCESS(Status)) {
         ERR("truncate_file returned %08lx\n", Status);
@@ -272,6 +304,7 @@ static NTSTATUS set_symlink(PIRP Irp, file_ref* fileref, fcb* fcb, ccb* ccb, REP
         return Status;
     }
 
+    // the target is written while the inode is still a regular file: write_file2 turns a symlink into one
     offset.QuadPart = 0;
     tlength = target.Length;
     Status = write_file2(fcb->Vcb, Irp, offset, target.Buffer, &tlength, false, true,
@@ -279,6 +312,14 @@ static NTSTATUS set_symlink(PIRP Irp, file_ref* fileref, fcb* fcb, ccb* ccb, REP
 
     if (target_alloc)
         ExFreePool(target.Buffer);
+
+    fcb->type = BTRFS_FT_SYMLINK;
+    fcb->inode_item.mode &= ~__S_IFMT;
+    fcb->inode_item.mode |= __S_IFLNK;
+    fcb->inode_item.generation = fcb->Vcb->superblock.generation; // so we don't confuse btrfs send on Linux
+
+    if (fileref && fileref->dc)
+        fileref->dc->type = fcb->type;
 
     KeQuerySystemTime(&time);
     win_time_to_unix(time, &now);
@@ -550,43 +591,13 @@ NTSTATUS delete_reparse_point(PIRP Irp) {
     }
 
     if (fcb->type == BTRFS_FT_SYMLINK) {
-        LARGE_INTEGER time;
-        struct btrfs_timespec now;
-
         if (rdb->ReparseTag != IO_REPARSE_TAG_SYMLINK) {
             WARN("reparse tag was not IO_REPARSE_TAG_SYMLINK\n");
             Status = STATUS_INVALID_PARAMETER;
             goto end;
         }
 
-        KeQuerySystemTime(&time);
-        win_time_to_unix(time, &now);
-
-        fileref->fcb->type = BTRFS_FT_REG_FILE;
-        fileref->fcb->inode_item.mode &= ~__S_IFLNK;
-        fileref->fcb->inode_item.mode |= __S_IFREG;
-        fileref->fcb->inode_item.generation = fileref->fcb->Vcb->superblock.generation; // so we don't confuse btrfs send on Linux
-        fileref->fcb->inode_item.transid = fileref->fcb->Vcb->superblock.generation;
-        fileref->fcb->inode_item.sequence++;
-
-        if (!ccb->user_set_change_time)
-            fileref->fcb->inode_item.ctime = now;
-
-        if (!ccb->user_set_write_time)
-            fileref->fcb->inode_item.mtime = now;
-
-        fileref->fcb->atts &= ~FILE_ATTRIBUTE_REPARSE_POINT;
-
-        if (fileref->dc)
-            fileref->dc->type = fileref->fcb->type;
-
-        mark_fileref_dirty(fileref);
-
-        fileref->fcb->inode_item_changed = true;
-        mark_fcb_dirty(fileref->fcb);
-
-        fileref->fcb->subvol->root_item.ctransid = fcb->Vcb->superblock.generation;
-        fileref->fcb->subvol->root_item.ctime = now;
+        symlink_to_file(fcb, fileref, ccb);
     } else if (fcb->type == BTRFS_FT_REG_FILE) {
         LARGE_INTEGER time;
         struct btrfs_timespec now;

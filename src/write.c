@@ -5046,6 +5046,9 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         CcPurgeCacheSection(FileObject->SectionObjectPointer, &offset, *length, false);
     }
 
+    if (!paging_io && !fcb->ads && fcb->type == BTRFS_FT_SYMLINK)
+        symlink_to_file(fcb, fileref, ccb);
+
     newlength = fcb->ads ? fcb->adsdata.Length : fcb->inode_item.size;
 
     if (fcb->deleted)

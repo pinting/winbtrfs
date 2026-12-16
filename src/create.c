@@ -3716,6 +3716,9 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
                 return Status;
             }
         } else {
+            if (fileref->fcb->type == BTRFS_FT_SYMLINK)
+                symlink_to_file(fileref->fcb, fileref, NULL);
+
             Status = truncate_file(fileref->fcb, 0, Irp, rollback);
             if (!NT_SUCCESS(Status)) {
                 ERR("truncate_file returned %08lx\n", Status);

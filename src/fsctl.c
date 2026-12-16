@@ -3447,7 +3447,8 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
         return STATUS_ACCESS_DENIED;
     }
 
-    if (!fcb->ads && fcb->type != BTRFS_FT_REG_FILE && fcb->type != BTRFS_FT_SYMLINK)
+    // not into a symlink: its data is the target (see symlink_to_file)
+    if (!fcb->ads && fcb->type != BTRFS_FT_REG_FILE)
         return STATUS_INVALID_PARAMETER;
 
     // The VFS doesn't translate the HANDLE for us. Called from 32-bit userspace,

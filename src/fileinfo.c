@@ -3431,6 +3431,9 @@ static NTSTATUS set_end_of_file_information(device_extension* Vcb, PIRP Irp, PFI
 
     TRACE("setting new end to %I64x bytes (currently %I64x)\n", new_end_of_file, fcb->inode_item.size);
 
+    if (fcb->type == BTRFS_FT_SYMLINK && new_end_of_file != fcb->inode_item.size)
+        symlink_to_file(fcb, fileref, ccb);
+
     if (new_end_of_file < fcb->inode_item.size) {
         if (advance_only) {
             Status = STATUS_SUCCESS;
@@ -3579,6 +3582,9 @@ static NTSTATUS set_allocation_information(device_extension* Vcb, PIRP Irp, PFIL
     old_allocation_size = sector_align(fcb->inode_item.size, fcb->Vcb->superblock.sectorsize);
 
     TRACE("setting new allocation size to %I64x bytes (currently %I64x)\n", new_allocation_size, old_allocation_size);
+
+    if (fcb->type == BTRFS_FT_SYMLINK && new_allocation_size != old_allocation_size)
+        symlink_to_file(fcb, fileref, ccb);
 
     if (new_allocation_size < old_allocation_size) {
         TRACE("truncating file to %I64x bytes\n", new_allocation_size);

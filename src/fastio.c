@@ -397,8 +397,9 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
         return false;
     }
 
-    // if there mightn't be room for it, the IRP will find out
-    if (!reserve_for_fast_io(fcb, FileOffset, Length)) {
+    // a symlink becomes a regular file first (symlink_to_file), in the IRP; and if there mightn't be room
+    // for it, the IRP will find out
+    if ((!fcb->ads && fcb->type == BTRFS_FT_SYMLINK) || !reserve_for_fast_io(fcb, FileOffset, Length)) {
         ExReleaseResourceLite(&fcb->Vcb->tree_lock);
         FsRtlExitFileSystem();
         return false;
