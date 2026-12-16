@@ -526,6 +526,14 @@ end:
     ExReleaseResourceLite(&boot_lock);
 }
 
+// what a child holds on its device: its file object or, while a removal is pending, a reference on the device
+void release_volume_child_device(volume_child* vc) {
+    if (vc->fileobj)
+        ObDereferenceObject(vc->fileobj);
+    else if (vc->removal_pending)
+        ObDereferenceObject(vc->devobj);
+}
+
 void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lock) _Releases_exclusive_lock_(_Curr_->child_lock) _In_ volume_device_extension* vde,
                          _In_ volume_child* vc, _In_ bool skip_dev) {
     NTSTATUS Status;
@@ -664,7 +672,7 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
         }
     }
 
-    ObDereferenceObject(vc->fileobj);
+    release_volume_child_device(vc);
     ExFreePool(vc->pnp_name.Buffer);
     RemoveEntryList(&vc->list_entry);
     ExFreePool(vc);

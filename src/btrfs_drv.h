@@ -861,6 +861,9 @@ typedef struct {
     bool seeding;
     bool had_drive_letter;
     void* notification_entry;
+    PFILE_OBJECT notify_fileobj; // the file object its removal notifications name: only compared, it may be closed
+    bool removal_pending; // fileobj closed for a removal that may yet be cancelled; devobj referenced instead
+    bool locked_for_removal; // ... and the volume mounted on it locked for that
     ULONG disk_num;
     ULONG part_num;
     bool boot_volume;
@@ -1656,6 +1659,7 @@ NTSTATUS mountmgr_add_drive_letter(PDEVICE_OBJECT mountmgr, PUNICODE_STRING devp
 
 _Function_class_(DRIVER_NOTIFICATION_CALLBACK_ROUTINE)
 NTSTATUS __stdcall pnp_removal(PVOID NotificationStructure, PVOID Context);
+void release_volume_child_device(volume_child* vc);
 
 void free_vol(volume_device_extension* vde);
 

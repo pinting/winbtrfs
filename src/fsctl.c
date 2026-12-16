@@ -3208,6 +3208,9 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
     vc->devobj = DeviceObject;
     vc->fileobj = fileobj;
     vc->notification_entry = NULL;
+    vc->notify_fileobj = fileobj;
+    vc->removal_pending = false;
+    vc->locked_for_removal = false;
     vc->boot_volume = false;
 
     Status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0, fileobj,

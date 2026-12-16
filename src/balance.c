@@ -2887,7 +2887,7 @@ static NTSTATUS finish_removing_device(_Requires_exclusive_lock_held_(_Curr_->tr
                 ExFreePool(vc->pnp_name.Buffer);
                 RemoveEntryList(&vc->list_entry);
 
-                ObDereferenceObject(vc->fileobj);
+                release_volume_child_device(vc);
                 ExFreePool(vc);
 
                 break;

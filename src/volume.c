@@ -912,6 +912,187 @@ NTSTATUS mountmgr_add_drive_letter(PDEVICE_OBJECT mountmgr, PUNICODE_STRING devp
     return Status;
 }
 
+static volume_child* find_notified_child(pdo_device_extension* pdode, PFILE_OBJECT fileobj) {
+    LIST_ENTRY* le = pdode->children.Flink;
+
+    while (le != &pdode->children) {
+        volume_child* vc = CONTAINING_RECORD(le, volume_child, list_entry);
+
+        if (vc->notify_fileobj == fileobj)
+            return vc;
+
+        le = le->Flink;
+    }
+
+    return NULL;
+}
+
+// the file object the mounted volume sends its I/O to this child's device with
+static void set_child_fileobj(device_extension* Vcb, volume_child* vc, PFILE_OBJECT fileobj) {
+    LIST_ENTRY* le = Vcb->devices.Flink;
+
+    while (le != &Vcb->devices) {
+        device* dev = CONTAINING_RECORD(le, device, list_entry);
+
+        if (dev->devobj == vc->devobj)
+            dev->fileobj = fileobj;
+
+        le = le->Flink;
+    }
+}
+
+/* A device of ours (a partition) is to be removed - "Safely remove", say. PnP refuses while anything has it
+ * open, and so do we: what's mounted on it must be idle. It gets flushed and locked against new opens,
+ * and our file object on the device is closed: PnP vetoes the removal while it's open. A reference on the
+ * device keeps the pointers to it valid until the removal is cancelled (and the file object opened again)
+ * or done, when the device's interface goes and remove_volume_child lets go of it, as after a pulled disk. */
+static NTSTATUS query_remove_child(pdo_device_extension* pdode, PFILE_OBJECT fileobj) {
+    NTSTATUS Status = STATUS_SUCCESS;
+    volume_child* vc;
+    device_extension* Vcb = NULL;
+    KIRQL irql;
+
+    ExAcquireResourceExclusiveLite(&pdode->child_lock, true);
+
+    vc = find_notified_child(pdode, fileobj);
+
+    if (!vc || vc->boot_volume || vc->removal_pending || !vc->fileobj)
+        goto end;
+
+    if (pdode->vde && pdode->vde->mounted_device)
+        Vcb = pdode->vde->mounted_device->DeviceExtension;
+
+    if (Vcb) {
+        if (Vcb->scrub.thread || Vcb->balance.thread) {
+            Status = STATUS_DEVICE_BUSY;
+            goto end;
+        }
+
+        // no new opens from here on: from the moment the volume is found idle
+        IoAcquireVpbSpinLock(&irql);
+
+        if (Vcb->Vpb->Flags & VPB_LOCKED || Vcb->locked)
+            Status = STATUS_ACCESS_DENIED; // somebody else has locked it
+        else {
+            Vcb->Vpb->Flags |= VPB_LOCKED;
+            Vcb->locked = true;
+            Vcb->locked_fileobj = NULL;
+            Vcb->lock_paused_balance = false;
+        }
+
+        IoReleaseVpbSpinLock(irql);
+
+        if (!NT_SUCCESS(Status))
+            goto end;
+
+        ExAcquireResourceExclusiveLite(&Vcb->fileref_lock, true);
+
+        if (Vcb->root_fileref && Vcb->root_fileref->fcb && (Vcb->root_fileref->open_count > 0 || has_open_children(Vcb->root_fileref)))
+            Status = STATUS_ACCESS_DENIED;
+
+        ExReleaseResourceLite(&Vcb->fileref_lock);
+
+        if (NT_SUCCESS(Status)) {
+            ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+            flush_fcb_caches(Vcb);
+
+            if (Vcb->need_write && !Vcb->readonly)
+                Status = do_write(Vcb, NULL);
+
+            free_trees(Vcb);
+
+            if (NT_SUCCESS(Status))
+                set_child_fileobj(Vcb, vc, NULL);
+
+            ExReleaseResourceLite(&Vcb->tree_lock);
+        }
+
+        if (!NT_SUCCESS(Status)) {
+            WARN("refusing the removal of a device of a mounted volume: %08lx\n", Status);
+            do_unlock_volume(Vcb);
+            goto end;
+        }
+
+        vc->locked_for_removal = true;
+    }
+
+    ObReferenceObject(vc->devobj);
+    ObDereferenceObject(vc->fileobj);
+    vc->fileobj = NULL;
+    vc->removal_pending = true;
+
+end:
+    ExReleaseResourceLite(&pdode->child_lock);
+
+    return Status;
+}
+
+// the removal was refused (by someone else): the child gets its file object back and its volume opens again
+static void cancel_remove_child(pdo_device_extension* pdode, PFILE_OBJECT fileobj) {
+    NTSTATUS Status;
+    volume_child* vc;
+    device_extension* Vcb = NULL;
+    UNICODE_STRING path;
+    PFILE_OBJECT newfo;
+    PDEVICE_OBJECT newdo;
+
+    ExAcquireResourceExclusiveLite(&pdode->child_lock, true);
+
+    vc = find_notified_child(pdode, fileobj);
+
+    if (!vc || !vc->removal_pending)
+        goto end;
+
+    if (pdode->vde && pdode->vde->mounted_device)
+        Vcb = pdode->vde->mounted_device->DeviceExtension;
+
+    // pnp_name is the device's symbolic link without its "\??"
+    path.Length = path.MaximumLength = vc->pnp_name.Length + (3 * sizeof(WCHAR));
+    path.Buffer = ExAllocatePoolWithTag(PagedPool, path.Length, ALLOC_TAG);
+
+    if (!path.Buffer)
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+    else {
+        path.Buffer[0] = '\\';
+        path.Buffer[1] = '?';
+        path.Buffer[2] = '?';
+        RtlCopyMemory(&path.Buffer[3], vc->pnp_name.Buffer, vc->pnp_name.Length);
+
+        Status = IoGetDeviceObjectPointer(&path, FILE_READ_ATTRIBUTES, &newfo, &newdo);
+
+        ExFreePool(path.Buffer);
+
+        if (NT_SUCCESS(Status) && newdo != vc->devobj) {
+            ObDereferenceObject(newfo);
+            Status = STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+    }
+
+    if (NT_SUCCESS(Status)) {
+        vc->fileobj = newfo;
+        vc->removal_pending = false;
+        ObDereferenceObject(vc->devobj); // (the file object references it now)
+
+        if (Vcb) {
+            ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+            set_child_fileobj(Vcb, vc, newfo);
+            ExReleaseResourceLite(&Vcb->tree_lock);
+        }
+    } else // the device is used without a file object, as it was while the removal was pending
+        ERR("couldn't open the device again after a cancelled removal: %08lx\n", Status);
+
+    if (vc->locked_for_removal) {
+        if (Vcb)
+            do_unlock_volume(Vcb);
+
+        vc->locked_for_removal = false;
+    }
+
+end:
+    ExReleaseResourceLite(&pdode->child_lock);
+}
+
 _Function_class_(DRIVER_NOTIFICATION_CALLBACK_ROUTINE)
 NTSTATUS __stdcall pnp_removal(PVOID NotificationStructure, PVOID Context) {
     TARGET_DEVICE_REMOVAL_NOTIFICATION* tdrn = (TARGET_DEVICE_REMOVAL_NOTIFICATION*)NotificationStructure;
@@ -919,10 +1100,13 @@ NTSTATUS __stdcall pnp_removal(PVOID NotificationStructure, PVOID Context) {
 
     if (RtlCompareMemory(&tdrn->Event, &GUID_TARGET_DEVICE_QUERY_REMOVE, sizeof(GUID)) == sizeof(GUID)) {
         TRACE("GUID_TARGET_DEVICE_QUERY_REMOVE\n");
-
-        if (pdode->vde && pdode->vde->mounted_device)
-            pnp_query_remove_device(pdode->vde->mounted_device, NULL);
+        return query_remove_child(pdode, tdrn->FileObject);
+    } else if (RtlCompareMemory(&tdrn->Event, &GUID_TARGET_DEVICE_REMOVE_CANCELLED, sizeof(GUID)) == sizeof(GUID)) {
+        TRACE("GUID_TARGET_DEVICE_REMOVE_CANCELLED\n");
+        cancel_remove_child(pdode, tdrn->FileObject);
     }
+
+    // GUID_TARGET_DEVICE_REMOVE_COMPLETE: the device's interface goes too, and volume_removal sees to it
 
     return STATUS_SUCCESS;
 }
@@ -1272,6 +1456,9 @@ void add_volume_device(struct btrfs_super_block* sb, PUNICODE_STRING devpath, ui
     vc->devid = sb->dev_item.devid;
     vc->generation = sb->generation;
     vc->notification_entry = NULL;
+    vc->notify_fileobj = FileObject;
+    vc->removal_pending = false;
+    vc->locked_for_removal = false;
     vc->boot_volume = false;
 
     Status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0, FileObject,
