@@ -2509,6 +2509,12 @@ static NTSTATUS invalidate_volumes(PIRP Irp) {
 
                 Vcb->removing = true;
 
+                /* Our own count while we work, as dismount and PnP removal hold theirs: whoever drops it
+                 * to 0 uninits the volume. Seeing 0 and uninitting, as before, raced with them: both
+                 * uninitted it (bugcheck 0xA in ExDeleteResourceLite <- reap_fcb <- uninit, harness F22:
+                 * a USB disk pulled while Windows invalidated its volumes). */
+                InterlockedIncrement(&Vcb->open_files);
+
                 ExReleaseResourceLite(&Vcb->tree_lock);
 
                 CcWaitForCurrentLazyWriterActivity();
@@ -2528,6 +2534,10 @@ static NTSTATUS invalidate_volumes(PIRP Irp) {
                     ERR("do_write returned %08lx\n", Status);
                     ExReleaseResourceLite(&Vcb->tree_lock);
                     ExFreePool(newvpb);
+
+                    if (InterlockedDecrement(&Vcb->open_files) == 0) // (removing: as the last close would)
+                        uninit(Vcb);
+
                     ObDereferenceObject(devobj);
                     goto end;
                 }
@@ -2553,7 +2563,9 @@ static NTSTATUS invalidate_volumes(PIRP Irp) {
                 if (free_newvpb)
                     ExFreePool(newvpb);
 
-                if (Vcb->open_files == 0)
+                purge_fcb_caches(Vcb); // (see dismount_volume)
+
+                if (InterlockedDecrement(&Vcb->open_files) == 0)
                     uninit(Vcb);
 
                 ObDereferenceObject(devobj);
