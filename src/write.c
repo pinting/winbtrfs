@@ -29,6 +29,7 @@ _Function_class_(IO_COMPLETION_ROUTINE)
 static NTSTATUS __stdcall write_data_completion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID conptr);
 
 static NTSTATUS remove_fcb_extent(fcb* fcb, extent* ext, LIST_ENTRY* rollback) __attribute__((nonnull(1, 2)));
+static NTSTATUS add_insert_extent_rollback(LIST_ENTRY* rollback, fcb* fcb, extent* ext) __attribute__((nonnull(1,2,3)));
 
 extern tPsUpdateDiskCounters fPsUpdateDiskCounters;
 extern tCcCopyWriteEx fCcCopyWriteEx;
@@ -2851,6 +2852,45 @@ void add_extent(_In_ fcb* fcb, _In_ LIST_ENTRY* prevextle, _In_ __drv_aliasesMem
     InsertTailList(&fcb->extents, &newext->list_entry);
 }
 
+static void free_extent(extent* ext) {
+    if (ext->csum)
+        ExFreePool(ext->csum);
+
+    ExFreePool(ext);
+}
+
+/* excise_extents changes the inode's nbytes only as the rollback will undo it: by the bytes of an extent
+ * whose removal or insertion is recorded, once it's recorded. It used to take off the bytes it cut out
+ * first, and to put in the pieces of a split extent unrecorded, so that a failure - an allocation, under
+ * memory pressure - left nbytes wrong (btrfs check: "nbytes wrong", harness F17), or a rollback left the
+ * old extent and its pieces both in the file. */
+static void count_removed_extent(fcb* fcb, extent* ext) {
+    if (ext->extent_data.disk_num_bytes != 0) {
+        fcb->inode_item.nbytes -= ext->extent_data.num_bytes;
+        fcb->inode_item_changed = true;
+    }
+}
+
+// newext, a piece of a split extent, is in fcb->extents: if it can't be recorded, it's taken out and freed
+static NTSTATUS record_split_extent(fcb* fcb, extent* newext, LIST_ENTRY* rollback) {
+    if (rollback) {
+        NTSTATUS Status = add_insert_extent_rollback(rollback, fcb, newext);
+
+        if (!NT_SUCCESS(Status)) {
+            RemoveEntryList(&newext->list_entry);
+            free_extent(newext);
+            return Status;
+        }
+    }
+
+    if (newext->extent_data.disk_num_bytes != 0) {
+        fcb->inode_item.nbytes += newext->extent_data.num_bytes;
+        fcb->inode_item_changed = true;
+    }
+
+    return STATUS_SUCCESS;
+}
+
 __attribute__((nonnull(1,2)))
 NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data,
                         uint64_t end_data, PIRP Irp, LIST_ENTRY* rollback) {
@@ -2893,9 +2933,6 @@ NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data,
                         if (ed->disk_num_bytes != 0) {
                             chunk* c;
 
-                            fcb->inode_item.nbytes -= len;
-                            fcb->inode_item_changed = true;
-
                             c = get_chunk_from_address(Vcb, ed->disk_bytenr);
 
                             if (!c) {
@@ -2916,13 +2953,10 @@ NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data,
                         Status = remove_fcb_extent(fcb, ext, rollback);
                         if (!NT_SUCCESS(Status))
                             goto end;
+
+                        count_removed_extent(fcb, ext);
                     } else if (start_data <= ext->offset && end_data < ext->offset + len) { // remove beginning
                         extent* newext;
-
-                        if (ed->disk_num_bytes != 0) {
-                            fcb->inode_item.nbytes -= end_data - ext->offset;
-                            fcb->inode_item_changed = true;
-                        }
 
                         newext = ExAllocatePoolWithTag(PagedPool, offsetof(extent, extent_data) + sizeof(struct btrfs_file_extent_item), ALLOC_TAG);
                         if (!newext) {
@@ -2974,18 +3008,21 @@ NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data,
                         } else
                             newext->csum = NULL;
 
+                        Status = remove_fcb_extent(fcb, ext, rollback);
+                        if (!NT_SUCCESS(Status)) {
+                            free_extent(newext);
+                            goto end;
+                        }
+
+                        count_removed_extent(fcb, ext);
+
                         add_extent(fcb, &ext->list_entry, newext);
 
-                        Status = remove_fcb_extent(fcb, ext, rollback);
+                        Status = record_split_extent(fcb, newext, rollback);
                         if (!NT_SUCCESS(Status))
                             goto end;
                     } else if (start_data > ext->offset && end_data >= ext->offset + len) { // remove end
                         extent* newext;
-
-                        if (ed->disk_num_bytes != 0) {
-                            fcb->inode_item.nbytes -= ext->offset + len - start_data;
-                            fcb->inode_item_changed = true;
-                        }
 
                         newext = ExAllocatePoolWithTag(PagedPool, offsetof(extent, extent_data) + sizeof(struct btrfs_file_extent_item), ALLOC_TAG);
                         if (!newext) {
@@ -3036,9 +3073,17 @@ NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data,
                         } else
                             newext->csum = NULL;
 
+                        Status = remove_fcb_extent(fcb, ext, rollback);
+                        if (!NT_SUCCESS(Status)) {
+                            free_extent(newext);
+                            goto end;
+                        }
+
+                        count_removed_extent(fcb, ext);
+
                         InsertHeadList(&ext->list_entry, &newext->list_entry);
 
-                        Status = remove_fcb_extent(fcb, ext, rollback);
+                        Status = record_split_extent(fcb, newext, rollback);
                         if (!NT_SUCCESS(Status))
                             goto end;
                     } else if (start_data > ext->offset && end_data < ext->offset + len) { // remove middle
@@ -3046,9 +3091,6 @@ NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data,
 
                         if (ed->disk_num_bytes != 0) {
                             chunk* c;
-
-                            fcb->inode_item.nbytes -= end_data - start_data;
-                            fcb->inode_item_changed = true;
 
                             c = get_chunk_from_address(Vcb, ed->disk_bytenr);
 
@@ -3168,10 +3210,26 @@ NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data,
                             newext2->csum = NULL;
                         }
 
+                        Status = remove_fcb_extent(fcb, ext, rollback);
+                        if (!NT_SUCCESS(Status)) {
+                            free_extent(newext1);
+                            free_extent(newext2);
+                            goto end;
+                        }
+
+                        count_removed_extent(fcb, ext);
+
                         InsertHeadList(&ext->list_entry, &newext1->list_entry);
+
+                        Status = record_split_extent(fcb, newext1, rollback);
+                        if (!NT_SUCCESS(Status)) {
+                            free_extent(newext2);
+                            goto end;
+                        }
+
                         add_extent(fcb, &newext1->list_entry, newext2);
 
-                        Status = remove_fcb_extent(fcb, ext, rollback);
+                        Status = record_split_extent(fcb, newext2, rollback);
                         if (!NT_SUCCESS(Status))
                             goto end;
                     }
@@ -3355,14 +3413,15 @@ NTSTATUS insert_extent_chunk(_In_ device_extension* Vcb, _In_ fcb* fcb, _In_ chu
 
     ExFreePool(ed);
 
+    // counted with its rollback item, which takes it off again (before, a failure below took off what wasn't counted)
+    fcb->inode_item.nbytes += ram_bytes;
+
     Status = space_list_subtract(c, address, length, rollback);
     if (!NT_SUCCESS(Status))
         return Status;
 
     c->used += length;
     note_data_allocation(Vcb, length);
-
-    fcb->inode_item.nbytes += ram_bytes;
 
     fcb->extents_changed = true;
     fcb->inode_item_changed = true;
