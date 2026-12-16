@@ -1697,18 +1697,29 @@ static NTSTATUS is_volume_mounted(device_extension* Vcb, PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS fs_get_statistics(void* buffer, DWORD buflen, ULONG_PTR* retlen) {
+static NTSTATUS fs_get_statistics(device_extension* Vcb, void* buffer, DWORD buflen, ULONG_PTR* retlen) {
     FILESYSTEM_STATISTICS* fss;
 
-    WARN("STUB: FSCTL_FILESYSTEM_GET_STATISTICS\n");
-
-    // This is hideously wrong, but at least it stops SMB from breaking
+    // One structure with the volume's totals, where Windows' file systems give one per processor (a caller
+    // adds them up). There are no NTFS-specific statistics after it.
 
     if (buflen < sizeof(FILESYSTEM_STATISTICS))
         return STATUS_BUFFER_TOO_SMALL;
 
     fss = buffer;
     RtlZeroMemory(fss, sizeof(FILESYSTEM_STATISTICS));
+
+    if (Vcb && Vcb->type == VCB_TYPE_FS) {
+        fss->UserFileReads = Vcb->stats.UserFileReads;
+        fss->UserFileReadBytes = Vcb->stats.UserFileReadBytes;
+        fss->UserDiskReads = Vcb->stats.UserDiskReads;
+        fss->UserFileWrites = Vcb->stats.UserFileWrites;
+        fss->UserFileWriteBytes = Vcb->stats.UserFileWriteBytes;
+        fss->UserDiskWrites = Vcb->stats.UserDiskWrites;
+        fss->MetaDataWrites = Vcb->stats.MetaDataWrites;
+        fss->MetaDataWriteBytes = Vcb->stats.MetaDataWriteBytes;
+        fss->MetaDataDiskWrites = Vcb->stats.MetaDataDiskWrites;
+    }
 
     fss->Version = 1;
     fss->FileSystemType = FILESYSTEM_STATISTICS_TYPE_NTFS;
@@ -5616,7 +5627,8 @@ NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type) {
             break;
 
         case FSCTL_FILESYSTEM_GET_STATISTICS:
-            Status = fs_get_statistics(Irp->AssociatedIrp.SystemBuffer, IrpSp->Parameters.FileSystemControl.OutputBufferLength, &Irp->IoStatus.Information);
+            Status = fs_get_statistics(DeviceObject->DeviceExtension, Irp->AssociatedIrp.SystemBuffer, IrpSp->Parameters.FileSystemControl.OutputBufferLength,
+                                       &Irp->IoStatus.Information);
             break;
 
         case FSCTL_GET_NTFS_VOLUME_DATA:

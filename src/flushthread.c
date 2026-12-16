@@ -1754,6 +1754,17 @@ NTSTATUS do_tree_writes(device_extension* Vcb, LIST_ENTRY* tree_writes, bool no_
         le = le->Flink;
     }
 
+    le = tree_writes->Flink;
+    while (le != tree_writes) {
+        tw = CONTAINING_RECORD(le, tree_write, list_entry);
+
+        add_stat(&Vcb->stats.MetaDataWrites, 1);
+        add_stat(&Vcb->stats.MetaDataWriteBytes, tw->length);
+        add_stat(&Vcb->stats.MetaDataDiskWrites, 1);
+
+        le = le->Flink;
+    }
+
     num_bits = 0;
 
     le = tree_writes->Flink;

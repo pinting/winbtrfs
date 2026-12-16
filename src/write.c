@@ -5459,6 +5459,9 @@ static NTSTATUS write_file_once(device_extension* Vcb, PIRP Irp, bool wait, bool
     }
 
     if (NT_SUCCESS(Status)) {
+        if (Irp->Flags & IRP_NOCACHE && fcb && fcb != Vcb->volume_fcb)
+            count_disk_io(Vcb, true, IrpSp->Parameters.Write.Length);
+
         if (diskacc && Status != STATUS_PENDING && Irp->Flags & IRP_NOCACHE) {
             PETHREAD thread = NULL;
 

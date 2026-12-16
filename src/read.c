@@ -3493,6 +3493,9 @@ NTSTATUS do_read(PIRP Irp, bool wait, ULONG* bytes_read) {
 
         Irp->IoStatus.Information = *bytes_read;
 
+        if (NT_SUCCESS(Status))
+            count_disk_io(fcb->Vcb, false, *bytes_read);
+
         if (diskacc && Status != STATUS_PENDING) {
             PETHREAD thread = NULL;
 

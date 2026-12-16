@@ -831,6 +831,7 @@ typedef struct _device_extension {
     NPAGED_LOOKASIDE_LIST range_lock_lookaside;
     NPAGED_LOOKASIDE_LIST fcb_np_lookaside;
     LIST_ENTRY list_entry;
+    FILESYSTEM_STATISTICS stats; // counters for FSCTL_FILESYSTEM_GET_STATISTICS, updated with interlocked adds
 } device_extension;
 
 typedef struct {
@@ -1101,6 +1102,24 @@ uint64_t fcb_extents_end(fcb* fcb);
 #else
 #define file_object_type (*IoFileObjectType)
 #endif
+
+// FSCTL_FILESYSTEM_GET_STATISTICS: a read or write of a file's data that went to the disk (paging or
+// non-cached I/O, as NTFS counts it), and a write of metadata
+static __inline void add_stat(ULONG* counter, ULONG n) {
+    InterlockedExchangeAdd((LONG*)counter, (LONG)n);
+}
+
+static __inline void count_disk_io(device_extension* Vcb, bool write, ULONG bytes) {
+    if (write) {
+        add_stat(&Vcb->stats.UserFileWrites, 1);
+        add_stat(&Vcb->stats.UserFileWriteBytes, bytes);
+        add_stat(&Vcb->stats.UserDiskWrites, 1);
+    } else {
+        add_stat(&Vcb->stats.UserFileReads, 1);
+        add_stat(&Vcb->stats.UserFileReadBytes, bytes);
+        add_stat(&Vcb->stats.UserDiskReads, 1);
+    }
+}
 NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject, _In_ bool make_orphan, _In_opt_ PIRP Irp, _In_ LIST_ENTRY* rollback);
 NTSTATUS chunk_lock_range(_In_ device_extension* Vcb, _In_ chunk* c, _In_ uint64_t start,
                           _In_ uint64_t length);
