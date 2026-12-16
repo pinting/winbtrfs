@@ -860,6 +860,7 @@ void read_registry(PUNICODE_STRING regpath, bool refresh) {
 
                 if (!log_device.Buffer) {
                     ERR("out of memory\n");
+                    log_device.Length = log_device.MaximumLength = 0; // (a length without a buffer was compared, or opened, later)
                     ExFreePool(kvfi);
                     ZwClose(h);
                     return;
@@ -937,6 +938,7 @@ void read_registry(PUNICODE_STRING regpath, bool refresh) {
 
                 if (!log_file.Buffer) {
                     ERR("out of memory\n");
+                    log_file.Length = log_file.MaximumLength = 0; // (a length without a buffer was compared, or opened, later)
                     ExFreePool(kvfi);
                     ZwClose(h);
                     return;
