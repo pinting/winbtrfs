@@ -3194,6 +3194,12 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
         goto end;
     }
 
+    // a file's parent has to be a directory: "file\name" names nothing (only directories have hash lists)
+    if (related->fcb->type != BTRFS_FT_DIR) {
+        Status = STATUS_INVALID_PARAMETER;
+        goto end;
+    }
+
     SeCaptureSubjectContext(&subjcont);
 
     ExAcquireResourceSharedLite(related->fcb->Header.Resource, true);
@@ -3813,6 +3819,12 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
             ERR("open_fileref returned %08lx\n", Status);
             goto end;
         }
+    }
+
+    // a link's parent has to be a directory, as a rename's
+    if (related->fcb->type != BTRFS_FT_DIR) {
+        Status = STATUS_INVALID_PARAMETER;
+        goto end;
     }
 
     SeCaptureSubjectContext(&subjcont);
