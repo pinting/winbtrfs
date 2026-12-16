@@ -3068,6 +3068,16 @@ static __inline bool called_from_lxss() {
 #define called_from_lxss() false
 #endif
 
+// The access a newly created file or stream is opened with: what its creator asked for, the parent's
+// access check having allowed the create. MAXIMUM_ALLOWED asks for all of it - passed on as it is,
+// it left a handle without any access.
+static ACCESS_MASK new_file_access(ACCESS_MASK desired) {
+    if (desired & MAXIMUM_ALLOWED)
+        return (desired & ~MAXIMUM_ALLOWED) | FILE_ALL_ACCESS;
+
+    return desired;
+}
+
 static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lock_held_(_Curr_->fcb_lock) device_extension* Vcb,
                             PFILE_OBJECT FileObject, file_ref* related, bool loaded_related, PUNICODE_STRING fnus, ULONG disposition, ULONG options,
                             file_ref** existing_fileref, LIST_ENTRY* rollback) {
@@ -3207,7 +3217,7 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
             goto end;
         }
 
-        IoSetShareAccess(IrpSp->Parameters.Create.SecurityContext->DesiredAccess, IrpSp->Parameters.Create.ShareAccess,
+        IoSetShareAccess(new_file_access(IrpSp->Parameters.Create.SecurityContext->DesiredAccess), IrpSp->Parameters.Create.ShareAccess,
                          FileObject, &fileref->fcb->share_access);
     } else {
         ACCESS_MASK granted_access;
@@ -3254,7 +3264,7 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
             goto end;
         }
 
-        IoSetShareAccess(IrpSp->Parameters.Create.SecurityContext->DesiredAccess, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access);
+        IoSetShareAccess(new_file_access(IrpSp->Parameters.Create.SecurityContext->DesiredAccess), IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access);
 
         send_notification_fileref(fileref, options & FILE_DIRECTORY_FILE ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED, NULL);
         queue_notification_fcb(fileref->parent, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED, NULL);
@@ -3291,7 +3301,7 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
     RtlInitUnicodeString(&ccb->query_string, NULL);
     ccb->has_wildcard = false;
     ccb->specific_file = false;
-    ccb->access = IrpSp->Parameters.Create.SecurityContext->DesiredAccess;
+    ccb->access = new_file_access(IrpSp->Parameters.Create.SecurityContext->DesiredAccess);
     ccb->case_sensitive = IrpSp->Flags & SL_CASE_SENSITIVE;
     ccb->reserving = false;
     ccb->lxss = called_from_lxss();
@@ -4848,7 +4858,7 @@ loaded:
                                 options, Irp, rollback, opctx);
         } else {
             Irp->IoStatus.Information = NT_SUCCESS(Status) ? FILE_CREATED : 0;
-            granted_access = IrpSp->Parameters.Create.SecurityContext->DesiredAccess;
+            granted_access = new_file_access(IrpSp->Parameters.Create.SecurityContext->DesiredAccess);
         }
     }
 
