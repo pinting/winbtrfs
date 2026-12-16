@@ -1743,7 +1743,8 @@ static __inline bool write_fcb_compressed(fcb* fcb) {
     if (fcb->inode_item.flags & BTRFS_INODE_NOCOMPRESS)
         return false;
 
-    if (fcb->inode_item.flags & BTRFS_INODE_COMPRESS || fcb->Vcb->options.compress)
+    // the btrfs.compression property asks for compression too, as the COMPRESS flag does
+    if (fcb->inode_item.flags & BTRFS_INODE_COMPRESS || fcb->prop_compression != PropCompression_None || fcb->Vcb->options.compress)
         return true;
 
     return false;

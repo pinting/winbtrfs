@@ -1421,6 +1421,12 @@ static NTSTATUS set_inode_info(PFILE_OBJECT FileObject, void* data, ULONG length
             break;
         }
 
+        // asking for compression undoes the NOCOMPRESS flag that an incompressible start set
+        if (fcb->prop_compression != PropCompression_None && fcb->inode_item.flags & BTRFS_INODE_NOCOMPRESS) {
+            fcb->inode_item.flags &= ~BTRFS_INODE_NOCOMPRESS;
+            fcb->inode_item_changed = true;
+        }
+
         fcb->prop_compression_changed = true;
     }
 

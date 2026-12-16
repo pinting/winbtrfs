@@ -1033,9 +1033,12 @@ static NTSTATUS write_compressed_batch(fcb* fcb, uint8_t type, uint64_t start_da
         ExFreePool(parts[i].cj);
     }
 
-    // check if first 128 KB of file is incompressible
+    /* If the first 128 KB of a file is incompressible, give up compressing the file - unless compression
+     * was asked for it by name, with the btrfs.compression property: then the start of the file (a disk
+     * image's header, say) says little about the rest. */
 
-    if (start_data == 0 && parts[0].compression_type == BTRFS_COMPRESS_NONE && !fcb->Vcb->options.compress_force) {
+    if (start_data == 0 && parts[0].compression_type == BTRFS_COMPRESS_NONE && !fcb->Vcb->options.compress_force &&
+        fcb->prop_compression == PropCompression_None) {
         TRACE("adding nocompress flag to subvol %I64x, inode %I64x\n", fcb->subvol->id, fcb->inode);
 
         fcb->inode_item.flags |= BTRFS_INODE_NOCOMPRESS;
