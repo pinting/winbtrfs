@@ -5910,6 +5910,14 @@ static NTSTATUS __stdcall drv_power(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP 
         }
 
         PoStartNextPowerIrp(Irp);
+
+        if (vde->detached) { // (see drv_pnp)
+            Status = STATUS_NO_SUCH_DEVICE;
+            Irp->IoStatus.Status = Status;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            goto exit;
+        }
+
         IoSkipCurrentIrpStackLocation(Irp);
         Status = PoCallDriver(vde->attached_device, Irp);
 
@@ -5961,6 +5969,13 @@ static NTSTATUS __stdcall drv_system_control(_In_ PDEVICE_OBJECT DeviceObject, _
 
     if (Vcb && Vcb->type == VCB_TYPE_VOLUME) {
         volume_device_extension* vde = DeviceObject->DeviceExtension;
+
+        if (vde->detached) { // (see drv_pnp)
+            Status = STATUS_NO_SUCH_DEVICE;
+            Irp->IoStatus.Status = Status;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            goto exit;
+        }
 
         IoSkipCurrentIrpStackLocation(Irp);
 

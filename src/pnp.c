@@ -593,6 +593,15 @@ NTSTATUS __stdcall drv_pnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
         goto exit;
     } else if (Vcb && Vcb->type == VCB_TYPE_VOLUME) {
         volume_device_extension* vde = DeviceObject->DeviceExtension;
+
+        /* A volume device detached from its stack - deleted while still open, by remove_volume_child - has
+         * nothing below it: what it was attached to may be gone (bugcheck 0x3B in IofCallDriver, an
+         * IRP_MN_QUERY_DEVICE_RELATIONS for such a volume's handle, harness F15 in WinLUKS). */
+        if (vde->detached) {
+            Status = STATUS_NO_SUCH_DEVICE;
+            goto end;
+        }
+
         IoSkipCurrentIrpStackLocation(Irp);
         Status = IoCallDriver(vde->attached_device, Irp);
         goto exit;
