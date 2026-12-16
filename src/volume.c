@@ -86,7 +86,9 @@ void free_vol(volume_device_extension* vde) {
         ExFreePool(vde->pdode);
 
     pdo = vde->pdo;
-    IoDeleteDevice(vde->device);
+
+    if (!vde->device_deleted) // see remove_volume_child
+        IoDeleteDevice(vde->device);
 
     if (!no_pnp)
         IoDeleteDevice(pdo);

@@ -687,6 +687,16 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
 
         if (vde->open_count == 0)
             remove = true;
+        else {
+            /* Somebody still has the volume device open, and vol_close frees the rest after the last close.
+             * But the device goes now, and with it its name, made from the file system's UUID: else, should
+             * the file system come back before that close, its new volume device can't be created
+             * (STATUS_OBJECT_NAME_COLLISION in AddDevice) and it never appears. The device extension stays
+             * valid until the last file object on the device is closed. Under child_lock, which vol_close
+             * holds while it counts the last close. */
+            vde->device_deleted = true;
+            IoDeleteDevice(vde->device);
+        }
 
         ExReleaseResourceLite(&pdode->child_lock);
 

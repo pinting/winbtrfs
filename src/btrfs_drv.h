@@ -879,6 +879,7 @@ typedef struct _volume_device_extension {
     PDEVICE_OBJECT attached_device;
     bool removing;
     bool dead;
+    bool device_deleted;
     LONG open_count;
 } volume_device_extension;
 
