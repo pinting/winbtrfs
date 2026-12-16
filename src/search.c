@@ -682,8 +682,7 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
         if (!NT_SUCCESS(Status))
             WARN("IoSetDeviceInterfaceState returned %08lx\n", Status);
 
-        if (vde->pdo->AttachedDevice)
-            IoDetachDevice(vde->pdo);
+        detach_vol(vde);
 
         if (vde->open_count == 0)
             remove = true;

@@ -47,6 +47,16 @@ NTSTATUS vol_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
+/* The volume device is detached from the device it was attached to, which isn't always the PDO: with Driver
+ * Verifier, a filter of its own is in between. IoDetachDevice(pdo) detached that filter, and deleting the
+ * volume device, still attached to it, bugchecked (DRIVER_VERIFIER_IOMANAGER_VIOLATION 0x201). */
+void detach_vol(volume_device_extension* vde) {
+    if (!vde->detached && vde->attached_device) {
+        IoDetachDevice(vde->attached_device);
+        vde->detached = true;
+    }
+}
+
 void free_vol(volume_device_extension* vde) {
     PDEVICE_OBJECT pdo;
 
@@ -63,8 +73,7 @@ void free_vol(volume_device_extension* vde) {
 
     ExDeleteResourceLite(&vde->pdode->child_lock);
 
-    if (vde->pdo->AttachedDevice)
-        IoDetachDevice(vde->pdo);
+    detach_vol(vde);
 
     while (!IsListEmpty(&vde->pdode->children)) {
         volume_child* vc = CONTAINING_RECORD(RemoveHeadList(&vde->pdode->children), volume_child, list_entry);
