@@ -869,41 +869,94 @@ typedef struct {
     unsigned int inlen;
     unsigned int outlen;
     calc_job* cj;
+    chunk* c;
+    uint64_t address;
 } comp_part;
 
-NTSTATUS write_compressed(fcb* fcb, uint64_t start_data, uint64_t end_data, void* data, PIRP Irp, LIST_ENTRY* rollback) {
-    NTSTATUS Status;
-    uint64_t i;
-    unsigned int num_parts = (unsigned int)sector_align(end_data - start_data, COMPRESSED_EXTENT_SIZE) / COMPRESSED_EXTENT_SIZE;
-    uint8_t type;
-    comp_part* parts;
-    unsigned int buflen = 0;
-    uint8_t* buf;
-    chunk* c = NULL;
-    LIST_ENTRY* le;
-    uint64_t address, extaddr;
-    void* csum = NULL;
+// The most parts compressed at once: their buffers, and the one they're joined into, are allocated for them.
+#define COMPRESS_BATCH_PARTS 32
 
-    if (fcb->Vcb->options.compress_type != 0 && fcb->prop_compression == PropCompression_None)
-        type = fcb->Vcb->options.compress_type;
-    else {
-        if (!(fcb->Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_COMPRESS_ZSTD) && fcb->prop_compression == PropCompression_ZSTD)
-            type = BTRFS_COMPRESS_ZSTD;
-        else if (fcb->Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_COMPRESS_ZSTD && fcb->prop_compression != PropCompression_Zlib && fcb->prop_compression != PropCompression_LZO)
-            type = BTRFS_COMPRESS_ZSTD;
-        else if (!(fcb->Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_COMPRESS_LZO) && fcb->prop_compression == PropCompression_LZO)
-            type = BTRFS_COMPRESS_LZO;
-        else if (fcb->Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_COMPRESS_LZO && fcb->prop_compression != PropCompression_Zlib)
-            type = BTRFS_COMPRESS_LZO;
-        else
-            type = BTRFS_COMPRESS_ZLIB;
+// Takes len bytes of free data space, from a chunk there is or from a new one.
+static NTSTATUS alloc_compressed_space(device_extension* Vcb, unsigned int len, chunk** pc, uint64_t* address,
+                                       LIST_ENTRY* rollback) {
+    NTSTATUS Status;
+    LIST_ENTRY* le;
+    chunk* c;
+
+    ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
+
+    le = Vcb->chunks.Flink;
+    while (le != &Vcb->chunks) {
+        c = CONTAINING_RECORD(le, chunk, list_entry);
+
+        if (!c->readonly && !c->reloc) {
+            acquire_chunk_lock(c, Vcb);
+
+            if (c->chunk_item->type == Vcb->data_flags && (c->chunk_item->length - c->used) >= len &&
+                find_data_address_in_chunk(Vcb, c, len, address)) {
+                Status = space_list_subtract(c, *address, len, rollback);
+                if (NT_SUCCESS(Status)) {
+                    c->used += len;
+                    note_data_allocation(Vcb, len);
+                    *pc = c;
+                }
+
+                release_chunk_lock(c, Vcb);
+                ExReleaseResourceLite(&Vcb->chunk_lock);
+
+                return Status;
+            }
+
+            release_chunk_lock(c, Vcb);
+        }
+
+        le = le->Flink;
     }
 
-    Status = excise_extents(fcb->Vcb, fcb, start_data, end_data, Irp, rollback);
+    ExReleaseResourceLite(&Vcb->chunk_lock);
+
+    ExAcquireResourceExclusiveLite(&Vcb->chunk_lock, true);
+    Status = alloc_chunk(Vcb, Vcb->data_flags, &c, false);
+    ExReleaseResourceLite(&Vcb->chunk_lock);
+
     if (!NT_SUCCESS(Status)) {
-        ERR("excise_extents returned %08lx\n", Status);
+        TRACE("alloc_chunk returned %08lx\n", Status);
         return Status;
     }
+
+    acquire_chunk_lock(c, Vcb);
+
+    if (find_data_address_in_chunk(Vcb, c, len, address)) {
+        Status = space_list_subtract(c, *address, len, rollback);
+        if (NT_SUCCESS(Status)) {
+            c->used += len;
+            note_data_allocation(Vcb, len);
+            *pc = c;
+        }
+    } else
+        Status = STATUS_DISK_FULL;
+
+    release_chunk_lock(c, Vcb);
+
+    return Status;
+}
+
+/* Compresses [start_data, end_data) - at most COMPRESS_BATCH_PARTS parts of COMPRESSED_EXTENT_SIZE,
+ * each its own extent - and writes it. The parts go together into one piece of free space if there's
+ * one, written with one I/O; otherwise each goes wherever there's room for it, so a write needs no more
+ * contiguous free space than a part takes. */
+static NTSTATUS write_compressed_batch(fcb* fcb, uint8_t type, uint64_t start_data, uint64_t end_data, void* data,
+                                       PIRP Irp, LIST_ENTRY* rollback) {
+    NTSTATUS Status;
+    unsigned int i;
+    unsigned int num_parts = (unsigned int)(sector_align(end_data - start_data, COMPRESSED_EXTENT_SIZE) / COMPRESSED_EXTENT_SIZE);
+    comp_part* parts;
+    unsigned int buflen = 0, off;
+    uint8_t* buf = NULL;
+    void* csum = NULL;
+    chunk* c;
+    uint64_t address;
+    ULONG priority = fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE ? HighPagePriority : NormalPagePriority;
 
     parts = ExAllocatePoolWithTag(PagedPool, sizeof(comp_part) * num_parts, ALLOC_TAG);
     if (!parts) {
@@ -990,17 +1043,28 @@ NTSTATUS write_compressed(fcb* fcb, uint64_t start_data, uint64_t end_data, void
         mark_fcb_dirty(fcb);
     }
 
-    // join together into continuous buffer
-
-    buf = ExAllocatePoolWithTag(PagedPool, buflen, ALLOC_TAG);
-    if (!buf) {
-        ERR("out of memory\n");
-        ExFreePool(parts);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    if (!(fcb->inode_item.flags & BTRFS_INODE_NODATASUM)) {
+        csum = ExAllocatePoolWithTag(PagedPool, (buflen >> fcb->Vcb->sector_shift) * fcb->Vcb->csum_size, ALLOC_TAG);
+        if (!csum) {
+            ERR("out of memory\n");
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto end;
+        }
     }
 
-    {
-        uint8_t* buf2 = buf;
+    Status = alloc_compressed_space(fcb->Vcb, buflen, &c, &address, rollback);
+
+    if (NT_SUCCESS(Status)) {
+        uint8_t* buf2;
+
+        buf = ExAllocatePoolWithTag(PagedPool, buflen, ALLOC_TAG);
+        if (!buf) {
+            ERR("out of memory\n");
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto end;
+        }
+
+        buf2 = buf;
 
         for (i = 0; i < num_parts; i++) {
             if (parts[i].compression_type == BTRFS_COMPRESS_NONE)
@@ -1008,127 +1072,54 @@ NTSTATUS write_compressed(fcb* fcb, uint64_t start_data, uint64_t end_data, void
             else
                 RtlCopyMemory(buf2, parts[i].buf, parts[i].outlen);
 
+            parts[i].c = c;
+            parts[i].address = address + (buf2 - buf);
+
             buf2 += parts[i].outlen;
         }
-    }
 
-    // find an address
+        TRACE("writing %x bytes to %I64x\n", buflen, address);
 
-    ExAcquireResourceSharedLite(&fcb->Vcb->chunk_lock, true);
-
-    le = fcb->Vcb->chunks.Flink;
-    while (le != &fcb->Vcb->chunks) {
-        chunk* c2 = CONTAINING_RECORD(le, chunk, list_entry);
-
-        if (!c2->readonly && !c2->reloc) {
-            acquire_chunk_lock(c2, fcb->Vcb);
-
-            if (c2->chunk_item->type == fcb->Vcb->data_flags && (c2->chunk_item->length - c2->used) >= buflen) {
-                if (find_data_address_in_chunk(fcb->Vcb, c2, buflen, &address)) {
-                    c = c2;
-                    c->used += buflen;
-                    note_data_allocation(fcb->Vcb, buflen);
-
-                    Status = space_list_subtract(c, address, buflen, rollback);
-                    if (!NT_SUCCESS(Status)) {
-                        release_chunk_lock(c2, fcb->Vcb);
-                        ExReleaseResourceLite(&fcb->Vcb->chunk_lock);
-                        ExFreePool(buf);
-                        ExFreePool(parts);
-                        return Status;
-                    }
-
-                    release_chunk_lock(c2, fcb->Vcb);
-                    break;
-                }
-            }
-
-            release_chunk_lock(c2, fcb->Vcb);
-        }
-
-        le = le->Flink;
-    }
-
-    ExReleaseResourceLite(&fcb->Vcb->chunk_lock);
-
-    if (!c) {
-        chunk* c2;
-
-        ExAcquireResourceExclusiveLite(&fcb->Vcb->chunk_lock, true);
-
-        Status = alloc_chunk(fcb->Vcb, fcb->Vcb->data_flags, &c2, false);
-
-        ExReleaseResourceLite(&fcb->Vcb->chunk_lock);
-
+        Status = write_data_complete(fcb->Vcb, address, buf, buflen, Irp, NULL, false, 0, priority);
         if (!NT_SUCCESS(Status)) {
-            ERR("alloc_chunk returned %08lx\n", Status);
-            ExFreePool(buf);
-            ExFreePool(parts);
-            return Status;
+            ERR("write_data_complete returned %08lx\n", Status);
+            goto end;
         }
 
-        acquire_chunk_lock(c2, fcb->Vcb);
+        if (csum)
+            do_calc_job(fcb->Vcb, buf, buflen >> fcb->Vcb->sector_shift, csum);
+    } else if (num_parts > 1) {
+        off = 0;
 
-        if (find_data_address_in_chunk(fcb->Vcb, c2, buflen, &address)) {
-            c = c2;
-            c->used += buflen;
-            note_data_allocation(fcb->Vcb, buflen);
+        for (i = 0; i < num_parts; i++) {
+            uint8_t* src = parts[i].compression_type == BTRFS_COMPRESS_NONE ? (uint8_t*)data + (i * COMPRESSED_EXTENT_SIZE) : parts[i].buf;
 
-            Status = space_list_subtract(c, address, buflen, rollback);
+            Status = alloc_compressed_space(fcb->Vcb, parts[i].outlen, &parts[i].c, &parts[i].address, rollback);
             if (!NT_SUCCESS(Status)) {
-                release_chunk_lock(c2, fcb->Vcb);
-                ExFreePool(buf);
-                ExFreePool(parts);
-                return Status;
+                WARN("couldn't find %x bytes of free space\n", parts[i].outlen);
+                goto end;
             }
+
+            Status = write_data_complete(fcb->Vcb, parts[i].address, src, parts[i].outlen, Irp, NULL, false, 0, priority);
+            if (!NT_SUCCESS(Status)) {
+                ERR("write_data_complete returned %08lx\n", Status);
+                goto end;
+            }
+
+            if (csum)
+                do_calc_job(fcb->Vcb, src, parts[i].outlen >> fcb->Vcb->sector_shift,
+                            (uint8_t*)csum + (((uint64_t)off * fcb->Vcb->csum_size) >> fcb->Vcb->sector_shift));
+
+            off += parts[i].outlen;
         }
-
-        release_chunk_lock(c2, fcb->Vcb);
+    } else {
+        WARN("couldn't find %x bytes of free space\n", buflen);
+        goto end;
     }
-
-    if (!c) {
-        WARN("couldn't find any data chunks with %x bytes free\n", buflen);
-        ExFreePool(buf);
-        ExFreePool(parts);
-        return STATUS_DISK_FULL;
-    }
-
-    // write to disk
-
-    TRACE("writing %x bytes to %I64x\n", buflen, address);
-
-    Status = write_data_complete(fcb->Vcb, address, buf, buflen, Irp, NULL, false, 0,
-                                 fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE ? HighPagePriority : NormalPagePriority);
-    if (!NT_SUCCESS(Status)) {
-        ERR("write_data_complete returned %08lx\n", Status);
-        ExFreePool(buf);
-        ExFreePool(parts);
-        return Status;
-    }
-
-    // FIXME - do rest of the function while we're waiting for I/O to finish?
-
-    // calculate csums if necessary
-
-    if (!(fcb->inode_item.flags & BTRFS_INODE_NODATASUM)) {
-        unsigned int sl = buflen >> fcb->Vcb->sector_shift;
-
-        csum = ExAllocatePoolWithTag(PagedPool, sl * fcb->Vcb->csum_size, ALLOC_TAG);
-        if (!csum) {
-            ERR("out of memory\n");
-            ExFreePool(buf);
-            ExFreePool(parts);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        do_calc_job(fcb->Vcb, buf, sl, csum);
-    }
-
-    ExFreePool(buf);
 
     // add extents to fcb
 
-    extaddr = address;
+    off = 0;
 
     for (i = 0; i < num_parts; i++) {
         struct btrfs_file_extent_item* ed;
@@ -1137,12 +1128,8 @@ NTSTATUS write_compressed(fcb* fcb, uint64_t start_data, uint64_t end_data, void
         ed = ExAllocatePoolWithTag(PagedPool, sizeof(struct btrfs_file_extent_item), ALLOC_TAG);
         if (!ed) {
             ERR("out of memory\n");
-            ExFreePool(parts);
-
-            if (csum)
-                ExFreePool(csum);
-
-            return STATUS_INSUFFICIENT_RESOURCES;
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto end;
         }
 
         ed->generation = fcb->Vcb->superblock.generation;
@@ -1151,7 +1138,7 @@ NTSTATUS write_compressed(fcb* fcb, uint64_t start_data, uint64_t end_data, void
         ed->encryption = 0;
         ed->other_encoding = 0;
         ed->type = BTRFS_FILE_EXTENT_REG;
-        ed->disk_bytenr = extaddr;
+        ed->disk_bytenr = parts[i].address;
         ed->disk_num_bytes = parts[i].outlen;
         ed->offset = 0;
         ed->num_bytes = parts[i].inlen;
@@ -1161,12 +1148,11 @@ NTSTATUS write_compressed(fcb* fcb, uint64_t start_data, uint64_t end_data, void
             if (!csum2) {
                 ERR("out of memory\n");
                 ExFreePool(ed);
-                ExFreePool(parts);
-                ExFreePool(csum);
-                return STATUS_INSUFFICIENT_RESOURCES;
+                Status = STATUS_INSUFFICIENT_RESOURCES;
+                goto end;
             }
 
-            RtlCopyMemory(csum2, (uint8_t*)csum + (((extaddr - address) * fcb->Vcb->csum_size) >> fcb->Vcb->sector_shift),
+            RtlCopyMemory(csum2, (uint8_t*)csum + (((uint64_t)off * fcb->Vcb->csum_size) >> fcb->Vcb->sector_shift),
                           (parts[i].outlen * fcb->Vcb->csum_size) >> fcb->Vcb->sector_shift);
         } else
             csum2 = NULL;
@@ -1176,51 +1162,83 @@ NTSTATUS write_compressed(fcb* fcb, uint64_t start_data, uint64_t end_data, void
         if (!NT_SUCCESS(Status)) {
             ERR("add_extent_to_fcb returned %08lx\n", Status);
             ExFreePool(ed);
-            ExFreePool(parts);
-
-            if (csum)
-                ExFreePool(csum);
-
-            return Status;
+            goto end;
         }
 
         ExFreePool(ed);
 
         fcb->inode_item.nbytes += parts[i].inlen;
 
-        extaddr += parts[i].outlen;
+        off += parts[i].outlen;
     }
-
-    if (csum)
-        ExFreePool(csum);
 
     // update extent refcounts
 
-    ExAcquireResourceExclusiveLite(&c->changed_extents_lock, true);
-
-    extaddr = address;
-
     for (i = 0; i < num_parts; i++) {
-        Status = add_changed_extent_ref(c, extaddr, parts[i].outlen, fcb->subvol->id,
+        ExAcquireResourceExclusiveLite(&parts[i].c->changed_extents_lock, true);
+
+        Status = add_changed_extent_ref(parts[i].c, parts[i].address, parts[i].outlen, fcb->subvol->id,
                                         fcb->inode, start_data + (i * COMPRESSED_EXTENT_SIZE),
                                         1, fcb->inode_item.flags & BTRFS_INODE_NODATASUM,
                                         rollback);
-        if (!NT_SUCCESS(Status)) {
-            ExReleaseResourceLite(&c->changed_extents_lock);
-            ExFreePool(parts);
-            return Status;
-        }
 
-        extaddr += parts[i].outlen;
+        ExReleaseResourceLite(&parts[i].c->changed_extents_lock);
+
+        if (!NT_SUCCESS(Status))
+            goto end;
     }
-
-    ExReleaseResourceLite(&c->changed_extents_lock);
 
     fcb->extents_changed = true;
     fcb->inode_item_changed = true;
     mark_fcb_dirty(fcb);
 
+    Status = STATUS_SUCCESS;
+
+end:
+    if (buf)
+        ExFreePool(buf);
+
+    if (csum)
+        ExFreePool(csum);
+
     ExFreePool(parts);
+
+    return Status;
+}
+
+NTSTATUS write_compressed(fcb* fcb, uint64_t start_data, uint64_t end_data, void* data, PIRP Irp, LIST_ENTRY* rollback) {
+    NTSTATUS Status;
+    uint8_t type;
+    uint64_t pos;
+
+    if (fcb->Vcb->options.compress_type != 0 && fcb->prop_compression == PropCompression_None)
+        type = fcb->Vcb->options.compress_type;
+    else {
+        if (!(fcb->Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_COMPRESS_ZSTD) && fcb->prop_compression == PropCompression_ZSTD)
+            type = BTRFS_COMPRESS_ZSTD;
+        else if (fcb->Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_COMPRESS_ZSTD && fcb->prop_compression != PropCompression_Zlib && fcb->prop_compression != PropCompression_LZO)
+            type = BTRFS_COMPRESS_ZSTD;
+        else if (!(fcb->Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_COMPRESS_LZO) && fcb->prop_compression == PropCompression_LZO)
+            type = BTRFS_COMPRESS_LZO;
+        else if (fcb->Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_COMPRESS_LZO && fcb->prop_compression != PropCompression_Zlib)
+            type = BTRFS_COMPRESS_LZO;
+        else
+            type = BTRFS_COMPRESS_ZLIB;
+    }
+
+    Status = excise_extents(fcb->Vcb, fcb, start_data, end_data, Irp, rollback);
+    if (!NT_SUCCESS(Status)) {
+        ERR("excise_extents returned %08lx\n", Status);
+        return Status;
+    }
+
+    for (pos = start_data; pos < end_data; pos += (uint64_t)COMPRESS_BATCH_PARTS * COMPRESSED_EXTENT_SIZE) {
+        uint64_t batch_end = min(end_data, pos + (uint64_t)COMPRESS_BATCH_PARTS * COMPRESSED_EXTENT_SIZE);
+
+        Status = write_compressed_batch(fcb, type, pos, batch_end, (uint8_t*)data + (pos - start_data), Irp, rollback);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
 
     return STATUS_SUCCESS;
 }
