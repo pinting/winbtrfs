@@ -576,6 +576,12 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
             ERR("pnp_surprise_removal returned %08lx\n", Status);
     }
 
+    // a volume that carries on without the device (allow_degraded) is no longer locked for its removal
+    if (vc->locked_for_removal && vde->mounted_device) {
+        do_unlock_volume(vde->mounted_device->DeviceExtension);
+        vc->locked_for_removal = false;
+    }
+
     if (!Vcb || !Vcb->options.allow_degraded) {
         Status = IoSetDeviceInterfaceState(&vde->bus_name, false);
         if (!NT_SUCCESS(Status))
