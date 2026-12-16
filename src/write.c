@@ -397,6 +397,23 @@ static NTSTATUS reserve_except_in_place(fcb* fcb, uint64_t start, uint64_t end) 
     return Status;
 }
 
+/* Copy on write: data written now takes new space, and the extents it replaces are freed only by the
+ * next commit. A paging write (the lazy writer's, or the flush of a mapped view) can't commit to make
+ * room - it holds locks a commit needs - and fails with STATUS_DISK_FULL once the space held that way
+ * has run out, although a commit would free plenty. So the flush thread is woken to commit early when
+ * the data allocated since the last commit reaches a quarter of what was free then. */
+void note_data_allocation(device_extension* Vcb, uint64_t length) {
+    uint64_t since = (uint64_t)InterlockedExchangeAdd64(&Vcb->data_since_commit, (LONG64)length) + length;
+    uint64_t free_then = Vcb->superblock.total_bytes > Vcb->superblock.bytes_used ? Vcb->superblock.total_bytes - Vcb->superblock.bytes_used : 0;
+
+    if (since > free_then / 4 && !InterlockedExchange(&Vcb->commit_wanted, 1)) {
+        LARGE_INTEGER due;
+
+        due.QuadPart = 0;
+        KeSetTimer(&Vcb->flush_thread_timer, due, NULL);
+    }
+}
+
 // Space that's been freed only becomes usable once the transaction that freed it has been written.
 static void commit_for_space(device_extension* Vcb, PIRP Irp) {
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
@@ -3291,6 +3308,7 @@ NTSTATUS insert_extent_chunk(_In_ device_extension* Vcb, _In_ fcb* fcb, _In_ chu
         return Status;
 
     c->used += length;
+    note_data_allocation(Vcb, length);
 
     fcb->inode_item.nbytes += ram_bytes;
 

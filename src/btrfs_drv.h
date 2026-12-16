@@ -832,6 +832,8 @@ typedef struct _device_extension {
     NPAGED_LOOKASIDE_LIST fcb_np_lookaside;
     LIST_ENTRY list_entry;
     FILESYSTEM_STATISTICS stats; // counters for FSCTL_FILESYSTEM_GET_STATISTICS, updated with interlocked adds
+    LONG64 data_since_commit; // data allocated since the last commit, see note_data_allocation
+    LONG commit_wanted;
 } device_extension;
 
 typedef struct {
@@ -1344,6 +1346,7 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
                      bool wait, bool deferred_write, bool write_irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,2,4,5,11)));
 NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,4)));
 NTSTATUS reserve_data_space(fcb* fcb, uint64_t start, uint64_t end, bool may_recalc) __attribute__((nonnull(1)));
+void note_data_allocation(device_extension* Vcb, uint64_t length) __attribute__((nonnull(1)));
 void release_data_space(fcb* fcb, uint64_t start, uint64_t end) __attribute__((nonnull(1)));
 NTSTATUS extend_file(fcb* fcb, file_ref* fileref, uint64_t end, bool prealloc, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,6)));
 NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data, uint64_t end_data, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,2)));

@@ -1027,6 +1027,7 @@ NTSTATUS write_compressed(fcb* fcb, uint64_t start_data, uint64_t end_data, void
                 if (find_data_address_in_chunk(fcb->Vcb, c2, buflen, &address)) {
                     c = c2;
                     c->used += buflen;
+                    note_data_allocation(fcb->Vcb, buflen);
 
                     Status = space_list_subtract(c, address, buflen, rollback);
                     if (!NT_SUCCESS(Status)) {
@@ -1071,6 +1072,7 @@ NTSTATUS write_compressed(fcb* fcb, uint64_t start_data, uint64_t end_data, void
         if (find_data_address_in_chunk(fcb->Vcb, c2, buflen, &address)) {
             c = c2;
             c->used += buflen;
+            note_data_allocation(fcb->Vcb, buflen);
 
             Status = space_list_subtract(c, address, buflen, rollback);
             if (!NT_SUCCESS(Status)) {
