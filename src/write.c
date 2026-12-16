@@ -2541,6 +2541,20 @@ NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads
 
 end:
 
+    if (!NT_SUCCESS(Status)) {
+        /* free_write_data_stripes frees the MDLs of the stripes on wtc->stripes; those from stripe i on
+         * aren't there yet. Left locked, the buffer they describe was freed with its pages still locked
+         * (bugcheck 4E, PFN_LIST_CORRUPT, under Driver Verifier's low-resources simulation). */
+        for (uint32_t j = i; j < c->chunk_item->num_stripes; j++) {
+            if (stripes[j].mdl && (j == 0 || stripes[j].mdl != stripes[j - 1].mdl)) {
+                if (stripes[j].mdl->MdlFlags & MDL_PAGES_LOCKED)
+                    MmUnlockPages(stripes[j].mdl);
+
+                IoFreeMdl(stripes[j].mdl);
+            }
+        }
+    }
+
     if (stripes) ExFreePool(stripes);
 
     if (!NT_SUCCESS(Status))
