@@ -5447,7 +5447,8 @@ end:
     if (paging_io && Status == STATUS_DISK_FULL)
         note_unreserved_write(Vcb, true);
 
-    if (NT_SUCCESS(Status) && FileObject->Flags & FO_SYNCHRONOUS_IO && !paging_io) {
+    // only a write request moves the file pointer: not the data of a reparse point that an FSCTL writes
+    if (NT_SUCCESS(Status) && FileObject->Flags & FO_SYNCHRONOUS_IO && !paging_io && write_irp) {
         TRACE("CurrentByteOffset was: %I64x\n", FileObject->CurrentByteOffset.QuadPart);
         FileObject->CurrentByteOffset.QuadPart = offset.QuadPart + (NT_SUCCESS(Status) ? *length : 0);
         TRACE("CurrentByteOffset now: %I64x\n", FileObject->CurrentByteOffset.QuadPart);
