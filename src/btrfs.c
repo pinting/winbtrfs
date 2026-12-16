@@ -4391,6 +4391,11 @@ NTSTATUS get_device_pnp_name(_In_ PDEVICE_OBJECT DeviceObject, _Out_ PUNICODE_ST
 }
 
 _Success_(return>=0)
+// a failure for want of memory, which may be gone at the next try
+static bool out_of_resources(NTSTATUS Status) {
+    return Status == STATUS_INSUFFICIENT_RESOURCES || Status == STATUS_NO_MEMORY || Status == STATUS_WORKING_SET_QUOTA;
+}
+
 static NTSTATUS check_mount_device(_In_ PDEVICE_OBJECT DeviceObject,
                                    _Out_ bool* direct_mount) {
     NTSTATUS Status;
@@ -4436,6 +4441,10 @@ static NTSTATUS check_mount_device(_In_ PDEVICE_OBJECT DeviceObject,
     Status = get_device_pnp_name(DeviceObject, &pnp_name, &guid);
     if (!NT_SUCCESS(Status)) {
         WARN("get_device_pnp_name returned %08lx\n", Status);
+
+        if (out_of_resources(Status)) // not a device without a PnP name, which we mount directly
+            goto end;
+
         pnp_name.Length = 0;
     }
 
@@ -4558,7 +4567,12 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
             WARN("check_mount_device returned %08lx\n", Status);
 
         if (!direct_mount) {
-            Status = STATUS_UNRECOGNIZED_VOLUME;
+            /* Not for want of memory: told that the volume isn't Btrfs, Windows mounts RAW on it, which keeps it
+             * until it's closed, and Explorer offers to format it. A failed mount is tried again at the next open.
+             * Other errors stay "not ours": a device we can't read the superblock of may well be another FS's. */
+            if (!out_of_resources(Status))
+                Status = STATUS_UNRECOGNIZED_VOLUME;
+
             goto exit;
         }
     } else {
@@ -4666,7 +4680,9 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     Status = IoCreateDevice(drvobj, sizeof(device_extension), NULL, FILE_DEVICE_DISK_FILE_SYSTEM, 0, false, &NewDeviceObject);
     if (!NT_SUCCESS(Status)) {
         ERR("IoCreateDevice returned %08lx\n", Status);
-        Status = STATUS_UNRECOGNIZED_VOLUME;
+
+        if (!out_of_resources(Status)) // (see above)
+            Status = STATUS_UNRECOGNIZED_VOLUME;
 
         if (pdode)
             ExReleaseResourceLite(&pdode->child_lock);
@@ -4706,7 +4722,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
 
     Status = read_superblock(Vcb, readobj, fileobj, readobjsize);
     if (!NT_SUCCESS(Status)) {
-        if (!IoIsErrorUserInduced(Status))
+        if (!IoIsErrorUserInduced(Status) && !out_of_resources(Status)) // (see above)
             Status = STATUS_UNRECOGNIZED_VOLUME;
         else if (Irp->Tail.Overlay.Thread)
             IoSetHardErrorOrVerifyDevice(Irp, readobj);
