@@ -759,6 +759,7 @@ typedef struct _device_extension {
     bool readonly;
     bool removing;
     bool locked;
+    bool locked_for_removal; // by IRP_MN_QUERY_REMOVE_DEVICE, until the removal or its cancellation
     bool lock_paused_balance;
     bool disallow_dismount;
     bool direct_mount;

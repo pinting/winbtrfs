@@ -20,9 +20,117 @@
 extern ERESOURCE pdo_list_lock;
 extern LIST_ENTRY pdo_list;
 
+_Function_class_(IO_COMPLETION_ROUTINE)
+static NTSTATUS __stdcall pass_down_completion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID conptr) {
+    UNUSED(DeviceObject);
+    UNUSED(Irp);
+
+    KeSetEvent((PKEVENT)conptr, 0, false);
+
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+/* A volume mounted directly on a PnP device (a USB disk's partition: no volume device of ours) gets the
+ * device's removal IRPs: the device's stack is below the file system, and the IRPs go on to it. (A
+ * volume on a volume device of ours vetoes its removal: it goes when its disks do, see pnp_removal.) */
+static PDEVICE_OBJECT direct_mount_target(device_extension* Vcb) {
+    if (!IsListEmpty(&Vcb->devices)) {
+        device* dev = CONTAINING_RECORD(Vcb->devices.Flink, device, list_entry);
+
+        if (dev->devobj)
+            return dev->devobj; // the top of the device's stack when it was mounted
+    }
+
+    return Vcb->Vpb->RealDevice;
+}
+
+static NTSTATUS pass_down_and_wait(device_extension* Vcb, PIRP Irp) {
+    KEVENT event;
+    NTSTATUS Status;
+
+    KeInitializeEvent(&event, NotificationEvent, false);
+
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp, pass_down_completion, &event, true, true, true);
+
+    Status = IoCallDriver(direct_mount_target(Vcb), Irp);
+    if (Status == STATUS_PENDING)
+        KeWaitForSingleObject(&event, Executive, KernelMode, false, NULL);
+
+    return Irp->IoStatus.Status;
+}
+
+static void unlock_for_removal(device_extension* Vcb) {
+    if (Vcb->locked_for_removal) {
+        Vcb->locked_for_removal = false;
+        do_unlock_volume(Vcb);
+    }
+}
+
+/* "Safely remove": the volume must be idle, and it stays locked against new opens, flushed, until the
+ * device is removed (pnp_remove_device dismounts it) or the removal is cancelled. */
+static NTSTATUS query_remove_direct_mount(device_extension* Vcb, PIRP Irp) {
+    NTSTATUS Status = STATUS_SUCCESS;
+    KIRQL irql;
+
+    if (Vcb->scrub.thread || Vcb->balance.thread)
+        return STATUS_DEVICE_BUSY;
+
+    IoAcquireVpbSpinLock(&irql);
+
+    if (Vcb->Vpb->Flags & VPB_LOCKED || Vcb->locked)
+        Status = STATUS_ACCESS_DENIED; // locked by somebody else
+    else {
+        Vcb->Vpb->Flags |= VPB_LOCKED;
+        Vcb->locked = true;
+        Vcb->locked_fileobj = NULL;
+        Vcb->lock_paused_balance = false;
+        Vcb->locked_for_removal = true;
+    }
+
+    IoReleaseVpbSpinLock(irql);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    ExAcquireResourceExclusiveLite(&Vcb->fileref_lock, true);
+
+    if (Vcb->root_fileref && Vcb->root_fileref->fcb && (Vcb->root_fileref->open_count > 0 || has_open_children(Vcb->root_fileref)))
+        Status = STATUS_ACCESS_DENIED;
+
+    ExReleaseResourceLite(&Vcb->fileref_lock);
+
+    if (NT_SUCCESS(Status)) {
+        ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+        flush_fcb_caches(Vcb);
+
+        if (Vcb->need_write && !Vcb->readonly) {
+            Status = do_write(Vcb, Irp);
+            if (!NT_SUCCESS(Status))
+                ERR("do_write returned %08lx\n", Status);
+        }
+
+        free_trees(Vcb);
+
+        ExReleaseResourceLite(&Vcb->tree_lock);
+    }
+
+    if (NT_SUCCESS(Status))
+        Status = pass_down_and_wait(Vcb, Irp);
+
+    if (!NT_SUCCESS(Status))
+        unlock_for_removal(Vcb);
+
+    return Status;
+}
+
 NTSTATUS pnp_query_remove_device(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     device_extension* Vcb = DeviceObject->DeviceExtension;
     NTSTATUS Status;
+
+    if (Vcb->direct_mount && !Vcb->vde && Irp)
+        return query_remove_direct_mount(Vcb, Irp);
 
     // We might be going away imminently - do a flush so we're not caught out
 
@@ -500,7 +608,11 @@ NTSTATUS __stdcall drv_pnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
     switch (IrpSp->MinorFunction) {
         case IRP_MN_CANCEL_REMOVE_DEVICE:
-            Status = STATUS_SUCCESS;
+            if (Vcb->direct_mount && !Vcb->vde) {
+                unlock_for_removal(Vcb);
+                Status = pass_down_and_wait(Vcb, Irp);
+            } else
+                Status = STATUS_SUCCESS;
             break;
 
         case IRP_MN_QUERY_REMOVE_DEVICE:
@@ -508,11 +620,19 @@ NTSTATUS __stdcall drv_pnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             break;
 
         case IRP_MN_REMOVE_DEVICE:
-            Status = pnp_remove_device(DeviceObject);
+            if (Vcb->direct_mount && !Vcb->vde) {
+                Status = pass_down_and_wait(Vcb, Irp);
+                pnp_remove_device(DeviceObject); // (may free Vcb)
+            } else
+                Status = pnp_remove_device(DeviceObject);
             break;
 
         case IRP_MN_SURPRISE_REMOVAL:
-            Status = pnp_surprise_removal(DeviceObject, Irp);
+            if (Vcb->direct_mount && !Vcb->vde) {
+                Status = pass_down_and_wait(Vcb, Irp);
+                pnp_surprise_removal(DeviceObject, Irp); // (may free Vcb)
+            } else
+                Status = pnp_surprise_removal(DeviceObject, Irp);
             break;
 
         case IRP_MN_DEVICE_USAGE_NOTIFICATION:
