@@ -181,6 +181,8 @@ static NTSTATUS snapshot_tree_copy(device_extension* Vcb, uint64_t addr, root* s
     KeInitializeEvent(&wtc.Event, NotificationEvent, false);
     InitializeListHead(&wtc.stripes);
     wtc.stripes_left = 0;
+    wtc.parity1 = wtc.parity2 = wtc.scratch = NULL; // free_write_data_stripes frees what isn't NULL
+    wtc.mdl = wtc.parity1_mdl = wtc.parity2_mdl = NULL;
 
     Status = write_data(Vcb, t.new_address, buf, Vcb->superblock.nodesize, &wtc, NULL, NULL, false, 0, NormalPagePriority);
     if (!NT_SUCCESS(Status)) {
