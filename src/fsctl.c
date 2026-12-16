@@ -639,7 +639,7 @@ static NTSTATUS create_snapshot(device_extension* Vcb, PFILE_OBJECT FileObject, 
         goto end3;
     }
 
-    Status = ObReferenceObjectByHandle(subvolh, 0, *IoFileObjectType, Irp->RequestorMode, (void**)&subvol_obj, NULL);
+    Status = ObReferenceObjectByHandle(subvolh, 0, file_object_type, Irp->RequestorMode, (void**)&subvol_obj, NULL);
     if (!NT_SUCCESS(Status)) {
         ERR("ObReferenceObjectByHandle returned %08lx\n", Status);
         goto end3;
@@ -2453,7 +2453,7 @@ static NTSTATUS invalidate_volumes(PIRP Irp) {
     }
 #endif
 
-    Status = ObReferenceObjectByHandle(h, 0, *IoFileObjectType, Irp->RequestorMode, (void**)&fileobj, NULL);
+    Status = ObReferenceObjectByHandle(h, 0, file_object_type, Irp->RequestorMode, (void**)&fileobj, NULL);
 
     if (!NT_SUCCESS(Status)) {
         ERR("ObReferenceObjectByHandle returned %08lx\n", Status);
@@ -2922,7 +2922,7 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
     }
 #endif
 
-    Status = ObReferenceObjectByHandle(h, 0, *IoFileObjectType, Irp->RequestorMode, (void**)&fileobj, NULL);
+    Status = ObReferenceObjectByHandle(h, 0, file_object_type, Irp->RequestorMode, (void**)&fileobj, NULL);
 
     if (!NT_SUCCESS(Status)) {
         ERR("ObReferenceObjectByHandle returned %08lx\n", Status);
@@ -3442,7 +3442,7 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
 #endif
         file_handle = ded->FileHandle;
 
-    Status = ObReferenceObjectByHandle(file_handle, 0, *IoFileObjectType, Irp->RequestorMode, (void**)&sourcefo, NULL);
+    Status = ObReferenceObjectByHandle(file_handle, 0, file_object_type, Irp->RequestorMode, (void**)&sourcefo, NULL);
     if (!NT_SUCCESS(Status)) {
         ERR("ObReferenceObjectByHandle returned %08lx\n", Status);
         return Status;

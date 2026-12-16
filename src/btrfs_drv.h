@@ -1084,6 +1084,17 @@ extern xor_func do_xor;
 void mark_fcb_dirty(_In_ fcb* fcb);
 void mark_fileref_dirty(_In_ file_ref* fileref);
 uint64_t fcb_extents_end(fcb* fcb);
+
+// The file object type, for ObReferenceObjectByHandle. mingw-w64's headers declare IoFileObjectType
+// dllimport, which makes the name ntoskrnl's variable itself (the type); the WDK's declaration, without
+// dllimport, makes it a pointer to that variable. (*IoFileObjectType with mingw-w64 is the type's list
+// of objects: the type itself while that list is empty, another pointer once Windows keeps it, as under
+// Driver Verifier, and every reference by handle then fails.)
+#ifdef __MINGW32__
+#define file_object_type ((POBJECT_TYPE)IoFileObjectType)
+#else
+#define file_object_type (*IoFileObjectType)
+#endif
 NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject, _In_ bool make_orphan, _In_opt_ PIRP Irp, _In_ LIST_ENTRY* rollback);
 NTSTATUS chunk_lock_range(_In_ device_extension* Vcb, _In_ chunk* c, _In_ uint64_t start,
                           _In_ uint64_t length);

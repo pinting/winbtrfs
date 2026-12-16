@@ -3651,7 +3651,7 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
             PFILE_OBJECT fileobj;
             struct _fcb* parfcb;
 
-            Status = ObReferenceObjectByHandle(parent, 0, *IoFileObjectType, Irp->RequestorMode, (void**)&fileobj, NULL);
+            Status = ObReferenceObjectByHandle(parent, 0, file_object_type, Irp->RequestorMode, (void**)&fileobj, NULL);
             if (!NT_SUCCESS(Status)) {
                 ERR("ObReferenceObjectByHandle returned %08lx\n", Status);
                 return Status;
@@ -3702,7 +3702,7 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
 #endif
                     h = bss->clones[i];
 
-                Status = ObReferenceObjectByHandle(h, 0, *IoFileObjectType, Irp->RequestorMode, (void**)&fileobj, NULL);
+                Status = ObReferenceObjectByHandle(h, 0, file_object_type, Irp->RequestorMode, (void**)&fileobj, NULL);
                 if (!NT_SUCCESS(Status)) {
                     ERR("ObReferenceObjectByHandle returned %08lx\n", Status);
                     ExFreePool(clones);
