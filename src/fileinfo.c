@@ -6264,7 +6264,7 @@ NTSTATUS __stdcall drv_set_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         fcb->ea_xattr.Length = fcb->ea_xattr.MaximumLength = size;
         fcb->ea_xattr.Buffer = buf;
 
-        fcb->ealen = 4;
+        fcb->ealen = 0;
         ea = NULL;
 
         le = ealist.Flink;
@@ -6272,7 +6272,7 @@ NTSTATUS __stdcall drv_set_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
             item = CONTAINING_RECORD(le, ea_item, list_entry);
 
             if (ea) {
-                ea->NextEntryOffset = (ULONG)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + ea->EaNameLength + ea->EaValueLength;
+                ea->NextEntryOffset = (ULONG)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + ea->EaNameLength + 1 + ea->EaValueLength;
 
                 if (ea->NextEntryOffset % 4 > 0)
                     ea->NextEntryOffset += 4 - (ea->NextEntryOffset % 4);
@@ -6290,7 +6290,7 @@ NTSTATUS __stdcall drv_set_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
             ea->EaName[item->name.Length] = 0;
             RtlCopyMemory(&ea->EaName[item->name.Length + 1], item->value.Buffer, item->value.Length);
 
-            fcb->ealen += 5 + item->name.Length + item->value.Length;
+            fcb->ealen += ea_entry_size(item->name.Length, item->value.Length);
 
             le = le->Flink;
         }

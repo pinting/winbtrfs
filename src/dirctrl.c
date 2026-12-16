@@ -158,10 +158,10 @@ static ULONG get_ea_len(device_extension* Vcb, root* subvol, uint64_t inode, PIR
             FILE_FULL_EA_INFORMATION* eainfo;
             ULONG ealen;
 
-            ealen = 4;
+            ealen = 0;
             eainfo = (FILE_FULL_EA_INFORMATION*)eadata;
             do {
-                ealen += 5 + eainfo->EaNameLength + eainfo->EaValueLength;
+                ealen += ea_entry_size(eainfo->EaNameLength, eainfo->EaValueLength);
 
                 if (eainfo->NextEntryOffset == 0)
                     break;

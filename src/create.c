@@ -1012,12 +1012,12 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
 
                             fcb->ea_xattr.Length = fcb->ea_xattr.MaximumLength = di->data_len;
 
-                            fcb->ealen = 4;
+                            fcb->ealen = 0;
 
                             // calculate ealen
                             eainfo = (FILE_FULL_EA_INFORMATION*)((uint8_t*)&di[1] + di->name_len);
                             do {
-                                fcb->ealen += 5 + eainfo->EaNameLength + eainfo->EaValueLength;
+                                fcb->ealen += ea_entry_size(eainfo->EaNameLength, eainfo->EaValueLength);
 
                                 if (eainfo->NextEntryOffset == 0)
                                     break;
@@ -2185,7 +2185,7 @@ static NTSTATUS file_create_parse_ea(fcb* fcb, FILE_FULL_EA_INFORMATION* ea) {
     fcb->ea_xattr.Length = fcb->ea_xattr.MaximumLength = size;
     fcb->ea_xattr.Buffer = buf;
 
-    fcb->ealen = 4;
+    fcb->ealen = 0;
     ea = NULL;
 
     le = ealist.Flink;
@@ -2193,7 +2193,7 @@ static NTSTATUS file_create_parse_ea(fcb* fcb, FILE_FULL_EA_INFORMATION* ea) {
         ea_item* item = CONTAINING_RECORD(le, ea_item, list_entry);
 
         if (ea) {
-            ea->NextEntryOffset = (ULONG)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + ea->EaNameLength + ea->EaValueLength;
+            ea->NextEntryOffset = (ULONG)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + ea->EaNameLength + 1 + ea->EaValueLength;
 
             if (ea->NextEntryOffset % 4 > 0)
                 ea->NextEntryOffset += 4 - (ea->NextEntryOffset % 4);
@@ -2211,7 +2211,7 @@ static NTSTATUS file_create_parse_ea(fcb* fcb, FILE_FULL_EA_INFORMATION* ea) {
         ea->EaName[item->name.Length] = 0;
         RtlCopyMemory(&ea->EaName[item->name.Length + 1], item->value.Buffer, item->value.Length);
 
-        fcb->ealen += 5 + item->name.Length + item->value.Length;
+        fcb->ealen += ea_entry_size(item->name.Length, item->value.Length);
 
         le = le->Flink;
     }
@@ -3745,7 +3745,7 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
                     return Status;
                 }
 
-                fileref->fcb->ealen = 4;
+                fileref->fcb->ealen = 0;
 
                 // capitalize EA name
                 eainfo = Irp->AssociatedIrp.SystemBuffer;
@@ -3757,7 +3757,7 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
 
                     RtlUpperString(&s, &s);
 
-                    fileref->fcb->ealen += 5 + eainfo->EaNameLength + eainfo->EaValueLength;
+                    fileref->fcb->ealen += ea_entry_size(eainfo->EaNameLength, eainfo->EaValueLength);
 
                     if (eainfo->NextEntryOffset == 0)
                         break;

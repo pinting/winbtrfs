@@ -1083,6 +1083,12 @@ extern xor_func do_xor;
 
 void mark_fcb_dirty(_In_ fcb* fcb);
 void mark_fileref_dirty(_In_ file_ref* fileref);
+// What an EA adds to EaSize (FILE_EA_INFORMATION, directory entries): its size as a FILE_FULL_EA_INFORMATION,
+// padded to 4 bytes - the buffer it takes to read the EAs back, as NTFS reports it.
+static __inline ULONG ea_entry_size(ULONG namelen, ULONG valuelen) {
+    return ((ULONG)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + namelen + 1 + valuelen + 3) & ~3u;
+}
+
 uint64_t fcb_extents_end(fcb* fcb);
 
 // The file object type, for ObReferenceObjectByHandle. mingw-w64's headers declare IoFileObjectType

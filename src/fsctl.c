@@ -4608,12 +4608,12 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
 
                 fcb->ea_xattr.Length = fcb->ea_xattr.MaximumLength = bsxa->valuelen;
 
-                fcb->ealen = 4;
+                fcb->ealen = 0;
 
                 // calculate ealen
                 eainfo = (FILE_FULL_EA_INFORMATION*)(bsxa->data + bsxa->namelen);
                 do {
-                    fcb->ealen += 5 + eainfo->EaNameLength + eainfo->EaValueLength;
+                    fcb->ealen += ea_entry_size(eainfo->EaNameLength, eainfo->EaValueLength);
 
                     if (eainfo->NextEntryOffset == 0)
                         break;
