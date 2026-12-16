@@ -2721,6 +2721,12 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
     if (parfileref->fcb == Vcb->dummy_fcb)
         return STATUS_ACCESS_DENIED;
 
+    // a stream is never a directory: refused before a missing base file is created for it, which then stayed
+    if (options & FILE_DIRECTORY_FILE) {
+        WARN("tried to create directory as stream\n");
+        return STATUS_NOT_A_DIRECTORY;
+    }
+
     Status = check_file_name_valid(stream, false, true);
     if (!NT_SUCCESS(Status))
         return Status;
@@ -2778,17 +2784,13 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
         return Status;
     }
 
+    // From here on parfileref is the stream's file, with a reference of ours. It goes to the caller in
+    // *pparfileref on success only: the failures below give it up themselves, and the caller - which frees
+    // what *pparfileref names - freed it a second time.
     parfileref = newpar;
-    *pparfileref = parfileref;
 
     if (parfileref->fcb->type != BTRFS_FT_REG_FILE && parfileref->fcb->type != BTRFS_FT_SYMLINK && parfileref->fcb->type != BTRFS_FT_DIR) {
         WARN("parent not file, directory, or symlink\n");
-        free_fileref(parfileref);
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (options & FILE_DIRECTORY_FILE) {
-        WARN("tried to create directory as stream\n");
         free_fileref(parfileref);
         return STATUS_INVALID_PARAMETER;
     }
@@ -3042,6 +3044,7 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
     increase_fileref_refcount(parfileref);
 
     *pfileref = fileref;
+    *pparfileref = parfileref;
 
     send_notification_fileref(parfileref, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_ADDED_STREAM, &fileref->dc->name);
 
@@ -3211,11 +3214,20 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
     }
 
     if (stream.Length > 0) {
-        Status = create_stream(Vcb, &fileref, &parfileref, &fpus, &stream, Irp, options, pool_type, IrpSp->Flags & SL_CASE_SENSITIVE, rollback);
-        if (!NT_SUCCESS(Status)) {
+        file_ref* streampar = parfileref;
+
+        Status = create_stream(Vcb, &fileref, &streampar, &fpus, &stream, Irp, options, pool_type, IrpSp->Flags & SL_CASE_SENSITIVE, rollback);
+        if (Status == STATUS_OBJECT_NAME_COLLISION) {
+            // created meanwhile by someone else: the caller opens that one (it took it to be in existing_fileref)
+            *existing_fileref = fileref;
+            goto end;
+        } else if (!NT_SUCCESS(Status)) {
             ERR("create_stream returned %08lx\n", Status);
             goto end;
         }
+
+        // the stream's file, with a reference that is ours to give up (the directory's stays in parfileref)
+        free_fileref(streampar);
 
         IoSetShareAccess(new_file_access(IrpSp->Parameters.Create.SecurityContext->DesiredAccess), IrpSp->Parameters.Create.ShareAccess,
                          FileObject, &fileref->fcb->share_access);
