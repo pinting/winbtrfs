@@ -5250,109 +5250,76 @@ static NTSTATUS get_retrieval_pointers(device_extension* Vcb, PFILE_OBJECT FileO
     ExAcquireResourceSharedLite(fcb->Header.Resource, true);
 
     try {
-        LIST_ENTRY* le = fcb->extents.Flink;
-        extent* first_ext = NULL;
-        unsigned int num_extents = 0, first_extent_num = 0, i;
-        uint64_t num_sectors, last_off = 0;
+        LIST_ENTRY* le;
+        ULONG max_entries = (ULONG)((outlen - offsetof(RETRIEVAL_POINTERS_BUFFER, Extents[0])) / sizeof(out->Extents[0]));
+        ULONG count = 0;
+        uint64_t want = (uint64_t)in->StartingVcn.QuadPart, pos = 0, end, last_start = 0;
+        bool started = false, overflow = false;
 
-        num_sectors = (fcb->inode_item.size + Vcb->superblock.sectorsize - 1) >> Vcb->sector_shift;
+        /* The file as runs of clusters: each extent's [offset, offset + num_bytes) - a hole, compressed
+         * data, which doesn't map cluster for cluster, and the gaps between extents have no LCN - and
+         * whatever's left up to the end of the file. Runs before the VCN asked for are left out, and runs
+         * that carry on from one another are merged. */
+#define ADD_RUN(s, e, lcn) do { \
+            uint64_t s_ = (s) >> Vcb->sector_shift, e_ = ((e) + Vcb->superblock.sectorsize - 1) >> Vcb->sector_shift; \
+            int64_t lcn_ = (lcn); \
+            if (e_ > want && e_ > s_ && !overflow) { \
+                if (!started) { \
+                    out->StartingVcn.QuadPart = s_; \
+                    started = true; \
+                } \
+                if (count > 0 && ((lcn_ == -1 && out->Extents[count - 1].Lcn.QuadPart == -1) || \
+                    (lcn_ != -1 && out->Extents[count - 1].Lcn.QuadPart != -1 && out->Extents[count - 1].NextVcn.QuadPart == (int64_t)s_ && \
+                     out->Extents[count - 1].Lcn.QuadPart + (out->Extents[count - 1].NextVcn.QuadPart - (int64_t)last_start) == lcn_))) \
+                    out->Extents[count - 1].NextVcn.QuadPart = e_; \
+                else if (count < max_entries) { \
+                    last_start = count > 0 ? (uint64_t)out->Extents[count - 1].NextVcn.QuadPart : out->StartingVcn.QuadPart; \
+                    out->Extents[count].NextVcn.QuadPart = e_; \
+                    out->Extents[count].Lcn.QuadPart = lcn_; \
+                    count++; \
+                } else \
+                    overflow = true; \
+            } \
+        } while (false)
 
+        le = fcb->extents.Flink;
         while (le != &fcb->extents) {
             extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
-            if (ext->ignore || ext->extent_data.type == BTRFS_FILE_EXTENT_INLINE) {
-                le = le->Flink;
-                continue;
+            if (!ext->ignore && ext->extent_data.type != BTRFS_FILE_EXTENT_INLINE) {
+                struct btrfs_file_extent_item* ed = &ext->extent_data;
+                int64_t lcn = -1;
+
+                if (ext->offset > pos)
+                    ADD_RUN(pos, ext->offset, -1);
+
+                if (ed->compression == BTRFS_COMPRESS_NONE && ed->disk_bytenr != 0)
+                    lcn = (int64_t)((ed->disk_bytenr + ed->offset) >> Vcb->sector_shift);
+
+                ADD_RUN(ext->offset, ext->offset + ed->num_bytes, lcn);
+
+                pos = max(pos, ext->offset + ed->num_bytes);
             }
-
-            if (ext->offset > last_off)
-                num_extents++;
-
-            if ((ext->offset >> Vcb->sector_shift) <= (uint64_t)in->StartingVcn.QuadPart &&
-                (ext->offset + ext->extent_data.ram_bytes) >> Vcb->sector_shift > (uint64_t)in->StartingVcn.QuadPart) {
-                first_ext = ext;
-                first_extent_num = num_extents;
-            }
-
-            num_extents++;
-
-            last_off = ext->offset + ext->extent_data.ram_bytes;
 
             le = le->Flink;
         }
 
-        if (num_sectors > last_off >> Vcb->sector_shift)
-            num_extents++;
+        end = sector_align(fcb->inode_item.size, Vcb->superblock.sectorsize);
 
-        if (!first_ext) {
+        if (end > pos)
+            ADD_RUN(pos, end, -1);
+
+#undef ADD_RUN
+
+        if (!started) {
             Status = STATUS_END_OF_FILE;
             leave;
         }
 
-        out->ExtentCount = num_extents - first_extent_num;
-        out->StartingVcn.QuadPart = first_ext->offset >> Vcb->sector_shift;
-        outlen -= offsetof(RETRIEVAL_POINTERS_BUFFER, Extents[0]);
-        *retlen = offsetof(RETRIEVAL_POINTERS_BUFFER, Extents[0]);
+        out->ExtentCount = count;
+        *retlen = offsetof(RETRIEVAL_POINTERS_BUFFER, Extents[0]) + (count * sizeof(out->Extents[0]));
 
-        le = &first_ext->list_entry;
-        i = 0;
-        last_off = 0;
-
-        while (le != &fcb->extents) {
-            extent* ext = CONTAINING_RECORD(le, extent, list_entry);
-
-            if (ext->ignore || ext->extent_data.type == BTRFS_FILE_EXTENT_INLINE) {
-                le = le->Flink;
-                continue;
-            }
-
-            if (ext->offset > last_off) {
-                if (outlen < sizeof(LARGE_INTEGER) + sizeof(LARGE_INTEGER)) {
-                    Status = STATUS_BUFFER_OVERFLOW;
-                    leave;
-                }
-
-                out->Extents[i].NextVcn.QuadPart = ext->offset >> Vcb->sector_shift;
-                out->Extents[i].Lcn.QuadPart = -1;
-
-                outlen -= sizeof(LARGE_INTEGER) + sizeof(LARGE_INTEGER);
-                *retlen += sizeof(LARGE_INTEGER) + sizeof(LARGE_INTEGER);
-                i++;
-            }
-
-            if (outlen < sizeof(LARGE_INTEGER) + sizeof(LARGE_INTEGER)) {
-                Status = STATUS_BUFFER_OVERFLOW;
-                leave;
-            }
-
-            out->Extents[i].NextVcn.QuadPart = (ext->offset + ext->extent_data.ram_bytes) >> Vcb->sector_shift;
-
-            if (ext->extent_data.compression == BTRFS_COMPRESS_NONE)
-                out->Extents[i].Lcn.QuadPart = (ext->extent_data.disk_bytenr + ext->extent_data.offset) >> Vcb->sector_shift;
-            else
-                out->Extents[i].Lcn.QuadPart = -1;
-
-            outlen -= sizeof(LARGE_INTEGER) + sizeof(LARGE_INTEGER);
-            *retlen += sizeof(LARGE_INTEGER) + sizeof(LARGE_INTEGER);
-            i++;
-
-            le = le->Flink;
-        }
-
-        if (num_sectors << Vcb->sector_shift > last_off) {
-            if (outlen < sizeof(LARGE_INTEGER) + sizeof(LARGE_INTEGER)) {
-                Status = STATUS_BUFFER_OVERFLOW;
-                leave;
-            }
-
-            out->Extents[i].NextVcn.QuadPart = num_sectors;
-            out->Extents[i].Lcn.QuadPart = -1;
-
-            outlen -= sizeof(LARGE_INTEGER) + sizeof(LARGE_INTEGER);
-            *retlen += sizeof(LARGE_INTEGER) + sizeof(LARGE_INTEGER);
-        }
-
-        Status = STATUS_SUCCESS;
+        Status = overflow ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
     } finally {
         ExReleaseResourceLite(fcb->Header.Resource);
     }
