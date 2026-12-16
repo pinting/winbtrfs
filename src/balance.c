@@ -20,6 +20,8 @@
 #include "crc32c.h"
 #include <ntddstor.h>
 
+extern tIoUnregisterPlugPlayNotificationEx fIoUnregisterPlugPlayNotificationEx;
+
 typedef struct {
     uint64_t address;
     uint64_t new_address;
@@ -2882,6 +2884,14 @@ static NTSTATUS finish_removing_device(_Requires_exclusive_lock_held_(_Curr_->tr
 
                         ObDereferenceObject(FileObject);
                     }
+                }
+
+                // its notifications name pdode, which may be freed before the device goes
+                if (vc->notification_entry) {
+                    if (fIoUnregisterPlugPlayNotificationEx)
+                        fIoUnregisterPlugPlayNotificationEx(vc->notification_entry);
+                    else
+                        IoUnregisterPlugPlayNotification(vc->notification_entry);
                 }
 
                 ExFreePool(vc->pnp_name.Buffer);
