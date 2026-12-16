@@ -284,14 +284,15 @@ NTSTATUS reserve_data_space(fcb* fcb, uint64_t start, uint64_t end, bool may_rec
 }
 
 /* Releases the reservations in [start, end) of the file. written says whether the data has been
- * written out: it's taken up about as much space as was reserved for it then. */
-static void release_data_space2(fcb* fcb, uint64_t start, uint64_t end, bool written) {
+ * written out: it's taken up about as much space as was reserved for it then. Returns how much
+ * of the range was reserved. */
+static uint64_t release_data_space2(fcb* fcb, uint64_t start, uint64_t end, bool written) {
     device_extension* Vcb = fcb->Vcb;
     uint64_t sector, freed = 0;
     LIST_ENTRY* le;
 
     if (!fcb->reserved.Flink || IsListEmpty(&fcb->reserved))
-        return;
+        return 0;
 
     sector = Vcb->superblock.sectorsize;
     start &= ~(sector - 1);
@@ -346,6 +347,8 @@ static void release_data_space2(fcb* fcb, uint64_t start, uint64_t end, bool wri
         Vcb->data_avail = Vcb->data_avail > freed ? Vcb->data_avail - freed : 0;
 
     ExReleaseFastMutex(&Vcb->reserve_mutex);
+
+    return freed;
 }
 
 void release_data_space(fcb* fcb, uint64_t start, uint64_t end) {
@@ -398,15 +401,17 @@ static NTSTATUS reserve_except_in_place(fcb* fcb, uint64_t start, uint64_t end) 
 }
 
 /* Copy on write: data written now takes new space, and the extents it replaces are freed only by the
- * next commit. A paging write (the lazy writer's, or the flush of a mapped view) can't commit to make
- * room - it holds locks a commit needs - and fails with STATUS_DISK_FULL once the space held that way
- * has run out, although a commit would free plenty. So the flush thread is woken to commit early when
- * the data allocated since the last commit reaches a quarter of what data could use then (not of the
- * volume's free space: what's free in metadata chunks, and kept for metadata, isn't for data). */
-void note_data_allocation(device_extension* Vcb, uint64_t length) {
-    uint64_t since = (uint64_t)InterlockedExchangeAdd64(&Vcb->data_since_commit, (LONG64)length) + length;
-
-    if (since > Vcb->data_free_at_commit / 4 && !InterlockedExchange(&Vcb->commit_wanted, 1)) {
+ * next commit. Cached and non-cached writes reserve their space first, and commit to make room when
+ * that fails (commit_for_space). Data written through a mapped view reserves nothing: it reaches the
+ * disk as paging writes, which can't commit - they hold locks a commit needs - and fail with
+ * STATUS_DISK_FULL once the space that only a commit frees has run out, although a commit would free
+ * plenty. So, once such a write has been seen since the last commit, the flush thread is woken to
+ * commit early when the data allocated since the last commit reaches a quarter of what data could use
+ * then (not of the volume's free space: what's free in metadata chunks, and kept for metadata, isn't
+ * for data). Without mapped writes, nothing changes: committing every second or so under HLK DiskIO,
+ * which writes through the cache, had it run out of space on a 1.5 GB volume where it hadn't before. */
+static void wake_flush_thread(device_extension* Vcb) {
+    if (!InterlockedExchange(&Vcb->commit_wanted, 1)) {
         LARGE_INTEGER due;
 
         due.QuadPart = 0;
@@ -414,10 +419,26 @@ void note_data_allocation(device_extension* Vcb, uint64_t length) {
     }
 }
 
+void note_data_allocation(device_extension* Vcb, uint64_t length) {
+    uint64_t since = (uint64_t)InterlockedExchangeAdd64(&Vcb->data_since_commit, (LONG64)length) + length;
+
+    if (Vcb->unreserved_since_commit && since > Vcb->data_free_at_commit / 4)
+        wake_flush_thread(Vcb);
+}
+
+// A paging write has written data that no reservation covered - or failed for want of space.
+void note_unreserved_write(device_extension* Vcb, bool failed) {
+    InterlockedExchange(&Vcb->unreserved_since_commit, 1);
+
+    if (failed || (uint64_t)Vcb->data_since_commit > Vcb->data_free_at_commit / 4)
+        wake_flush_thread(Vcb);
+}
+
 // After a commit: what it freed can be used now (see note_data_allocation).
 void note_commit(device_extension* Vcb) {
     Vcb->data_free_at_commit = data_space_available(Vcb);
     InterlockedExchange64(&Vcb->data_since_commit, 0);
+    InterlockedExchange(&Vcb->unreserved_since_commit, 0);
     InterlockedExchange(&Vcb->commit_wanted, 0);
 }
 
@@ -5414,8 +5435,17 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
 end:
     // A non-cached write has allocated its space by now (or failed), and a paging write has written
     // out the data that space was reserved for.
-    if ((reserved && no_cache) || (paging_io && NT_SUCCESS(Status) && !fcb->ads))
-        release_data_space2(fcb, off64, off64 + orig_length, NT_SUCCESS(Status));
+    if ((reserved && no_cache) || (paging_io && NT_SUCCESS(Status) && !fcb->ads)) {
+        uint64_t covered = release_data_space2(fcb, off64, off64 + orig_length, NT_SUCCESS(Status));
+
+        // data from a mapped view: nothing reserved space for it (see note_data_allocation)
+        if (paging_io && NT_SUCCESS(Status) && !fcb->ads && !(fcb->inode_item.flags & BTRFS_INODE_NODATACOW) &&
+            covered < sector_align(orig_length, Vcb->superblock.sectorsize))
+            note_unreserved_write(Vcb, false);
+    }
+
+    if (paging_io && Status == STATUS_DISK_FULL)
+        note_unreserved_write(Vcb, true);
 
     if (NT_SUCCESS(Status) && FileObject->Flags & FO_SYNCHRONOUS_IO && !paging_io) {
         TRACE("CurrentByteOffset was: %I64x\n", FileObject->CurrentByteOffset.QuadPart);
