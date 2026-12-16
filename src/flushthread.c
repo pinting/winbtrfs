@@ -8140,7 +8140,7 @@ void __stdcall flush_thread(void* context) {
 
     ObReferenceObject(devobj);
 
-    KeInitializeTimer(&Vcb->flush_thread_timer);
+    // the timer was initialised by mount_vol, which also wakes it if the mount fails after all
 
     due_time.QuadPart = (uint64_t)Vcb->options.flush_interval * -10000000;
 

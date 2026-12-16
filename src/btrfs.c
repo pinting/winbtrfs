@@ -4247,11 +4247,21 @@ static NTSTATUS create_calc_threads(_In_ PDEVICE_OBJECT DeviceObject) {
 
             ERR("PsCreateSystemThread returned %08lx\n", Status);
 
+            // the threads started so far quit, and are gone before the volume is torn down
             for (j = 0; j < i; j++) {
-                Vcb->calcthreads.threads[i].quit = true;
+                Vcb->calcthreads.threads[j].quit = true;
             }
 
             KeSetEvent(&Vcb->calcthreads.event, 0, false);
+
+            for (j = 0; j < i; j++) {
+                KeWaitForSingleObject(&Vcb->calcthreads.threads[j].finished, Executive, KernelMode, false, NULL);
+                ZwClose(Vcb->calcthreads.threads[j].handle);
+            }
+
+            ExFreePool(Vcb->calcthreads.threads);
+            Vcb->calcthreads.threads = NULL;
+            Vcb->calcthreads.num_threads = 0;
 
             return Status;
         }
@@ -4513,6 +4523,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     fcb* root_fcb = NULL;
     ccb* root_ccb = NULL;
     bool init_lookaside = false;
+    bool flush_thread_started = false;
     device* dev;
     volume_device_extension* vde = NULL;
     pdo_device_extension* pdode = NULL;
@@ -5140,6 +5151,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     IoReleaseVpbSpinLock(irql);
 
     KeInitializeEvent(&Vcb->flush_thread_finished, NotificationEvent, false);
+    KeInitializeTimer(&Vcb->flush_thread_timer);
 
     note_commit(Vcb); // what data can use now, as after a commit
 
@@ -5150,6 +5162,8 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
         ERR("PsCreateSystemThread returned %08lx\n", Status);
         goto exit;
     }
+
+    flush_thread_started = true;
 
     Status = create_calc_threads(NewDeviceObject);
     if (!NT_SUCCESS(Status)) {
@@ -5182,6 +5196,24 @@ exit:
     }
 
     if (!NT_SUCCESS(Status)) {
+        /* The flush thread goes before the volume it flushes: left running, it woke up to a device without
+         * its VPB (bugcheck 7E in flush_thread, under Driver Verifier's low-resources simulation), or to a
+         * freed volume. It may not have set its own timer yet when it's woken, so it's woken until it's gone. */
+        if (flush_thread_started) {
+            LARGE_INTEGER zero, wait;
+
+            zero.QuadPart = 0;
+            wait.QuadPart = -500000; // 50 ms
+
+            Vcb->removing = true;
+
+            do {
+                KeSetTimer(&Vcb->flush_thread_timer, zero, NULL);
+            } while (KeWaitForSingleObject(&Vcb->flush_thread_finished, Executive, KernelMode, false, &wait) == STATUS_TIMEOUT);
+
+            ZwClose(Vcb->flush_thread_handle);
+        }
+
         if (Vcb) {
             if (init_lookaside) {
                 ExDeletePagedLookasideList(&Vcb->tree_data_lookaside);
