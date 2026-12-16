@@ -3081,6 +3081,31 @@ static ACCESS_MASK new_file_access(ACCESS_MASK desired) {
     return desired;
 }
 
+/* Undoes a successful open_file3 or file_create, when the create fails after all: the I/O manager sends
+ * no close for a create that fails, and the counts taken stayed for good. With Vcb->open_files above
+ * zero, a dismounted or removed volume was never freed, nor the device it was mounted on (harness F17:
+ * fcb_load_csums failing under Driver Verifier's low-resources simulation). */
+static void undo_open(device_extension* Vcb, PFILE_OBJECT FileObject) {
+    ccb* ccb = FileObject->FsContext2;
+    file_ref* fileref = ccb->fileref;
+
+    IoRemoveShareAccess(FileObject, &fileref->fcb->share_access);
+
+    InterlockedDecrement(&fileref->open_count);
+    InterlockedDecrement(&Vcb->open_files);
+
+    FileObject->FsContext = NULL;
+    FileObject->FsContext2 = NULL;
+    FileObject->SectionObjectPointer = NULL;
+
+    if (ccb->filename.Buffer)
+        ExFreePool(ccb->filename.Buffer);
+
+    ExFreePool(ccb);
+
+    free_fileref(fileref);
+}
+
 static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lock_held_(_Curr_->fcb_lock) device_extension* Vcb,
                             PFILE_OBJECT FileObject, file_ref* related, bool loaded_related, PUNICODE_STRING fnus, ULONG disposition, ULONG options,
                             file_ref** existing_fileref, LIST_ENTRY* rollback) {
@@ -3354,7 +3379,7 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
                     ExReleaseResourceLite(parfileref->fcb->Header.Resource);
                 }
 
-                free_fileref(fileref);
+                undo_open(Vcb, FileObject); // (frees fileref, the ccb's)
                 return Status;
             }
         }
@@ -4035,6 +4060,9 @@ static void __stdcall oplock_complete(PVOID Context, PIRP Irp) {
 
         if (!skip_fcb_lock)
             ExReleaseResourceLite(fcb2->Header.Resource);
+
+        if (!NT_SUCCESS(Status))
+            undo_open(Vcb, FileObject);
     }
 
     if (!skip_lock)
@@ -4904,6 +4932,9 @@ exit:
         ExAcquireResourceExclusiveLite(fcb2->Header.Resource, true);
         Status = fcb_load_csums(Vcb, fcb2, Irp);
         ExReleaseResourceLite(fcb2->Header.Resource);
+
+        if (!NT_SUCCESS(Status))
+            undo_open(Vcb, FileObject);
     } else if (Status != STATUS_REPARSE && Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_OBJECT_PATH_NOT_FOUND)
         TRACE("returning %08lx\n", Status);
 
