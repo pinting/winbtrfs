@@ -944,14 +944,14 @@ static void __stdcall do_pnp_callback(PDEVICE_OBJECT DeviceObject, PVOID con) {
     ExFreePool(context);
 }
 
-static void enqueue_pnp_callback(PUNICODE_STRING name, pnp_callback func) {
+static bool try_enqueue_pnp_callback(PUNICODE_STRING name, pnp_callback func) {
     PIO_WORKITEM work_item;
     pnp_callback_context* context;
 
     work_item = IoAllocateWorkItem(master_devobj);
     if (!work_item) {
         ERR("out of memory\n");
-        return;
+        return false;
     }
 
     context = ExAllocatePoolWithTag(PagedPool, sizeof(pnp_callback_context), ALLOC_TAG);
@@ -959,7 +959,7 @@ static void enqueue_pnp_callback(PUNICODE_STRING name, pnp_callback func) {
     if (!context) {
         ERR("out of memory\n");
         IoFreeWorkItem(work_item);
-        return;
+        return false;
     }
 
     if (name->Length > 0) {
@@ -968,7 +968,7 @@ static void enqueue_pnp_callback(PUNICODE_STRING name, pnp_callback func) {
             ERR("out of memory\n");
             ExFreePool(context);
             IoFreeWorkItem(work_item);
-            return;
+            return false;
         }
 
         RtlCopyMemory(context->name.Buffer, name->Buffer, name->Length);
@@ -982,6 +982,25 @@ static void enqueue_pnp_callback(PUNICODE_STRING name, pnp_callback func) {
     context->work_item = work_item;
 
     IoQueueWorkItem(work_item, do_pnp_callback, DelayedWorkQueue, context);
+
+    return true;
+}
+
+/* The notification comes once: dropped for want of memory, a removal left the volume child with its
+ * file object on the device for good, which kept the device, and its driver, until a restart. So
+ * memory is waited for a while (we're called at PASSIVE_LEVEL, in a system thread of PnP's). */
+static void enqueue_pnp_callback(PUNICODE_STRING name, pnp_callback func) {
+    for (unsigned int tries = 0; !try_enqueue_pnp_callback(name, func); tries++) {
+        LARGE_INTEGER delay;
+
+        if (tries == 100) {
+            ERR("dropping a PnP notification\n");
+            return;
+        }
+
+        delay.QuadPart = -200000; // 20 ms
+        KeDelayExecutionThread(KernelMode, false, &delay);
+    }
 }
 
 _Function_class_(DRIVER_NOTIFICATION_CALLBACK_ROUTINE)
