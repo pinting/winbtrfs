@@ -2299,14 +2299,41 @@ void uninit(_In_ device_extension* Vcb) {
     ObDereferenceObject(mounted_on);
 }
 
+// Where a file's extents end, sector-aligned: past its size when space has been preallocated beyond it
+// (FileAllocationInformation, or an allocation size given at create). Deleting the file has to drop
+// them all; up to its size only, the preallocated extents kept their references for good.
+uint64_t fcb_extents_end(fcb* fcb) {
+    uint64_t end = sector_align(fcb->inode_item.size, fcb->Vcb->superblock.sectorsize);
+    LIST_ENTRY* le;
+
+    for (le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+        extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+        uint64_t len;
+
+        if (ext->ignore)
+            continue;
+
+        if (ext->extent_data.type == BTRFS_FILE_EXTENT_INLINE)
+            len = ext->extent_data.ram_bytes;
+        else
+            len = ext->extent_data.num_bytes;
+
+        if (ext->offset + len > end)
+            end = sector_align(ext->offset + len, fcb->Vcb->superblock.sectorsize);
+    }
+
+    return end;
+}
+
 static NTSTATUS delete_fileref_fcb(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject, _In_opt_ PIRP Irp, _In_ LIST_ENTRY* rollback) {
     NTSTATUS Status;
     LIST_ENTRY* le;
+    uint64_t end;
 
     // excise extents
 
-    if (fileref->fcb->type != BTRFS_FT_DIR && fileref->fcb->inode_item.size > 0) {
-        Status = excise_extents(fileref->fcb->Vcb, fileref->fcb, 0, sector_align(fileref->fcb->inode_item.size, fileref->fcb->Vcb->superblock.sectorsize), Irp, rollback);
+    if (fileref->fcb->type != BTRFS_FT_DIR && (end = fcb_extents_end(fileref->fcb)) > 0) {
+        Status = excise_extents(fileref->fcb->Vcb, fileref->fcb, 0, end, Irp, rollback);
         if (!NT_SUCCESS(Status)) {
             ERR("excise_extents returned %08lx\n", Status);
             return Status;
