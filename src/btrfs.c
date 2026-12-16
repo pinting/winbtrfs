@@ -5433,6 +5433,15 @@ static NTSTATUS verify_volume(_In_ PDEVICE_OBJECT devobj) {
         return STATUS_SUCCESS;
     }
 
+    /* Not our volume any more, or its disk has gone: let go of it as a dismount would. Only marked as
+     * being removed, it refused every open - those of a disk driver that wants to dismount it too - and
+     * stayed mounted until a restart, with its device and that device's driver (a WinLUKS volume whose
+     * open for the dismount failed under Driver Verifier's low-resources simulation, harness F17). */
+    if (locked)
+        volume_lost(Vcb); // (may free Vcb)
+    else
+        Vcb->removing = true; // (our caller has the tree lock, and its own way out)
+
     return Status;
 }
 
@@ -5486,14 +5495,7 @@ static NTSTATUS __stdcall drv_file_system_control(_In_ PDEVICE_OBJECT DeviceObje
         case IRP_MN_VERIFY_VOLUME:
             TRACE("IRP_MN_VERIFY_VOLUME\n");
 
-            Status = verify_volume(DeviceObject);
-
-            if (!NT_SUCCESS(Status) && Vcb->Vpb->Flags & VPB_MOUNTED) {
-                ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
-                Vcb->removing = true;
-                ExReleaseResourceLite(&Vcb->tree_lock);
-            }
-
+            Status = verify_volume(DeviceObject); // (may free Vcb)
             break;
 
         default:
