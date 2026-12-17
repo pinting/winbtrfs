@@ -5128,6 +5128,17 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     }
 
     Vcb->root_file = IoCreateStreamFileObject(NULL, DeviceToMount);
+
+    /* The stream file object is on the volume device's stack, and with no VPB its close goes down that stack
+     * to vol_close, which counts it as a close of the device: it counts as an open too. Else the volume
+     * device could be freed (remove_volume_child, open_count 0) before free_root_file's close reaches it:
+     * bugcheck 0xA in vol_close, taking the deleted child_lock (harness B3 under Driver Verifier). */
+    if (vde) {
+        ExAcquireResourceSharedLite(&vde->pdode->child_lock, true);
+        InterlockedIncrement(&vde->open_count);
+        ExReleaseResourceLite(&vde->pdode->child_lock);
+    }
+
     Vcb->root_file->FsContext = root_fcb;
     Vcb->root_file->SectionObjectPointer = &root_fcb->nonpaged->segment_object;
     Vcb->root_file->Vpb = DeviceObject->Vpb;
