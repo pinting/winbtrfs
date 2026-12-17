@@ -3311,7 +3311,6 @@ NTSTATUS stream_set_end_of_file_information(device_extension* Vcb, uint16_t end,
             char* data = ExAllocatePoolWithTag(PagedPool, end, ALLOC_TAG);
             if (!data) {
                 ERR("out of memory\n");
-                ExFreePool(data);
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
 
