@@ -650,6 +650,7 @@ bool find_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vc
         Status = do_load_tree(Vcb, &td->treeholder, t->parent->root, t->parent, td, Irp);
         if (!NT_SUCCESS(Status)) {
             ERR("do_load_tree returned %08lx\n", Status);
+            Vcb->tree_load_failed = true; // the caller takes it for the end of the tree
             return false;
         }
     }
@@ -668,6 +669,7 @@ bool find_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vc
             Status = do_load_tree(Vcb, &fi->treeholder, t->parent->root, t, fi, Irp);
             if (!NT_SUCCESS(Status)) {
                 ERR("do_load_tree returned %08lx\n", Status);
+                Vcb->tree_load_failed = true;
                 return false;
             }
         }
@@ -747,6 +749,7 @@ bool find_prev_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vc
         Status = do_load_tree(Vcb, &td->treeholder, t->parent->root, t->parent, td, Irp);
         if (!NT_SUCCESS(Status)) {
             ERR("do_load_tree returned %08lx\n", Status);
+            Vcb->tree_load_failed = true; // the caller takes it for the end of the tree
             return false;
         }
     }
@@ -762,6 +765,7 @@ bool find_prev_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vc
             Status = do_load_tree(Vcb, &li->treeholder, t->parent->root, t, li, Irp);
             if (!NT_SUCCESS(Status)) {
                 ERR("do_load_tree returned %08lx\n", Status);
+                Vcb->tree_load_failed = true;
                 return false;
             }
         }

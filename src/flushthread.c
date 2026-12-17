@@ -7686,6 +7686,13 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
 
     InitializeListHead(&batchlist);
 
+    // find_next_item and find_prev_item answer false both at the end of a tree and when the next
+    // block can't be read (for want of memory, say), and their callers take it for the end: a walk
+    // that the commit makes - updating the free space tree, dropping a chunk - then rewrites part
+    // of what it should. Nobody else walks the trees meanwhile (we hold tree_lock exclusively), so
+    // a walk that stopped early since now fails the commit before the superblock is written.
+    Vcb->tree_load_failed = false;
+
 #ifdef DEBUG_FLUSH_TIMES
     time1 = KeQueryPerformanceCounter(&freq);
 #endif
@@ -8014,6 +8021,12 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
             ERR("flush_disk_caches returned %08lx\n", Status);
             goto end;
         }
+    }
+
+    if (Vcb->tree_load_failed) {
+        ERR("a tree couldn't be read during the commit: not writing the superblock\n");
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto end;
     }
 
     Status = write_superblocks(Vcb, Irp);

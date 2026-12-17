@@ -758,6 +758,7 @@ typedef struct _device_extension {
     unsigned int csum_size;
     bool readonly;
     bool removing;
+    bool tree_load_failed; // a walk (find_next_item, find_prev_item) stopped early since do_write2 began
     bool locked;
     bool locked_for_removal; // by IRP_MN_QUERY_REMOVE_DEVICE, until the removal or its cancellation
     bool lock_paused_balance;
