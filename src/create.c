@@ -2567,8 +2567,6 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
         RtlZeroMemory(fcb->hash_ptrs_uc, sizeof(LIST_ENTRY*) * 256);
     }
 
-    fcb->deleted = false;
-
     fileref->created = true;
 
     fcb->subvol->root_item.ctransid = Vcb->superblock.generation;
@@ -2666,6 +2664,11 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
 
         return Status;
     }
+
+    /* Only now: the fcb is on the dirty list since mark_fcb_dirty above, and a failure before this point (the
+     * name taken meanwhile, add_dir_child out of memory) reaps the fileref but leaves the fcb there. Not deleted,
+     * the next commit wrote its inode with no directory entry: btrfs check "link count wrong". */
+    fcb->deleted = false;
 
     fileref->parent = parfileref;
     fileref->dc = dc;
