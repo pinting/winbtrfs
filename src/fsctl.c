@@ -2311,11 +2311,17 @@ void purge_fcb_caches(device_extension* Vcb) {
     // Each file is held exclusively, as for a write: readers - FsRtlCopyRead among them - use the cache
     // maps this tears down. No paging write can be under way meanwhile (the lazy and the modified page
     // writers hold the same resource), and a close that this sets off takes no lock of the file's.
+    // tree_lock too, and first, as the lazy writer takes them: setting a file's size calls CcSetFileSizes
+    // holding only tree_lock, and the page it zeroes there is read in under the file's resource. With
+    // the file's resource alone, the purge took it in between and waited for that view, whose read
+    // waited for the purge: a dismount and a SetEndOfFile hung for good.
     for (i = 0; i < count; i++) {
+        ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
         ExAcquireResourceExclusiveLite(fcbs[i]->Header.Resource, true);
         CcPurgeCacheSection(&fcbs[i]->nonpaged->segment_object, NULL, 0, true);
         MmForceSectionClosed(&fcbs[i]->nonpaged->segment_object, true);
         ExReleaseResourceLite(fcbs[i]->Header.Resource);
+        ExReleaseResourceLite(&Vcb->tree_lock);
         free_fcb(fcbs[i]);
     }
 
