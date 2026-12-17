@@ -583,7 +583,7 @@ static NTSTATUS __stdcall drv_flush_buffers(_In_ PDEVICE_OBJECT DeviceObject, _I
     NTSTATUS Status;
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation( Irp );
     PFILE_OBJECT FileObject = IrpSp->FileObject;
-    fcb* fcb = FileObject->FsContext;
+    fcb* fcb;
     device_extension* Vcb = DeviceObject->DeviceExtension;
     bool top_level;
 
@@ -600,6 +600,10 @@ static NTSTATUS __stdcall drv_flush_buffers(_In_ PDEVICE_OBJECT DeviceObject, _I
         Status = STATUS_SUCCESS;
         goto end;
     }
+
+    // a flush of a device has no file object (flush_disk_caches sends such flushes, and one that reached a
+    // volume device of ours crashed here when the file object was read before the device's type was known)
+    fcb = FileObject ? FileObject->FsContext : NULL;
 
     if (!fcb) {
         ERR("fcb was NULL\n");
