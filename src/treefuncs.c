@@ -1230,6 +1230,12 @@ void do_rollback(device_extension* Vcb, LIST_ENTRY* rollback) {
                 remove_dir_child_from_hash_lists(ri->dir_child.parent, dc);
                 ExReleaseResourceLite(&ri->dir_child.parent->nonpaged->dir_children_lock);
 
+                /* A fileref made for it - a create that failed after file_create2 - stays in its parent's children
+                 * until it's reaped, deleted: it mustn't point to the dir_child freed here (reap_fileref writes
+                 * to fr->dc). */
+                if (dc->fileref)
+                    dc->fileref->dc = NULL;
+
                 ExFreePool(dc->utf8.Buffer);
                 ExFreePool(dc->name.Buffer);
                 ExFreePool(dc->name_uc.Buffer);
