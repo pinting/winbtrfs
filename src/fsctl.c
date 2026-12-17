@@ -985,6 +985,7 @@ static NTSTATUS create_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, vo
     if (!NT_SUCCESS(Status)) {
         ERR("SeAssignSecurity returned %08lx\n", Status);
         SeReleaseSubjectContext(&subjcont);
+        reap_fcb(rootfcb); // not on any list yet
         goto end;
     }
 
@@ -992,6 +993,7 @@ static NTSTATUS create_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, vo
         ERR("SeAssignSecurity returned NULL security descriptor\n");
         Status = STATUS_INTERNAL_ERROR;
         SeReleaseSubjectContext(&subjcont);
+        reap_fcb(rootfcb); // not on any list yet
         goto end;
     }
 
