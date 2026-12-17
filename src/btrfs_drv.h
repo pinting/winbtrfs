@@ -896,6 +896,8 @@ typedef struct pdo_device_extension {
     PDEVICE_OBJECT pdo;
     bool removable;
     bool dont_report;
+    bool reported; // the bus has reported it to PnP
+    bool gone; // off pdo_list without a volume device ever made: pdo_pnp deletes it
 
     uint64_t num_children;
     uint64_t children_loaded;

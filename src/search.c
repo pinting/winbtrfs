@@ -550,6 +550,64 @@ void release_volume_child_device(volume_child* vc) {
         ObDereferenceObject(vc->devobj);
 }
 
+// gives the children that had drive letters (see drive_letter_callback2) theirs back: the volume goes
+static void restore_drive_letters(_In_ _Requires_lock_held_(_Curr_->child_lock) pdo_device_extension* pdode) {
+    NTSTATUS Status;
+    UNICODE_STRING mmdevpath;
+    PFILE_OBJECT FileObject;
+    PDEVICE_OBJECT mountmgr;
+    LIST_ENTRY* le;
+
+    RtlInitUnicodeString(&mmdevpath, MOUNTMGR_DEVICE_NAME);
+    Status = IoGetDeviceObjectPointer(&mmdevpath, FILE_READ_ATTRIBUTES, &FileObject, &mountmgr);
+    if (!NT_SUCCESS(Status))
+        ERR("IoGetDeviceObjectPointer returned %08lx\n", Status);
+    else {
+        le = pdode->children.Flink;
+
+        while (le != &pdode->children) {
+            volume_child* vc2 = CONTAINING_RECORD(le, volume_child, list_entry);
+
+            if (vc2->had_drive_letter) { // re-add entry to mountmgr
+                MOUNTDEV_NAME mdn;
+
+                Status = dev_ioctl(vc2->devobj, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, NULL, 0, &mdn, sizeof(MOUNTDEV_NAME), true, NULL);
+                if (!NT_SUCCESS(Status) && Status != STATUS_BUFFER_OVERFLOW)
+                    ERR("IOCTL_MOUNTDEV_QUERY_DEVICE_NAME returned %08lx\n", Status);
+                else {
+                    MOUNTDEV_NAME* mdn2;
+                    ULONG mdnsize = (ULONG)offsetof(MOUNTDEV_NAME, Name[0]) + mdn.NameLength;
+
+                    mdn2 = ExAllocatePoolWithTag(PagedPool, mdnsize, ALLOC_TAG);
+                    if (!mdn2)
+                        ERR("out of memory\n");
+                    else {
+                        Status = dev_ioctl(vc2->devobj, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, NULL, 0, mdn2, mdnsize, true, NULL);
+                        if (!NT_SUCCESS(Status))
+                            ERR("IOCTL_MOUNTDEV_QUERY_DEVICE_NAME returned %08lx\n", Status);
+                        else {
+                            UNICODE_STRING name;
+
+                            name.Buffer = mdn2->Name;
+                            name.Length = name.MaximumLength = mdn2->NameLength;
+
+                            Status = mountmgr_add_drive_letter(mountmgr, &name);
+                            if (!NT_SUCCESS(Status))
+                                WARN("mountmgr_add_drive_letter returned %08lx\n", Status);
+                        }
+
+                        ExFreePool(mdn2);
+                    }
+                }
+            }
+
+            le = le->Flink;
+        }
+
+        ObDereferenceObject(FileObject);
+    }
+}
+
 void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lock) _Releases_exclusive_lock_(_Curr_->child_lock) _In_ volume_device_extension* vde,
                          _In_ volume_child* vc, _In_ bool skip_dev) {
     NTSTATUS Status;
@@ -605,61 +663,11 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
     }
 
     if (pdode->children_loaded > 0) {
-        UNICODE_STRING mmdevpath;
-        PFILE_OBJECT FileObject;
-        PDEVICE_OBJECT mountmgr;
         LIST_ENTRY* le;
 
-        if (!Vcb || !Vcb->options.allow_degraded) {
-            RtlInitUnicodeString(&mmdevpath, MOUNTMGR_DEVICE_NAME);
-            Status = IoGetDeviceObjectPointer(&mmdevpath, FILE_READ_ATTRIBUTES, &FileObject, &mountmgr);
-            if (!NT_SUCCESS(Status))
-                ERR("IoGetDeviceObjectPointer returned %08lx\n", Status);
-            else {
-                le = pdode->children.Flink;
-
-                while (le != &pdode->children) {
-                    volume_child* vc2 = CONTAINING_RECORD(le, volume_child, list_entry);
-
-                    if (vc2->had_drive_letter) { // re-add entry to mountmgr
-                        MOUNTDEV_NAME mdn;
-
-                        Status = dev_ioctl(vc2->devobj, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, NULL, 0, &mdn, sizeof(MOUNTDEV_NAME), true, NULL);
-                        if (!NT_SUCCESS(Status) && Status != STATUS_BUFFER_OVERFLOW)
-                            ERR("IOCTL_MOUNTDEV_QUERY_DEVICE_NAME returned %08lx\n", Status);
-                        else {
-                            MOUNTDEV_NAME* mdn2;
-                            ULONG mdnsize = (ULONG)offsetof(MOUNTDEV_NAME, Name[0]) + mdn.NameLength;
-
-                            mdn2 = ExAllocatePoolWithTag(PagedPool, mdnsize, ALLOC_TAG);
-                            if (!mdn2)
-                                ERR("out of memory\n");
-                            else {
-                                Status = dev_ioctl(vc2->devobj, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, NULL, 0, mdn2, mdnsize, true, NULL);
-                                if (!NT_SUCCESS(Status))
-                                    ERR("IOCTL_MOUNTDEV_QUERY_DEVICE_NAME returned %08lx\n", Status);
-                                else {
-                                    UNICODE_STRING name;
-
-                                    name.Buffer = mdn2->Name;
-                                    name.Length = name.MaximumLength = mdn2->NameLength;
-
-                                    Status = mountmgr_add_drive_letter(mountmgr, &name);
-                                    if (!NT_SUCCESS(Status))
-                                        WARN("mountmgr_add_drive_letter returned %08lx\n", Status);
-                                }
-
-                                ExFreePool(mdn2);
-                            }
-                        }
-                    }
-
-                    le = le->Flink;
-                }
-
-                ObDereferenceObject(FileObject);
-            }
-        } else if (!skip_dev) {
+        if (!Vcb || !Vcb->options.allow_degraded)
+            restore_drive_letters(pdode);
+        else if (!skip_dev) {
             ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
             le = Vcb->devices.Flink;
@@ -748,6 +756,78 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
         }
     } else
         ExReleaseResourceLite(&pdode->child_lock);
+}
+
+/* A PDO whose volume device was never made - the bus's enumeration that should have reported it, or
+ * AddDevice, failed for want of memory - has no volume device to remove a departing child. The child goes
+ * here, and the PDO with its last one: else the next arrival of the device is taken for a duplicate
+ * (add_volume_device), and the file system can't be mounted again before a reboot, while its device
+ * stays without its drive letter (drive_letter_callback2). Returns true if devpath was one of its children. */
+static bool remove_child_of_bare_pdo(_In_ pdo_device_extension* pdode, _In_ PUNICODE_STRING devpath) {
+    LIST_ENTRY* le;
+    volume_child* vc = NULL;
+    bool remove_pdo;
+
+    if (no_pnp)
+        return false;
+
+    ExAcquireResourceExclusiveLite(&pdode->child_lock, true);
+
+    le = pdode->children.Flink;
+    while (le != &pdode->children) {
+        volume_child* vc2 = CONTAINING_RECORD(le, volume_child, list_entry);
+
+        if (vc2->pnp_name.Length == devpath->Length && RtlCompareMemory(vc2->pnp_name.Buffer, devpath->Buffer, devpath->Length) == devpath->Length) {
+            vc = vc2;
+            break;
+        }
+
+        le = le->Flink;
+    }
+
+    if (!vc || vc->boot_volume) {
+        ExReleaseResourceLite(&pdode->child_lock);
+        return false;
+    }
+
+    TRACE("removing device of a PDO without a volume device\n");
+
+    if (vc->notification_entry) {
+        if (fIoUnregisterPlugPlayNotificationEx)
+            fIoUnregisterPlugPlayNotificationEx(vc->notification_entry);
+        else
+            IoUnregisterPlugPlayNotification(vc->notification_entry);
+    }
+
+    restore_drive_letters(pdode);
+
+    release_volume_child_device(vc);
+    ExFreePool(vc->pnp_name.Buffer);
+    RemoveEntryList(&vc->list_entry);
+    ExFreePool(vc);
+
+    pdode->children_loaded--;
+
+    remove_pdo = pdode->children_loaded == 0;
+    if (remove_pdo) {
+        RemoveEntryList(&pdode->list_entry);
+        pdode->gone = true;
+    }
+
+    ExReleaseResourceLite(&pdode->child_lock);
+
+    if (remove_pdo) {
+        if (pdode->reported) { // PnP knows it: it sends it IRP_MN_REMOVE_DEVICE once the bus no longer reports it, and pdo_pnp deletes it
+            bus_device_extension* bde = busobj->DeviceExtension;
+
+            IoInvalidateDeviceRelations(bde->buspdo, BusRelations);
+        } else {
+            ExDeleteResourceLite(&pdode->child_lock);
+            IoDeleteDevice(pdode->pdo);
+        }
+    }
+
+    return true;
 }
 
 bool should_ignore_volume_arrival(_In_ PDEVICE_OBJECT devobj) {
@@ -944,7 +1024,8 @@ void volume_removal(PUNICODE_STRING devpath) {
                 ExReleaseResourceLite(&pdode->child_lock);
             else
                 break;
-        }
+        } else if (remove_child_of_bare_pdo(pdode, &devpath2))
+            break;
 
         le = le->Flink;
     }

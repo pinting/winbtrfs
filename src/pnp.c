@@ -269,6 +269,7 @@ static NTSTATUS bus_query_device_relations(PIRP Irp) {
         if (!pdode->dont_report) {
             ObReferenceObject(pdode->pdo);
             dr->Objects[i] = pdode->pdo;
+            pdode->reported = true;
             i++;
         }
 
@@ -536,10 +537,16 @@ static NTSTATUS pdo_pnp(PDEVICE_OBJECT pdo, PIRP Irp) {
         case IRP_MN_QUERY_ID:
             return pdo_query_id(pdode, Irp);
 
+        case IRP_MN_REMOVE_DEVICE:
+            if (pdode->gone) { // see remove_child_of_bare_pdo: nothing else frees it
+                ExDeleteResourceLite(&pdode->child_lock);
+                IoDeleteDevice(pdo);
+            }
+            return STATUS_SUCCESS;
+
         case IRP_MN_START_DEVICE:
         case IRP_MN_CANCEL_REMOVE_DEVICE:
         case IRP_MN_SURPRISE_REMOVAL:
-        case IRP_MN_REMOVE_DEVICE:
             return STATUS_SUCCESS;
 
         case IRP_MN_QUERY_REMOVE_DEVICE:
