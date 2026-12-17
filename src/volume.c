@@ -152,6 +152,27 @@ static NTSTATUS __stdcall vol_read_completion(PDEVICE_OBJECT DeviceObject, PIRP 
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
+/* Takes the PDO's child_lock shared for a request on the volume device, unless the volume device is
+ * being removed. remove_volume_child deletes child_lock, and the device, at once when nobody has the device
+ * open through vol_create, but requests still come: an open of the volume name that was looked up before,
+ * finding no file system mounted, has file systems try to mount on it (FatMountVolume's IOCTLs, down
+ * through volsnap: bugcheck 0xA in vol_device_control taking the deleted lock, harness F24 under Driver
+ * Verifier, where our own mounts fail for want of memory). volume_removal holds pdo_list_lock while it
+ * removes, and child_lock, once held, holds the removal off. */
+static bool lock_vol_children(volume_device_extension* vde) {
+    ExAcquireResourceSharedLite(&pdo_list_lock, true);
+
+    if (vde->removing) {
+        ExReleaseResourceLite(&pdo_list_lock);
+        return false;
+    }
+
+    ExAcquireResourceSharedLite(&vde->pdode->child_lock, true);
+    ExReleaseResourceLite(&pdo_list_lock);
+
+    return true;
+}
+
 NTSTATUS vol_read(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     volume_device_extension* vde = DeviceObject->DeviceExtension;
     pdo_device_extension* pdode = vde->pdode;
@@ -163,7 +184,10 @@ NTSTATUS vol_read(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
 
     TRACE("(%p, %p)\n", DeviceObject, Irp);
 
-    ExAcquireResourceSharedLite(&pdode->child_lock, true);
+    if (!lock_vol_children(vde)) {
+        Status = STATUS_NO_SUCH_DEVICE;
+        goto end;
+    }
 
     if (IsListEmpty(&pdode->children)) {
         ExReleaseResourceLite(&pdode->child_lock);
@@ -269,7 +293,10 @@ NTSTATUS vol_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
 
     TRACE("(%p, %p)\n", DeviceObject, Irp);
 
-    ExAcquireResourceSharedLite(&pdode->child_lock, true);
+    if (!lock_vol_children(vde)) {
+        Status = STATUS_NO_SUCH_DEVICE;
+        goto end;
+    }
 
     if (IsListEmpty(&pdode->children)) {
         ExReleaseResourceLite(&pdode->child_lock);
@@ -368,15 +395,29 @@ static NTSTATUS vol_query_device_name(volume_device_extension* vde, PIRP Irp) {
         return STATUS_BUFFER_TOO_SMALL;
     }
 
+    /* remove_volume_child frees the name with the device when nobody has it open, while requests can still
+     * come (see lock_vol_children): bugcheck 0x50 copying the freed name, for filter manager's mount attempt
+     * on the volume (IoVolumeDeviceToDosName), harness F24 under Driver Verifier. pdo_list_lock is held while
+     * it frees. */
+    ExAcquireResourceSharedLite(&pdo_list_lock, true);
+
+    if (vde->removing) {
+        ExReleaseResourceLite(&pdo_list_lock);
+        return STATUS_NO_SUCH_DEVICE;
+    }
+
     name = Irp->AssociatedIrp.SystemBuffer;
     name->NameLength = vde->name.Length;
 
     if (IrpSp->Parameters.DeviceIoControl.OutputBufferLength < offsetof(MOUNTDEV_NAME, Name[0]) + name->NameLength) {
+        ExReleaseResourceLite(&pdo_list_lock);
         Irp->IoStatus.Information = sizeof(MOUNTDEV_NAME);
         return STATUS_BUFFER_OVERFLOW;
     }
 
     RtlCopyMemory(name->Name, vde->name.Buffer, vde->name.Length);
+
+    ExReleaseResourceLite(&pdo_list_lock);
 
     Irp->IoStatus.Information = offsetof(MOUNTDEV_NAME, Name[0]) + name->NameLength;
 
@@ -434,7 +475,8 @@ static NTSTATUS vol_check_verify(volume_device_extension* vde) {
     NTSTATUS Status;
     LIST_ENTRY* le;
 
-    ExAcquireResourceSharedLite(&pdode->child_lock, true);
+    if (!lock_vol_children(vde))
+        return STATUS_NO_SUCH_DEVICE;
 
     le = pdode->children.Flink;
     while (le != &pdode->children) {
@@ -466,7 +508,8 @@ static NTSTATUS vol_get_disk_extents(volume_device_extension* vde, PIRP Irp) {
     if (IrpSp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(VOLUME_DISK_EXTENTS))
         return STATUS_BUFFER_TOO_SMALL;
 
-    ExAcquireResourceSharedLite(&pdode->child_lock, true);
+    if (!lock_vol_children(vde))
+        return STATUS_NO_SUCH_DEVICE;
 
     le = pdode->children.Flink;
     while (le != &pdode->children) {
@@ -551,7 +594,8 @@ static NTSTATUS vol_is_writable(volume_device_extension* vde) {
     LIST_ENTRY* le;
     bool writable = false;
 
-    ExAcquireResourceSharedLite(&pdode->child_lock, true);
+    if (!lock_vol_children(vde))
+        return STATUS_NO_SUCH_DEVICE;
 
     le = pdode->children.Flink;
     while (le != &pdode->children) {
@@ -589,7 +633,8 @@ static NTSTATUS vol_get_length(volume_device_extension* vde, PIRP Irp) {
 
     gli->Length.QuadPart = 0;
 
-    ExAcquireResourceSharedLite(&pdode->child_lock, true);
+    if (!lock_vol_children(vde))
+        return STATUS_NO_SUCH_DEVICE;
 
     le = pdode->children.Flink;
     while (le != &pdode->children) {
@@ -620,7 +665,8 @@ static NTSTATUS vol_get_drive_geometry(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
     length = 0;
 
-    ExAcquireResourceSharedLite(&pdode->child_lock, true);
+    if (!lock_vol_children(vde))
+        return STATUS_NO_SUCH_DEVICE;
 
     le = pdode->children.Flink;
     while (le != &pdode->children) {
@@ -672,7 +718,8 @@ static NTSTATUS vol_get_device_number(volume_device_extension* vde, PIRP Irp) {
     if (IrpSp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(STORAGE_DEVICE_NUMBER))
         return STATUS_BUFFER_TOO_SMALL;
 
-    ExAcquireResourceSharedLite(&pdode->child_lock, true);
+    if (!lock_vol_children(vde))
+        return STATUS_NO_SUCH_DEVICE;
 
     if (IsListEmpty(&pdode->children) || pdode->num_children > 1) {
         ExReleaseResourceLite(&pdode->child_lock);
@@ -721,7 +768,8 @@ static NTSTATUS vol_ioctl_passthrough(volume_device_extension* vde, PIRP Irp) {
 
     TRACE("(%p, %p)\n", vde, Irp);
 
-    ExAcquireResourceSharedLite(&pdode->child_lock, true);
+    if (!lock_vol_children(vde))
+        return STATUS_NO_SUCH_DEVICE;
 
     if (IsListEmpty(&pdode->children)) {
         ExReleaseResourceLite(&pdode->child_lock);
