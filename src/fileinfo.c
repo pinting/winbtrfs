@@ -4032,15 +4032,29 @@ end:
     if (oldfileref)
         free_fileref(oldfileref);
 
-    if (!NT_SUCCESS(Status) && related)
-        free_fileref(related);
-
     if (!NT_SUCCESS(Status) && fr2) {
+        /* The new link's fileref goes now. Left in related's children, it pointed to the dir_child that
+         * do_rollback frees, and reap_fileref wrote to it (bugcheck 0x50 under Driver Verifier, harness F21);
+         * it also released related a second time, after the free_fileref below. */
+        if (fr2->parent) {
+            ExAcquireResourceExclusiveLite(&related->fcb->nonpaged->dir_children_lock, true);
+            RemoveEntryList(&fr2->list_entry);
+            ExReleaseResourceLite(&related->fcb->nonpaged->dir_children_lock);
+
+            fr2->list_entry.Flink = fr2->list_entry.Blink = NULL;
+            fr2->parent = NULL;
+        }
+
         if (dc)
             dc->fileref = NULL;
 
-        free_fileref(fr2);
+        fr2->dc = NULL;
+
+        reap_fileref(Vcb, fr2); // also releases its reference on fcb
     }
+
+    if (!NT_SUCCESS(Status) && related)
+        free_fileref(related);
 
     if (NT_SUCCESS(Status))
         clear_rollback(&rollback);
