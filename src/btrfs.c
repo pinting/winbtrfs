@@ -4390,12 +4390,12 @@ NTSTATUS get_device_pnp_name(_In_ PDEVICE_OBJECT DeviceObject, _Out_ PUNICODE_ST
     return STATUS_NOT_FOUND;
 }
 
-_Success_(return>=0)
 // a failure for want of memory, which may be gone at the next try
-static bool out_of_resources(NTSTATUS Status) {
+bool out_of_resources(NTSTATUS Status) {
     return Status == STATUS_INSUFFICIENT_RESOURCES || Status == STATUS_NO_MEMORY || Status == STATUS_WORKING_SET_QUOTA;
 }
 
+_Success_(return>=0)
 static NTSTATUS check_mount_device(_In_ PDEVICE_OBJECT DeviceObject,
                                    _Out_ bool* direct_mount) {
     NTSTATUS Status;

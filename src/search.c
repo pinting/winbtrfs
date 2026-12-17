@@ -352,7 +352,23 @@ static bool test_vol(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
         goto deref;
     }
 
-    Status = sync_read_phys(DeviceObject, FileObject, superblock_addrs[0], toread, data, true);
+    /* A read that failed for want of memory (Driver Verifier's low-resources simulation, or the device's own
+     * driver short of it) is tried again for a while: a Btrfs volume that isn't taken here stays its device's
+     * own, which Windows then mounts RAW, and Explorer offers to format it. */
+    for (unsigned int tries = 0; ; tries++) {
+        Status = sync_read_phys(DeviceObject, FileObject, superblock_addrs[0], toread, data, true);
+
+        if (!out_of_resources(Status) || tries == 39)
+            break;
+
+        LARGE_INTEGER delay;
+
+        delay.QuadPart = -500000; // 50 ms
+        KeDelayExecutionThread(KernelMode, false, &delay);
+    }
+
+    if (!NT_SUCCESS(Status))
+        WARN("%.*S: reading the superblock returned %08lx\n", (int)(devpath->Length / sizeof(WCHAR)), devpath->Buffer, Status);
 
     if (NT_SUCCESS(Status) && ((struct btrfs_super_block*)data)->magic == BTRFS_MAGIC) {
         struct btrfs_super_block* sb = (struct btrfs_super_block*)data;

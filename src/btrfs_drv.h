@@ -1660,6 +1660,7 @@ NTSTATUS mountmgr_add_drive_letter(PDEVICE_OBJECT mountmgr, PUNICODE_STRING devp
 _Function_class_(DRIVER_NOTIFICATION_CALLBACK_ROUTINE)
 NTSTATUS __stdcall pnp_removal(PVOID NotificationStructure, PVOID Context);
 void release_volume_child_device(volume_child* vc);
+bool out_of_resources(NTSTATUS Status);
 
 void free_vol(volume_device_extension* vde);
 
