@@ -2050,7 +2050,8 @@ static NTSTATUS close_file(_In_ PFILE_OBJECT FileObject, _In_ PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
-static void free_root_file(_In_ PFILE_OBJECT root_file) {
+static void free_root_file(_In_ device_extension* Vcb) {
+    PFILE_OBJECT root_file = Vcb->root_file;
     CACHE_UNINITIALIZE_EVENT event;
     LARGE_INTEGER zero;
 
@@ -2068,7 +2069,7 @@ static void free_root_file(_In_ PFILE_OBJECT root_file) {
     ExFreePool(root_file->FsContext2);
 
     root_file->FsContext = NULL;
-    root_file->FsContext2 = NULL;
+    root_file->FsContext2 = Vcb->root_file_vde; // vol_close counts its close down only then
     root_file->SectionObjectPointer = NULL;
 
     ObDereferenceObject(root_file);
@@ -2170,7 +2171,7 @@ void uninit(_In_ device_extension* Vcb) {
     reap_fcb(Vcb->dummy_fcb);
 
     if (Vcb->root_file)
-        free_root_file(Vcb->root_file);
+        free_root_file(Vcb);
 
     le = Vcb->chunks.Flink;
     while (le != &Vcb->chunks) {
@@ -5141,6 +5142,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
         ExAcquireResourceSharedLite(&vde->pdode->child_lock, true);
         InterlockedIncrement(&vde->open_count);
         ExReleaseResourceLite(&vde->pdode->child_lock);
+        Vcb->root_file_vde = vde;
     }
 
     Vcb->root_file->FsContext = root_fcb;
@@ -5262,7 +5264,7 @@ exit:
             }
 
             if (Vcb->root_file)
-                free_root_file(Vcb->root_file);
+                free_root_file(Vcb);
             else if (Vcb->root_fileref)
                 free_fileref(Vcb->root_fileref);
             else if (root_fcb)

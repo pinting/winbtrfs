@@ -42,6 +42,7 @@ NTSTATUS vol_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         return STATUS_DEVICE_NOT_READY;
 
     Irp->IoStatus.Information = FILE_OPENED;
+    IoGetCurrentIrpStackLocation(Irp)->FileObject->FsContext2 = vde; // counted: see vol_close
     InterlockedIncrement(&vde->open_count);
 
     return STATUS_SUCCESS;
@@ -110,6 +111,15 @@ NTSTATUS vol_close(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     TRACE("(%p, %p)\n", DeviceObject, Irp);
 
     Irp->IoStatus.Information = 0;
+
+    /* Only the closes of what was counted as an open count down: file objects opened through vol_create, and
+     * our root file (mount_vol, free_root_file); both carry the volume device in FsContext2. Other drivers'
+     * stream file objects on the device were never counted - fastfat's, when its mount attempt on a volume
+     * that has no file system fails. Counting their closes down let remove_volume_child find no opens while
+     * the root file was still open, and delete child_lock and the device: the root file's close then took the
+     * deleted lock (bugcheck 0xA here, harness F24 under Driver Verifier). Such a close touches nothing. */
+    if (IoGetCurrentIrpStackLocation(Irp)->FileObject->FsContext2 != vde)
+        return STATUS_SUCCESS;
 
     if (vde->dead)
         return STATUS_SUCCESS;
