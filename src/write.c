@@ -515,7 +515,13 @@ __attribute__((nonnull(1)))
 chunk* get_chunk_from_address(device_extension* Vcb, uint64_t address) {
     LIST_ENTRY* le2;
 
-    ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
+    // Ahead of a thread waiting for chunk_lock exclusively (balance, alloc_chunk), unless one holds it:
+    // this is called holding other locks. update_changed_extent_ref reads the extent tree (read_data,
+    // here) holding a chunk's changed_extents_lock, while insert_extent holds chunk_lock shared and waits
+    // for that changed_extents_lock: with an exclusive waiter queued between them, a plain shared acquire
+    // here waited behind it, and the writers, the balance and the flush thread hung for good. We hold
+    // chunk_lock only to walk the list, so the waiter is held up for no longer than that.
+    ExAcquireSharedStarveExclusive(&Vcb->chunk_lock, true);
 
     le2 = Vcb->chunks.Flink;
     while (le2 != &Vcb->chunks) {
