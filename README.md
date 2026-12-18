@@ -1,3 +1,28 @@
+# WinBtrfs
+
+> [!WARNING]
+> **Disclaimer:** This project is a mad and dangerous experiment!
+> I wanted a way to access a LUKS encrypted disk from Windows without
+> booting up a Linux kernel. So I have been doing what the kiddos did
+> with that recently released triple A game: asking Claude to do it!
+> And not merely asking: I put an agent in a sandbox with a VM and run it
+> in an infinite loop so it can write and test drivers on its own.
+>
+> Everything is provided as is, with no warranty of any kind!
+> It may corrupt your file system! Use at your own risk!
+
+A fork of Mark Harmstone's [WinBtrfs](https://github.com/maharmstone/btrfs) with downstream fixes documented in
+[FIXES.md](FIXES.md)! Testing it on Windows 11, on plain disks and inside LUKS volumes, under Driver Verifier, with power
+cuts, surprise removal and memory running out, found 70 bugs, each fixed in a commit of its own: 1 security bug (a
+directory's protected DACL kept inherited access), 16 that lost or corrupted data, 38 crashes and hangs (many when a
+disk goes away or memory runs short), and 15 wrong results. FIXES.md also lists the problems known and not fixed.
+
+This fork is developed and tested as part of [volume-drivers](https://github.com/pinting/volume-drivers), which also
+holds the installation script and the tests that found these bugs.
+
+All the changes are still under the GNU Lesser General Public Licence v3, like upstream WinBtrfs (see [LICENCE](LICENCE)).
+
+``````
 WinBtrfs v1.10
 --------------
 
@@ -800,3 +825,4 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### SHA256
 
 [https://github.com/amosnier/sha-2](https://github.com/amosnier/sha-2) (public domain)
+``````
