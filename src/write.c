@@ -5051,6 +5051,7 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
     ccb* ccb;
     file_ref* fileref;
     bool paging_lock = false, acquired_fcb_lock = false, acquired_tree_lock = false, pagefile, reserved = false;
+    bool append = offset.LowPart == FILE_WRITE_TO_END_OF_FILE && offset.HighPart == -1;
     ULONG filter = 0, orig_length = *length;
 
     TRACE("(%p, %p, %I64x, %p, %lx, %u, %u)\n", Vcb, FileObject, offset.QuadPart, buf, *length, paging_io, no_cache);
@@ -5074,8 +5075,8 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         return STATUS_INVALID_DEVICE_REQUEST;
     }
 
-    if (offset.LowPart == FILE_WRITE_TO_END_OF_FILE && offset.HighPart == -1)
-        offset = fcb->Header.FileSize;
+    if (append)
+        offset = fcb->Header.FileSize; // for now: see below, where the file is locked
 
     off64 = offset.QuadPart;
 
@@ -5142,6 +5143,24 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
             goto end;
         } else
             acquired_fcb_lock = true;
+    }
+
+    /* The end of the file as it is now that nobody else can move it. Taken before the lock only, two
+     * appending writers could get the same offset, and the second one's data replaced the first one's. */
+    if (append && offset.QuadPart != fcb->Header.FileSize.QuadPart) {
+        offset = fcb->Header.FileSize;
+        off64 = offset.QuadPart;
+
+        // what was reserved for the old place is what the writers who got there first have cached there
+        if (reserved) {
+            Status = reserve_data_space(fcb, off64, off64 + *length, true);
+
+            if (!NT_SUCCESS(Status)) {
+                TRACE("no space for %lx bytes at %I64x\n", *length, off64);
+                reserved = false; // (nothing of ours to release)
+                goto end;
+            }
+        }
     }
 
     // Only now, after tree_lock and the main resource: the lazy writer takes those two first
@@ -5223,6 +5242,10 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
 
         fcb->Header.FileSize.QuadPart = newlength;
         fcb->Header.ValidDataLength.QuadPart = newlength;
+
+        // this place is ours now: should the request be run again (see write_file), it mustn't append once more
+        if (append && write_irp)
+            IrpSp->Parameters.Write.ByteOffset = offset;
 
         TRACE("AllocationSize = %I64x\n", fcb->Header.AllocationSize.QuadPart);
         TRACE("FileSize = %I64x\n", fcb->Header.FileSize.QuadPart);
