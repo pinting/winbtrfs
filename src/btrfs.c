@@ -1885,6 +1885,113 @@ void reap_fcb(fcb* fcb) {
         ExFreeToPagedLookasideList(&fcb->Vcb->fcb_lookaside, fcb);
 }
 
+static __inline bool is_mapped_orphan(fcb* fcb) {
+    return fcb->mapped_orphan && fcb->inode_item.nlink == 0 && !fcb->deleted;
+}
+
+/* A file whose last name goes while programs still have it mapped, with no handle open any more, keeps its data for
+ * as long as they do: it becomes an orphan, like a file deleted while a handle is open. */
+bool keep_while_mapped(fcb* fcb) {
+    LARGE_INTEGER zero;
+
+    zero.QuadPart = 0;
+
+    if (fcb->ads || fcb->type != BTRFS_FT_REG_FILE || !fcb->nonpaged->segment_object.DataSectionObject ||
+        MmCanFileBeTruncated(&fcb->nonpaged->segment_object, &zero))
+        return false;
+
+    fcb->mapped_orphan = true;
+    InterlockedExchange(&fcb->Vcb->mapped_orphans, 1);
+
+    return true;
+}
+
+/* Frees the extents of such files once nothing refers to them. The next commit writes it. If there is none, the volume's
+ * next mount does it, as after a crash. Called with tree_lock held exclusively, after a commit. Returns the number of
+ * files in cached, referenced, that purge_mapped_orphans is to look at once tree_lock has been released. */
+unsigned int free_mapped_orphans(device_extension* Vcb, fcb** cached) {
+    LONG left = 0;
+    unsigned int num_cached = 0;
+
+    if (!InterlockedExchange(&Vcb->mapped_orphans, 0))
+        return 0;
+
+    for (LIST_ENTRY* le = Vcb->all_fcbs.Flink; le != &Vcb->all_fcbs; le = le->Flink) {
+        fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_all);
+        LIST_ENTRY rollback;
+        uint64_t end;
+
+        if (!is_mapped_orphan(fcb))
+            continue;
+
+        if (fcb->refcount > 0) {
+            if (fcb->nonpaged->segment_object.DataSectionObject && num_cached < MAX_CACHED_ORPHANS) {
+                InterlockedIncrement(&fcb->refcount);
+                cached[num_cached] = fcb;
+                num_cached++;
+            }
+
+            left = 1;
+            continue;
+        }
+
+        InitializeListHead(&rollback);
+        ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+        end = fcb_extents_end(fcb);
+
+        if (end > 0) {
+            NTSTATUS Status = excise_extents(Vcb, fcb, 0, end, NULL, &rollback);
+
+            if (!NT_SUCCESS(Status)) {
+                ERR("excise_extents returned %08lx\n", Status);
+                do_rollback(Vcb, &rollback);
+                ExReleaseResourceLite(fcb->Header.Resource);
+                left = 1;
+                continue;
+            }
+
+            clear_rollback(&rollback);
+        }
+
+        fcb->Header.AllocationSize.QuadPart = 0;
+        fcb->Header.FileSize.QuadPart = 0;
+        fcb->Header.ValidDataLength.QuadPart = 0;
+        fcb->deleted = true;
+        mark_fcb_dirty(fcb);
+
+        ExReleaseResourceLite(fcb->Header.Resource);
+    }
+
+    if (left)
+        InterlockedExchange(&Vcb->mapped_orphans, 1);
+
+    return num_cached;
+}
+
+/* Nobody has the file mapped any more, but its pages are still cached, and hold the file object until memory runs
+ * short: discard them. Without tree_lock, which writing a page needs. */
+void purge_mapped_orphans(fcb** cached, unsigned int num_cached) {
+    LARGE_INTEGER zero;
+
+    zero.QuadPart = 0;
+
+    for (unsigned int i = 0; i < num_cached; i++) {
+        fcb* fcb = cached[i];
+
+        ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+        ExAcquireResourceExclusiveLite(fcb->Header.PagingIoResource, true);
+
+        if (MmCanFileBeTruncated(&fcb->nonpaged->segment_object, &zero))
+            CcPurgeCacheSection(&fcb->nonpaged->segment_object, NULL, 0, false);
+
+        ExReleaseResourceLite(fcb->Header.PagingIoResource);
+        ExReleaseResourceLite(fcb->Header.Resource);
+
+        free_fcb(fcb);
+    }
+}
+
 void reap_fcbs(device_extension* Vcb) {
     LIST_ENTRY* le;
 
@@ -1893,7 +2000,8 @@ void reap_fcbs(device_extension* Vcb) {
         fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_all);
         LIST_ENTRY* le2 = le->Flink;
 
-        if (fcb->refcount == 0)
+        // (free_mapped_orphans has yet to free the extents of a deleted file that was mapped)
+        if (fcb->refcount == 0 && !(is_mapped_orphan(fcb) && !Vcb->readonly && !Vcb->removing))
             reap_fcb(fcb);
 
         le = le2;
@@ -2658,7 +2766,10 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
             if (oc == 0 || (fileref->delete_on_close && fileref->posix_delete)) {
                 if (!fcb->Vcb->removing) {
                     if (oc == 0 && fileref->fcb->inode_item.nlink == 0 && fileref != fcb->Vcb->root_fileref &&
-                        fcb != fcb->Vcb->volume_fcb && !fcb->ads) { // last handle closed on POSIX-deleted file
+                        fcb != fcb->Vcb->volume_fcb && !fcb->ads && keep_while_mapped(fcb)) {
+                        // still mapped: see free_mapped_orphans
+                    } else if (oc == 0 && fileref->fcb->inode_item.nlink == 0 && fileref != fcb->Vcb->root_fileref &&
+                               fcb != fcb->Vcb->volume_fcb && !fcb->ads) { // last handle closed on POSIX-deleted file
                         LIST_ENTRY rollback;
 
                         InitializeListHead(&rollback);
@@ -2694,7 +2805,9 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
                         // fileref_lock needs to be acquired before fcb->Header.Resource
                         ExAcquireResourceExclusiveLite(&fcb->Vcb->fileref_lock, true);
 
-                        Status = delete_fileref(fileref, FileObject, oc > 0 && fileref->posix_delete, Irp, &rollback);
+                        Status = delete_fileref(fileref, FileObject, (oc > 0 && fileref->posix_delete) ||
+                                                (fileref->fcb->inode_item.nlink <= 1 && keep_while_mapped(fileref->fcb)),
+                                                Irp, &rollback);
                         if (!NT_SUCCESS(Status)) {
                             ERR("delete_fileref returned %08lx\n", Status);
                             do_rollback(fcb->Vcb, &rollback);

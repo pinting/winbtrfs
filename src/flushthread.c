@@ -8138,6 +8138,8 @@ NTSTATUS do_write(device_extension* Vcb, PIRP Irp) {
 
 static void do_flush(device_extension* Vcb) {
     NTSTATUS Status;
+    fcb* cached[MAX_CACHED_ORPHANS];
+    unsigned int num_cached = 0;
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
@@ -8151,7 +8153,12 @@ static void do_flush(device_extension* Vcb) {
     if (!NT_SUCCESS(Status))
         ERR("do_write returned %08lx\n", Status);
 
+    if (!Vcb->readonly)
+        num_cached = free_mapped_orphans(Vcb, cached);
+
     ExReleaseResourceLite(&Vcb->tree_lock);
+
+    purge_mapped_orphans(cached, num_cached);
 }
 
 _Function_class_(KSTART_ROUTINE)

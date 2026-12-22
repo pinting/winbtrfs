@@ -369,9 +369,11 @@ static NTSTATUS set_disposition_information(device_extension* Vcb, PIRP Irp, PFI
         goto end;
     }
 
-    // a running program's last link can't be deleted, whatever the flags say; one of several can, if they allow it
+    // a running program's last link can't be deleted, whatever the flags say; one of several can, if they allow it.
+    // With POSIX semantics (DeleteFile), a file that is only mapped as data can be.
     if (flags & FILE_DISPOSITION_DELETE &&
         (!ex || flags & FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK || fcb->inode_item.nlink <= 1) &&
+        (!(flags & FILE_DISPOSITION_POSIX_SEMANTICS) || fcb->nonpaged->segment_object.ImageSectionObject) &&
         !MmFlushImageSection(&fcb->nonpaged->segment_object, MmFlushForDelete)) {
         TRACE("trying to delete file which is being mapped as an image\n");
         Status = STATUS_CANNOT_DELETE;
@@ -3172,7 +3174,7 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
                 WARN("trying to overwrite directory\n");
                 Status = STATUS_ACCESS_DENIED;
                 goto end;
-            } else if (oldfileref->fcb->inode_item.nlink <= 1 &&
+            } else if (oldfileref->fcb->inode_item.nlink <= 1 && oldfileref->fcb->nonpaged->segment_object.ImageSectionObject &&
                        !MmFlushImageSection(&oldfileref->fcb->nonpaged->segment_object, MmFlushForDelete)) {
                 // its extents would be freed while Windows still reads the program's pages from them
                 WARN("trying to overwrite file which is being mapped as an image\n");
@@ -3255,7 +3257,8 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
             oldfileref->posix_delete = true;
         }
 
-        Status = delete_fileref(oldfileref, NULL, oldfileref->open_count > 0 && flags & FILE_RENAME_POSIX_SEMANTICS, Irp, &rollback);
+        Status = delete_fileref(oldfileref, NULL, (oldfileref->open_count > 0 && flags & FILE_RENAME_POSIX_SEMANTICS) ||
+                                (oldfileref->fcb->inode_item.nlink <= 1 && keep_while_mapped(oldfileref->fcb)), Irp, &rollback);
         if (!NT_SUCCESS(Status)) {
             ERR("delete_fileref returned %08lx\n", Status);
             goto end;
@@ -3817,7 +3820,7 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
                 WARN("trying to overwrite directory\n");
                 Status = STATUS_ACCESS_DENIED;
                 goto end;
-            } else if (oldfileref->fcb->inode_item.nlink <= 1 &&
+            } else if (oldfileref->fcb->inode_item.nlink <= 1 && oldfileref->fcb->nonpaged->segment_object.ImageSectionObject &&
                        !MmFlushImageSection(&oldfileref->fcb->nonpaged->segment_object, MmFlushForDelete)) {
                 // its extents would be freed while Windows still reads the program's pages from them
                 WARN("trying to overwrite file which is being mapped as an image\n");
@@ -3893,7 +3896,8 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
             oldfileref->posix_delete = true;
         }
 
-        Status = delete_fileref(oldfileref, NULL, oldfileref->open_count > 0 && flags & FILE_RENAME_POSIX_SEMANTICS, Irp, &rollback);
+        Status = delete_fileref(oldfileref, NULL, (oldfileref->open_count > 0 && flags & FILE_RENAME_POSIX_SEMANTICS) ||
+                                (oldfileref->fcb->inode_item.nlink <= 1 && keep_while_mapped(oldfileref->fcb)), Irp, &rollback);
         if (!NT_SUCCESS(Status)) {
             ERR("delete_fileref returned %08lx\n", Status);
             goto end;

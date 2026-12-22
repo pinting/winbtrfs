@@ -290,6 +290,7 @@ typedef struct _fcb {
     enum prop_compression_type prop_compression;
     LIST_ENTRY xattrs;
     bool marked_as_orphan;
+    bool mapped_orphan; // see keep_while_mapped
     bool case_sensitive;
     bool case_sensitive_set;
     OPLOCK oplock;
@@ -821,6 +822,7 @@ typedef struct _device_extension {
     KTIMER flush_thread_timer;
     bool quick_removal; // Windows' policy for a device: it may be pulled out at any time
     LONG commit_soon;
+    LONG mapped_orphans; // there may be fcbs with mapped_orphan set
     KEVENT flush_thread_finished;
     drv_calc_threads calcthreads;
     balance_info balance;
@@ -1501,6 +1503,10 @@ void volume_lost(device_extension* Vcb);
 
 _Function_class_(KSTART_ROUTINE)
 void commit_soon(device_extension* Vcb);
+bool keep_while_mapped(fcb* fcb);
+#define MAX_CACHED_ORPHANS 16 // at a time
+unsigned int free_mapped_orphans(device_extension* Vcb, fcb** cached);
+void purge_mapped_orphans(fcb** cached, unsigned int num_cached);
 void __stdcall flush_thread(void* context);
 
 NTSTATUS do_write(device_extension* Vcb, PIRP Irp);
