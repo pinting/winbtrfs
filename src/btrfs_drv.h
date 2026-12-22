@@ -1470,6 +1470,8 @@ NTSTATUS delete_reparse_point(PIRP Irp);
 
 // in create.c
 
+bool ends_with_data_suffix(const UNICODE_STRING* name) __attribute__((nonnull(1)));
+
 _Dispatch_type_(IRP_MJ_CREATE)
 _Function_class_(DRIVER_DISPATCH)
 NTSTATUS __stdcall drv_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp);

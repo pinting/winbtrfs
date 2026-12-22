@@ -29,6 +29,25 @@ extern tFsRtlOplockBreakH fFsRtlOplockBreakH;
 
 static const WCHAR datastring[] = L"::$DATA";
 
+// Whether a stream's name ends in its type, in whatever case.
+bool ends_with_data_suffix(const UNICODE_STRING* name) {
+    static const WCHAR suf[] = L":$DATA";
+    const ULONG len = (sizeof(suf) / sizeof(WCHAR)) - 1;
+    const WCHAR* end;
+
+    if (name->Length < len * sizeof(WCHAR))
+        return false;
+
+    end = &name->Buffer[(name->Length / sizeof(WCHAR)) - len];
+
+    for (ULONG i = 0; i < len; i++) {
+        if ((end[i] >= 'a' && end[i] <= 'z' ? end[i] - 'a' + 'A' : end[i]) != suf[i])
+            return false;
+    }
+
+    return true;
+}
+
 static const char root_dir[] = "$Root";
 static const WCHAR root_dir_utf16[] = L"$Root";
 
@@ -381,12 +400,6 @@ static NTSTATUS split_path(device_extension* Vcb, PUNICODE_STRING path, LIST_ENT
     InsertTailList(parts, &nb->list_entry);
 
     if (has_stream) {
-        static const WCHAR datasuf[] = {':','$','D','A','T','A',0};
-        UNICODE_STRING dsus;
-
-        dsus.Buffer = (WCHAR*)datasuf;
-        dsus.Length = dsus.MaximumLength = sizeof(datasuf) - sizeof(WCHAR);
-
         for (i = 0; i < nb->us.Length / sizeof(WCHAR); i++) {
             if (nb->us.Buffer[i] == ':') {
                 name_bit* nb2;
@@ -417,10 +430,9 @@ static NTSTATUS split_path(device_extension* Vcb, PUNICODE_STRING path, LIST_ENT
             }
         }
 
-        // FIXME - should comparison be case-insensitive?
         // remove :$DATA suffix
-        if (nb->us.Length >= dsus.Length && RtlCompareMemory(&nb->us.Buffer[(nb->us.Length - dsus.Length)/sizeof(WCHAR)], dsus.Buffer, dsus.Length) == dsus.Length)
-            nb->us.Length -= dsus.Length;
+        if (ends_with_data_suffix(&nb->us))
+            nb->us.Length -= sizeof(L":$DATA") - sizeof(WCHAR);
 
         if (nb->us.Length == 0) {
             RemoveTailList(parts);
