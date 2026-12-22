@@ -121,6 +121,8 @@ image after the test.
 | `22123c36` | `file:stream:$data` in lower case made a stream of that name, a stream's handle listed only that stream, and a stream could be renamed to the names that WinBtrfs keeps for itself. | The suffix was compared with its case, and the reserved names' lengths with their terminators. | WinBtrfs' own tests, F37 |
 | `914f4f3d` | With the disk nearly full, data that WriteFile had accepted was lost: FlushFileBuffers or the lazy writer got "disk full" for it. The same for files written through a mapping. | Preallocated extents took the space that cached data had been promised, and files made longer for a mapping had holes instead of space. | F38 |
 | `18effce1` | The free space shown was up to 30 seconds old, and included space that files can't have. | It was calculated from the superblock's bytes_used, which only commits update. | F38 |
+| `1c3d7ee6` | Random writes to a big file got slower with every write (from 7,000 to 600 a second within 30,000 writes), and the commit after them locked the volume for up to 46 seconds. | The file's extents, the chunk's changed extents and the items of a leaf were gone through from the beginning for each write, and for each extent in the commit. | P2 |
+| `a0742a8d` | A part only of the checksums was copied when a file was moved to another subvolume of a volume with xxhash, sha256 or blake2. No harm from it was seen: the copy is of the file that's deleted. | The length was that of crc32c's. | Code review |
 
 ## Known, not fixed
 
