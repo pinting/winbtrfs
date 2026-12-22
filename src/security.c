@@ -1008,12 +1008,24 @@ void find_gid(struct _fcb* fcb, struct _fcb* parfcb, PSECURITY_SUBJECT_CONTEXT s
 NTSTATUS fcb_get_new_sd(fcb* fcb, file_ref* parfileref, ACCESS_STATE* as) {
     NTSTATUS Status;
     PSID owner;
-    BOOLEAN defaulted;
+    BOOLEAN defaulted, present;
+    PACL acl;
+    ULONG flags = SEF_DACL_AUTO_INHERIT | SEF_SACL_AUTO_INHERIT;
+
+    // An ACL that the caller gives is the whole of it, as on NTFS: with these flags, what the directory hands down
+    // would be added, and a file made for its owner only could be read by others.
+    if (as->SecurityDescriptor) {
+        if (NT_SUCCESS(RtlGetDaclSecurityDescriptor(as->SecurityDescriptor, &present, &acl, &defaulted)) && present && !defaulted)
+            flags &= ~SEF_DACL_AUTO_INHERIT;
+
+        if (NT_SUCCESS(RtlGetSaclSecurityDescriptor(as->SecurityDescriptor, &present, &acl, &defaulted)) && present && !defaulted)
+            flags &= ~SEF_SACL_AUTO_INHERIT;
+    }
 
     ExAcquireResourceSharedLite(parfileref->fcb->Header.Resource, true);
 
     Status = SeAssignSecurityEx(parfileref->fcb->sd, as->SecurityDescriptor, (void**)&fcb->sd, NULL, fcb->type == BTRFS_FT_DIR,
-                                SEF_DACL_AUTO_INHERIT | SEF_SACL_AUTO_INHERIT, &as->SubjectSecurityContext, IoGetFileObjectGenericMapping(), PagedPool);
+                                flags, &as->SubjectSecurityContext, IoGetFileObjectGenericMapping(), PagedPool);
 
     ExReleaseResourceLite(parfileref->fcb->Header.Resource);
 
