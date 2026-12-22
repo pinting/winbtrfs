@@ -1046,3 +1046,72 @@ NTSTATUS fcb_get_new_sd(fcb* fcb, file_ref* parfileref, ACCESS_STATE* as) {
 
     return STATUS_SUCCESS;
 }
+
+static bool parent_grants(fcb* parent, PSECURITY_SUBJECT_CONTEXT subjcont, ACCESS_MASK access, KPROCESSOR_MODE mode) {
+    ACCESS_MASK granted;
+    NTSTATUS Status;
+    bool ret;
+
+    ExAcquireResourceSharedLite(parent->Header.Resource, true);
+    ret = SeAccessCheck(parent->sd, subjcont, true, access, 0, NULL, IoGetFileObjectGenericMapping(), mode, &granted, &Status);
+    ExReleaseResourceLite(parent->Header.Resource);
+
+    return ret;
+}
+
+// Whether the caller has the access they want to an existing file. As on NTFS, a directory can grant two things for what
+// is in it: who may delete its children (FILE_DELETE_CHILD) needs no DELETE of the file itself, and who may list it sees
+// the files' attributes. previous is what's been granted already: Windows puts there what the privileges for backing up
+// and restoring give. The subject context is locked by the caller.
+bool check_file_access(fcb* fcb, struct _fcb* parent, PSECURITY_SUBJECT_CONTEXT subjcont, ACCESS_MASK desired, ACCESS_MASK previous,
+                       KPROCESSOR_MODE mode, ACCESS_MASK* granted, NTSTATUS* Status) {
+    ACCESS_MASK wanted = desired & MAXIMUM_ALLOWED ? DELETE | FILE_READ_ATTRIBUTES : desired & (DELETE | FILE_READ_ATTRIBUTES);
+    ACCESS_MASK from_parent = 0;
+    bool ret;
+
+    desired &= ~previous;
+
+    if (desired == 0) {
+        *granted = previous;
+        *Status = STATUS_SUCCESS;
+        return true;
+    }
+
+    ExAcquireResourceSharedLite(fcb->Header.Resource, true);
+    ret = SeAccessCheck(fcb->sd, subjcont, true, desired, previous, NULL, IoGetFileObjectGenericMapping(), mode, granted, Status);
+    ExReleaseResourceLite(fcb->Header.Resource);
+
+    if ((ret && !(desired & MAXIMUM_ALLOWED)) || !parent)
+        return ret;
+
+    wanted &= ret ? ~*granted : ~previous;
+
+    if (wanted & DELETE && parent_grants(parent, subjcont, FILE_DELETE_CHILD, mode))
+        from_parent |= DELETE;
+
+    if (wanted & FILE_READ_ATTRIBUTES && parent_grants(parent, subjcont, FILE_LIST_DIRECTORY, mode))
+        from_parent |= FILE_READ_ATTRIBUTES;
+
+    if (from_parent == 0)
+        return ret;
+
+    if (ret) {
+        *granted |= from_parent;
+        return true;
+    }
+
+    desired &= ~from_parent;
+    previous |= from_parent;
+
+    if (desired == 0 || desired == MAXIMUM_ALLOWED) {
+        *granted = previous;
+        *Status = STATUS_SUCCESS;
+        return true;
+    }
+
+    ExAcquireResourceSharedLite(fcb->Header.Resource, true);
+    ret = SeAccessCheck(fcb->sd, subjcont, true, desired, previous, NULL, IoGetFileObjectGenericMapping(), mode, granted, Status);
+    ExReleaseResourceLite(fcb->Header.Resource);
+
+    return ret;
+}

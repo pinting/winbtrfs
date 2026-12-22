@@ -1414,6 +1414,8 @@ ULONG get_reparse_tag(device_extension* Vcb, root* subvol, uint64_t inode, uint8
 ULONG get_reparse_tag_fcb(fcb* fcb);
 
 // in security.c
+bool check_file_access(fcb* fcb, struct _fcb* parent, PSECURITY_SUBJECT_CONTEXT subjcont, ACCESS_MASK desired, ACCESS_MASK previous,
+                       KPROCESSOR_MODE mode, ACCESS_MASK* granted, NTSTATUS* Status) __attribute__((nonnull(1,3,7,8)));
 
 _Dispatch_type_(IRP_MJ_QUERY_SECURITY)
 _Function_class_(DRIVER_DISPATCH)

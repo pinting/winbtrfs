@@ -3234,8 +3234,9 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
 
     ExAcquireResourceSharedLite(related->fcb->Header.Resource, true);
 
+    // UserMode: these requests come as the kernel's own, whoever's they are, and everything would be allowed
     if (!SeAccessCheck(related->fcb->sd, &subjcont, false, fcb->type == BTRFS_FT_DIR ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE, 0, NULL,
-        IoGetFileObjectGenericMapping(), Irp->RequestorMode, &access, &Status)) {
+        IoGetFileObjectGenericMapping(), UserMode, &access, &Status)) {
         ExReleaseResourceLite(related->fcb->Header.Resource);
         SeReleaseSubjectContext(&subjcont);
         TRACE("SeAccessCheck failed, returning %08lx\n", Status);
@@ -3253,21 +3254,20 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
     }
 
     if (oldfileref) {
+        bool may_delete;
+
         SeCaptureSubjectContext(&subjcont);
+        SeLockSubjectContext(&subjcont);
 
-        ExAcquireResourceSharedLite(oldfileref->fcb->Header.Resource, true);
+        may_delete = check_file_access(oldfileref->fcb, related->fcb, &subjcont, DELETE, 0, UserMode, &access, &Status);
 
-        if (!SeAccessCheck(oldfileref->fcb->sd, &subjcont, false, DELETE, 0, NULL,
-                           IoGetFileObjectGenericMapping(), Irp->RequestorMode, &access, &Status)) {
-            ExReleaseResourceLite(oldfileref->fcb->Header.Resource);
-            SeReleaseSubjectContext(&subjcont);
-            TRACE("SeAccessCheck failed, returning %08lx\n", Status);
+        SeUnlockSubjectContext(&subjcont);
+        SeReleaseSubjectContext(&subjcont);
+
+        if (!may_delete) {
+            TRACE("access check failed, returning %08lx\n", Status);
             goto end;
         }
-
-        ExReleaseResourceLite(oldfileref->fcb->Header.Resource);
-
-        SeReleaseSubjectContext(&subjcont);
 
         if (oldfileref->open_count > 0 && flags & FILE_RENAME_POSIX_SEMANTICS) {
             oldfileref->delete_on_close = true;
@@ -3884,7 +3884,7 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
     ExAcquireResourceSharedLite(related->fcb->Header.Resource, true);
 
     if (!SeAccessCheck(related->fcb->sd, &subjcont, false, FILE_ADD_FILE, 0, NULL,
-                       IoGetFileObjectGenericMapping(), Irp->RequestorMode, &access, &Status)) {
+                       IoGetFileObjectGenericMapping(), UserMode, &access, &Status)) { // see set_rename_information
         ExReleaseResourceLite(related->fcb->Header.Resource);
         SeReleaseSubjectContext(&subjcont);
         TRACE("SeAccessCheck failed, returning %08lx\n", Status);
@@ -3902,21 +3902,20 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
     }
 
     if (oldfileref) {
+        bool may_delete;
+
         SeCaptureSubjectContext(&subjcont);
+        SeLockSubjectContext(&subjcont);
 
-        ExAcquireResourceSharedLite(oldfileref->fcb->Header.Resource, true);
+        may_delete = check_file_access(oldfileref->fcb, related->fcb, &subjcont, DELETE, 0, UserMode, &access, &Status);
 
-        if (!SeAccessCheck(oldfileref->fcb->sd, &subjcont, false, DELETE, 0, NULL,
-                           IoGetFileObjectGenericMapping(), Irp->RequestorMode, &access, &Status)) {
-            ExReleaseResourceLite(oldfileref->fcb->Header.Resource);
-            SeReleaseSubjectContext(&subjcont);
-            TRACE("SeAccessCheck failed, returning %08lx\n", Status);
+        SeUnlockSubjectContext(&subjcont);
+        SeReleaseSubjectContext(&subjcont);
+
+        if (!may_delete) {
+            TRACE("access check failed, returning %08lx\n", Status);
             goto end;
         }
-
-        ExReleaseResourceLite(oldfileref->fcb->Header.Resource);
-
-        SeReleaseSubjectContext(&subjcont);
 
         if (oldfileref->open_count > 0 && flags & FILE_RENAME_POSIX_SEMANTICS) {
             oldfileref->delete_on_close = true;
