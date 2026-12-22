@@ -598,6 +598,51 @@ static void __stdcall fast_io_release_for_create_section(_In_ PFILE_OBJECT FileO
     ExReleaseResourceLite(&fcb->Vcb->tree_lock);
 }
 
+/* The same as fast_io_acquire_for_create_section, which it replaces where Windows says what the section is for (and
+ * takes no for an answer): a file that's to be written through a mapped view gets its space now. */
+static NTSTATUS __stdcall filter_acquire_for_create_section(PFS_FILTER_CALLBACK_DATA Data, PVOID* CompletionContext) {
+    PFILE_OBJECT FileObject = Data->FileObject;
+    ULONG protection = Data->Parameters.AcquireForSectionSynchronization.PageProtection;
+    fcb* fcb = FileObject ? FileObject->FsContext : NULL;
+    bool writable;
+    NTSTATUS Status;
+
+    UNUSED(CompletionContext);
+
+    if (!fcb)
+        return STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY;
+
+    writable = Data->Parameters.AcquireForSectionSynchronization.SyncType == SyncTypeCreateSection &&
+               protection & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) && fcb->Header.NodeTypeCode == BTRFS_NODE_TYPE_FCB &&
+               fcb != fcb->Vcb->volume_fcb && fcb->type == BTRFS_FT_REG_FILE;
+
+    if (writable)
+        make_room_for_mapping(fcb);
+
+    fast_io_acquire_for_create_section(FileObject);
+
+    if (writable) {
+        Status = alloc_grown_part(fcb, NULL);
+
+        if (!NT_SUCCESS(Status)) {
+            fast_io_release_for_create_section(FileObject);
+            return Status;
+        }
+    }
+
+    return STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY;
+}
+
+NTSTATUS register_section_callback(PDRIVER_OBJECT DriverObject) {
+    FS_FILTER_CALLBACKS callbacks;
+
+    RtlZeroMemory(&callbacks, sizeof(callbacks));
+    callbacks.SizeOfFsFilterCallbacks = sizeof(callbacks);
+    callbacks.PreAcquireForSectionSynchronization = filter_acquire_for_create_section;
+
+    return FsRtlRegisterFileSystemFilterCallbacks(DriverObject, &callbacks);
+}
+
 void init_fast_io_dispatch(FAST_IO_DISPATCH** fiod) {
     RtlZeroMemory(&FastIoDispatch, sizeof(FastIoDispatch));
 

@@ -6966,6 +6966,12 @@ NTSTATUS __stdcall DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_S
 
     init_fast_io_dispatch(&DriverObject->FastIoDispatch);
 
+    Status = register_section_callback(DriverObject);
+    if (!NT_SUCCESS(Status)) {
+        ERR("FsRtlRegisterFileSystemFilterCallbacks returned %08lx\n", Status);
+        return Status;
+    }
+
     device_nameW.Buffer = (WCHAR*)device_name;
     device_nameW.Length = device_nameW.MaximumLength = sizeof(device_name) - sizeof(WCHAR);
     dosdevice_nameW.Buffer = (WCHAR*)dosdevice_name;

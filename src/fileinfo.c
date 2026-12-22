@@ -3399,7 +3399,7 @@ static NTSTATUS set_end_of_file_information(device_extension* Vcb, PIRP Irp, PFI
     LIST_ENTRY rollback;
     bool set_size = false;
     ULONG filter;
-    uint64_t new_end_of_file;
+    uint64_t new_end_of_file, old_end_of_file, old_allocation;
 
     if (!fileref) {
         ERR("fileref is NULL\n");
@@ -3471,6 +3471,9 @@ static NTSTATUS set_end_of_file_information(device_extension* Vcb, PIRP Irp, PFI
     if (fcb->type == BTRFS_FT_SYMLINK && new_end_of_file != fcb->inode_item.size)
         symlink_to_file(fcb, fileref, ccb);
 
+    old_end_of_file = fcb->inode_item.size;
+    old_allocation = fcb->Header.AllocationSize.QuadPart;
+
     if (new_end_of_file < fcb->inode_item.size) {
         if (advance_only) {
             Status = STATUS_SUCCESS;
@@ -3489,6 +3492,9 @@ static NTSTATUS set_end_of_file_information(device_extension* Vcb, PIRP Irp, PFI
             ERR("error - truncate_file failed\n");
             goto end;
         }
+
+        if (fcb->grown_from >= new_end_of_file)
+            fcb->grown_from = UINT64_MAX;
     } else if (new_end_of_file > fcb->inode_item.size) {
         TRACE("extending file to %I64x bytes\n", new_end_of_file);
 
@@ -3496,6 +3502,20 @@ static NTSTATUS set_end_of_file_information(device_extension* Vcb, PIRP Irp, PFI
         if (!NT_SUCCESS(Status)) {
             ERR("error - extend_file failed\n");
             goto end;
+        }
+
+        if (!(fcb->atts & FILE_ATTRIBUTE_SPARSE_FILE) && old_end_of_file < fcb->grown_from)
+            fcb->grown_from = old_end_of_file;
+
+        // a paging request that doesn't come from the lazy writer: CreateFileMapping makes the file longer
+        if (Irp->Flags & IRP_PAGING_IO && !advance_only) {
+            Status = alloc_grown_part(fcb, Irp);
+            if (!NT_SUCCESS(Status)) {
+                fcb->inode_item.size = old_end_of_file;
+                fcb->Header.FileSize.QuadPart = fcb->Header.ValidDataLength.QuadPart = old_end_of_file;
+                fcb->Header.AllocationSize.QuadPart = old_allocation;
+                goto end;
+            }
         }
     } else if (new_end_of_file == fcb->inode_item.size && advance_only) {
         Status = STATUS_SUCCESS;
@@ -4355,6 +4375,9 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
             }
 
             Status = set_allocation_information(Vcb, Irp, IrpSp->FileObject);
+
+            if (Status == STATUS_DISK_FULL && !fcb->ads && commit_to_make_room(Vcb, fcb, Irp))
+                Status = set_allocation_information(Vcb, Irp, IrpSp->FileObject);
             break;
         }
 
@@ -4399,6 +4422,9 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
             }
 
             Status = set_end_of_file_information(Vcb, Irp, IrpSp->FileObject, IrpSp->Parameters.SetFile.AdvanceOnly);
+
+            if (Status == STATUS_DISK_FULL && !fcb->ads && commit_to_make_room(Vcb, fcb, Irp))
+                Status = set_end_of_file_information(Vcb, Irp, IrpSp->FileObject, IrpSp->Parameters.SetFile.AdvanceOnly);
 
             break;
         }

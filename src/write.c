@@ -58,6 +58,7 @@ typedef struct {
 
 #define DATA_AVAIL_MAX_AGE 10000000 // 1 second, in units of 100 ns
 #define META_MARGIN 0x800000 // 8 MB
+#define LITTLE_SPACE 0x4000000 // 64 MB
 
 static void profile_factor(device_extension* Vcb, uint64_t flags, uint64_t* nfactor, uint64_t* dfactor) {
     uint64_t num_devices = Vcb->superblock.num_devices;
@@ -356,6 +357,38 @@ void release_data_space(fcb* fcb, uint64_t start, uint64_t end) {
     release_data_space2(fcb, start, end, false);
 }
 
+/* Space that's allocated here and now, for a file's preallocated extents: only what hasn't been reserved for
+ * cached data, which couldn't be written out any more. It counts as reserved until end_taking_space. */
+static NTSTATUS start_taking_space(device_extension* Vcb, uint64_t length) {
+    uint64_t avail = data_space_available(Vcb);
+    NTSTATUS Status = STATUS_DISK_FULL;
+
+    ExAcquireFastMutex(&Vcb->reserve_mutex);
+
+    Vcb->data_avail = avail;
+    Vcb->data_avail_time = KeQueryInterruptTime();
+
+    if (Vcb->data_reserved + length <= avail) {
+        Vcb->data_reserved += length;
+        Status = STATUS_SUCCESS;
+    }
+
+    ExReleaseFastMutex(&Vcb->reserve_mutex);
+
+    return Status;
+}
+
+static void end_taking_space(device_extension* Vcb, uint64_t length, bool taken) {
+    ExAcquireFastMutex(&Vcb->reserve_mutex);
+
+    Vcb->data_reserved = Vcb->data_reserved > length ? Vcb->data_reserved - length : 0;
+
+    if (taken)
+        Vcb->data_avail = Vcb->data_avail > length ? Vcb->data_avail - length : 0;
+
+    ExReleaseFastMutex(&Vcb->reserve_mutex);
+}
+
 /* Data written into an extent that's preallocated, or of a nodatacow file, goes where the extent
  * is - as do_write_file decides - and needs no new space. So when there's not enough space, try again
  * without such extents. Takes the FCB's lock, so the caller mustn't hold any of its locks. */
@@ -457,6 +490,28 @@ static void commit_for_space(device_extension* Vcb, PIRP Irp) {
     }
 
     ExReleaseResourceLite(&Vcb->tree_lock);
+}
+
+/* A request found the disk full: commits, if this thread may do that, as what's been deleted since the last commit
+ * can be used only then. Returns whether it's worth another try. */
+bool commit_to_make_room(device_extension* Vcb, fcb* fcb, PIRP Irp) {
+    if (Vcb->readonly || !Vcb->need_write || (IoGetTopLevelIrp() && IoGetTopLevelIrp() != Irp) ||
+        ExIsResourceAcquiredSharedLite(&Vcb->tree_lock) || ExIsResourceAcquiredSharedLite(fcb->Header.Resource) ||
+        ExIsResourceAcquiredSharedLite(fcb->Header.PagingIoResource))
+        return false;
+
+    commit_for_space(Vcb, Irp);
+
+    return true;
+}
+
+/* The file is about to be mapped for writing, and may be made longer for that, with locks held that a commit needs:
+ * if there's little space left, what's been deleted is committed before. */
+void make_room_for_mapping(fcb* fcb) {
+    device_extension* Vcb = fcb->Vcb;
+
+    if (Vcb->need_write && !Vcb->readonly && data_space_available(Vcb) < Vcb->data_reserved + LITTLE_SPACE)
+        commit_to_make_room(Vcb, fcb, NULL);
 }
 
 __attribute__((nonnull(1, 2, 4)))
@@ -3655,7 +3710,7 @@ static NTSTATUS insert_chunk_fragmented(fcb* fcb, uint64_t start, uint64_t lengt
 }
 
 __attribute__((nonnull(1,4)))
-static NTSTATUS insert_prealloc_extent(fcb* fcb, uint64_t start, uint64_t length, LIST_ENTRY* rollback) {
+static NTSTATUS insert_prealloc_extent2(fcb* fcb, uint64_t start, uint64_t length, LIST_ENTRY* rollback) {
     LIST_ENTRY* le;
     chunk* c;
     uint64_t flags;
@@ -3741,6 +3796,119 @@ cont:
         length -= extlen;
         start += extlen;
     } while (length > 0);
+
+    return STATUS_SUCCESS;
+}
+
+__attribute__((nonnull(1,4)))
+static NTSTATUS insert_prealloc_extent(fcb* fcb, uint64_t start, uint64_t length, LIST_ENTRY* rollback) {
+    NTSTATUS Status = start_taking_space(fcb->Vcb, length);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = insert_prealloc_extent2(fcb, start, length, rollback);
+
+    end_taking_space(fcb->Vcb, length, NT_SUCCESS(Status));
+
+    return Status;
+}
+
+/* A program writes into a mapped view without being told of a full disk: once the pages are to be written out, there's
+ * nobody left to tell, and the data is lost. NTFS gives a file its clusters when it's made longer. Here, space for
+ * cached writes is reserved as they come, and what a program has made longer gets preallocated extents when it's
+ * mapped for writing, which are then written in place. (Holes from before, as in a disk image that Linux made, stay.)
+ * tree_lock is held, and the FCB's lock exclusively. */
+NTSTATUS alloc_grown_part(fcb* fcb, PIRP Irp) {
+    device_extension* Vcb = fcb->Vcb;
+    uint64_t sector = Vcb->superblock.sectorsize, pos, end;
+    NTSTATUS Status = STATUS_SUCCESS;
+    LIST_ENTRY rollback;
+    bool changed = false;
+
+    if (fcb->ads || fcb->deleted || fcb->type != BTRFS_FT_REG_FILE || Vcb->readonly || is_subvol_readonly(fcb->subvol, Irp) ||
+        fcb->atts & FILE_ATTRIBUTE_SPARSE_FILE || fcb->grown_from >= fcb->inode_item.size ||
+        fcb->inode_item.size <= Vcb->options.max_inline || write_fcb_compressed(fcb))
+        return STATUS_SUCCESS;
+
+    InitializeListHead(&rollback);
+
+    pos = fcb->grown_from & ~(sector - 1);
+    end = sector_align(fcb->inode_item.size, sector);
+
+    while (pos < end) {
+        LIST_ENTRY* le = fcb->extents.Flink;
+        uint64_t hole_end = end;
+        bool written_hole = false;
+
+        while (le != &fcb->extents) {
+            extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+            struct btrfs_file_extent_item* ed = &ext->extent_data;
+
+            if (!ext->ignore) {
+                uint64_t ext_end = ext->offset + (ed->type == BTRFS_FILE_EXTENT_INLINE ? sector_align(ed->ram_bytes, sector) : ed->num_bytes);
+
+                if (ext->offset >= end)
+                    break;
+
+                if (ext_end > pos) {
+                    if (ext->offset > pos)
+                        hole_end = ext->offset;
+                    else {
+                        written_hole = ed->type == BTRFS_FILE_EXTENT_REG && ed->disk_bytenr == 0;
+
+                        if (written_hole)
+                            hole_end = min(ext_end, end);
+                        else {
+                            hole_end = 0;
+                            pos = ext_end;
+                        }
+                    }
+
+                    break;
+                }
+            }
+
+            le = le->Flink;
+        }
+
+        if (hole_end == 0) // there's an extent
+            continue;
+
+        if (written_hole) {
+            Status = excise_extents(Vcb, fcb, pos, hole_end, Irp, &rollback);
+            if (!NT_SUCCESS(Status)) {
+                ERR("excise_extents returned %08lx\n", Status);
+                break;
+            }
+        }
+
+        Status = insert_prealloc_extent(fcb, pos, hole_end - pos, &rollback);
+        if (!NT_SUCCESS(Status)) {
+            if (Status != STATUS_DISK_FULL)
+                ERR("insert_prealloc_extent returned %08lx\n", Status);
+
+            break;
+        }
+
+        changed = true;
+        pos = hole_end;
+    }
+
+    if (!NT_SUCCESS(Status)) {
+        do_rollback(Vcb, &rollback);
+        return Status;
+    }
+
+    clear_rollback(&rollback);
+
+    fcb->grown_from = UINT64_MAX;
+
+    if (changed) {
+        fcb->extents_changed = true;
+        fcb->inode_item_changed = true;
+        mark_fcb_dirty(fcb);
+    }
 
     return STATUS_SUCCESS;
 }

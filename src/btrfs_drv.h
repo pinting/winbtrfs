@@ -277,6 +277,7 @@ typedef struct _fcb {
     bool deleted;
     PKTHREAD lazy_writer_thread;
     LIST_ENTRY reserved; // ranges of cached data that space has been reserved for, see reserve_data_space
+    uint64_t grown_from; // from here on, SetEndOfFile made the file longer, see alloc_grown_part (UINT64_MAX: nowhere)
     ULONG atts;
     SHARE_ACCESS share_access;
     bool csum_loaded;
@@ -1248,6 +1249,7 @@ void _free_fcb(_Inout_ fcb* fcb, _In_ const char* func);
 
 // in fastio.c
 void init_fast_io_dispatch(FAST_IO_DISPATCH** fiod);
+NTSTATUS register_section_callback(PDRIVER_OBJECT DriverObject);
 
 // in sha256.c
 void calc_sha256(uint8_t* hash, const void* input, size_t len);
@@ -1370,6 +1372,9 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
 void note_write_time(fcb* fcb, ccb* ccb) __attribute__((nonnull(1)));
 NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,4)));
 NTSTATUS reserve_data_space(fcb* fcb, uint64_t start, uint64_t end, bool may_recalc) __attribute__((nonnull(1)));
+bool commit_to_make_room(device_extension* Vcb, fcb* fcb, PIRP Irp) __attribute__((nonnull(1,2)));
+void make_room_for_mapping(fcb* fcb) __attribute__((nonnull(1)));
+NTSTATUS alloc_grown_part(fcb* fcb, PIRP Irp) __attribute__((nonnull(1)));
 void note_data_allocation(device_extension* Vcb, uint64_t length) __attribute__((nonnull(1)));
 void note_commit(device_extension* Vcb) __attribute__((nonnull(1)));
 void note_unreserved_write(device_extension* Vcb, bool failed) __attribute__((nonnull(1)));

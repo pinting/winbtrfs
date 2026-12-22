@@ -130,6 +130,7 @@ fcb* create_fcb(device_extension* Vcb, POOL_TYPE pool_type) {
     RtlZeroMemory(fcb, sizeof(struct _fcb));
     fcb->pool_type = pool_type;
     InitializeListHead(&fcb->reserved);
+    fcb->grown_from = UINT64_MAX;
 
     fcb->Header.NodeTypeCode = BTRFS_NODE_TYPE_FCB;
     fcb->Header.NodeByteSize = sizeof(struct _fcb);
