@@ -5033,6 +5033,59 @@ NTSTATUS compress_inline(fcb* fcb, uint8_t* buf, unsigned int length,
     return Status;
 }
 
+// The file was written through this handle now: that's what its times say, unless the handle's user looks after them.
+// Not when the cache's data reaches the disk, which can be long after, and after somebody else has set the times.
+void note_write_time(fcb* fcb, ccb* ccb) {
+    struct btrfs_timespec now;
+    LARGE_INTEGER time;
+
+    if (!ccb)
+        return;
+
+    if (fcb->ads) {
+        if (!ccb->fileref || !ccb->fileref->parent)
+            return;
+
+        fcb = ccb->fileref->parent->fcb;
+    }
+
+    KeQuerySystemTime(&time);
+    win_time_to_unix(time, &now);
+
+    if (!ccb->user_set_change_time)
+        fcb->inode_item.ctime = now;
+
+    if (!ccb->user_set_write_time)
+        fcb->inode_item.mtime = now;
+
+    fcb->inode_item_changed = true;
+}
+
+// Whether a paging write's data came through the cache only: then space was reserved for all of it (see
+// reserve_data_space), and note_write_time was called. Data from a mapped view has neither.
+static bool written_through_cache(fcb* fcb, uint64_t start, uint64_t end) {
+    uint64_t sector = fcb->Vcb->superblock.sectorsize;
+    bool ret;
+
+    if (fcb->ads)
+        return true;
+
+    if (!fcb->reserved.Flink)
+        return false;
+
+    start &= ~(sector - 1);
+    end = min(sector_align(end, sector), sector_align((uint64_t)fcb->Header.FileSize.QuadPart, sector));
+
+    if (end <= start)
+        return true;
+
+    ExAcquireFastMutex(&fcb->Vcb->reserve_mutex);
+    ret = reserved_overlap(fcb, start, end) == end - start;
+    ExReleaseFastMutex(&fcb->Vcb->reserve_mutex);
+
+    return ret;
+}
+
 __attribute__((nonnull(1,2,4,5,11)))
 NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void* buf, ULONG* length, bool paging_io, bool no_cache,
                      bool wait, bool deferred_write, bool write_irp, LIST_ENTRY* rollback) {
@@ -5273,6 +5326,10 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
                 CcPrepareMdlWrite(FileObject, &offset, *length, &Irp->MdlAddress, &Irp->IoStatus);
 
                 Status = Irp->IoStatus.Status;
+
+                if (NT_SUCCESS(Status))
+                    note_write_time(fcb, ccb);
+
                 goto end;
             } else {
                 /* We have to wait in CcCopyWrite - if we return STATUS_PENDING and add this to the work queue,
@@ -5295,6 +5352,8 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
                 }
 
                 Irp->IoStatus.Information = *length;
+
+                note_write_time(fcb, ccb);
             }
         } except (EXCEPTION_EXECUTE_HANDLER) {
             Status = GetExceptionCode();
@@ -5510,6 +5569,8 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
     win_time_to_unix(time, &now);
 
     if (!pagefile) {
+        bool set_times = !paging_io || !written_through_cache(fcb, off64, off64 + *length);
+
         if (fcb->ads) {
             if (fileref && fileref->parent)
                 origii = &fileref->parent->fcb->inode_item;
@@ -5524,7 +5585,7 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         origii->transid = Vcb->superblock.generation;
         origii->sequence++;
 
-        if (!ccb->user_set_change_time)
+        if (set_times && !ccb->user_set_change_time)
             origii->ctime = now;
 
         if (!fcb->ads) {
@@ -5545,7 +5606,9 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         }
 
         if (!ccb->user_set_write_time) {
-            origii->mtime = now;
+            if (set_times)
+                origii->mtime = now;
+
             filter |= FILE_NOTIFY_CHANGE_LAST_WRITE;
         }
 

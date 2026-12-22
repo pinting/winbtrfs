@@ -1367,6 +1367,7 @@ extern CACHE_MANAGER_CALLBACKS cache_callbacks;
 NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_write) __attribute__((nonnull(1,2)));
 NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void* buf, ULONG* length, bool paging_io, bool no_cache,
                      bool wait, bool deferred_write, bool write_irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,2,4,5,11)));
+void note_write_time(fcb* fcb, ccb* ccb) __attribute__((nonnull(1)));
 NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,4)));
 NTSTATUS reserve_data_space(fcb* fcb, uint64_t start, uint64_t end, bool may_recalc) __attribute__((nonnull(1)));
 void note_data_allocation(device_extension* Vcb, uint64_t length) __attribute__((nonnull(1)));

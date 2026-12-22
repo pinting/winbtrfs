@@ -385,7 +385,12 @@ static BOOLEAN __stdcall fast_io_prepare_mdl_write(PFILE_OBJECT FileObject, PLAR
     if (!reserve_for_fast_io(FileObject->FsContext, FileOffset, Length))
         return false;
 
-    return FsRtlPrepareMdlWriteDev(FileObject, FileOffset, Length, LockKey, MdlChain, IoStatus, DeviceObject);
+    if (!FsRtlPrepareMdlWriteDev(FileObject, FileOffset, Length, LockKey, MdlChain, IoStatus, DeviceObject))
+        return false;
+
+    note_write_time(FileObject->FsContext, FileObject->FsContext2);
+
+    return true;
 }
 
 _Function_class_(FAST_IO_WRITE)
@@ -414,8 +419,10 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
      * IRP instead, and write_file2 calls CcCanIWrite before it takes any locks. */
     ret = FsRtlCopyWrite(FileObject, FileOffset, Length, false, LockKey, Buffer, IoStatus, DeviceObject);
 
-    if (ret)
+    if (ret) {
         fcb->inode_item.size = fcb->Header.FileSize.QuadPart;
+        note_write_time(fcb, FileObject->FsContext2);
+    }
 
     ExReleaseResourceLite(&fcb->Vcb->tree_lock);
 
