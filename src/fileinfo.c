@@ -369,12 +369,13 @@ static NTSTATUS set_disposition_information(device_extension* Vcb, PIRP Irp, PFI
         goto end;
     }
 
-    if (!MmFlushImageSection(&fcb->nonpaged->segment_object, MmFlushForDelete)) {
-        if (!ex || flags & FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK) {
-            TRACE("trying to delete file which is being mapped as an image\n");
-            Status = STATUS_CANNOT_DELETE;
-            goto end;
-        }
+    // a running program's last link can't be deleted, whatever the flags say; one of several can, if they allow it
+    if (flags & FILE_DISPOSITION_DELETE &&
+        (!ex || flags & FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK || fcb->inode_item.nlink <= 1) &&
+        !MmFlushImageSection(&fcb->nonpaged->segment_object, MmFlushForDelete)) {
+        TRACE("trying to delete file which is being mapped as an image\n");
+        Status = STATUS_CANNOT_DELETE;
+        goto end;
     }
 
     ccb->fileref->delete_on_close = flags & FILE_DISPOSITION_DELETE;
@@ -3171,6 +3172,12 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
                 WARN("trying to overwrite directory\n");
                 Status = STATUS_ACCESS_DENIED;
                 goto end;
+            } else if (oldfileref->fcb->inode_item.nlink <= 1 &&
+                       !MmFlushImageSection(&oldfileref->fcb->nonpaged->segment_object, MmFlushForDelete)) {
+                // its extents would be freed while Windows still reads the program's pages from them
+                WARN("trying to overwrite file which is being mapped as an image\n");
+                Status = STATUS_ACCESS_DENIED;
+                goto end;
             }
         }
 
@@ -3808,6 +3815,12 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
                 goto end;
             } else if (oldfileref->fcb->type == BTRFS_FT_DIR) {
                 WARN("trying to overwrite directory\n");
+                Status = STATUS_ACCESS_DENIED;
+                goto end;
+            } else if (oldfileref->fcb->inode_item.nlink <= 1 &&
+                       !MmFlushImageSection(&oldfileref->fcb->nonpaged->segment_object, MmFlushForDelete)) {
+                // its extents would be freed while Windows still reads the program's pages from them
+                WARN("trying to overwrite file which is being mapped as an image\n");
                 Status = STATUS_ACCESS_DENIED;
                 goto end;
             }
