@@ -2722,7 +2722,7 @@ NTSTATUS write_data_complete(device_extension* Vcb, uint64_t address, void* data
             write_data_stripe* stripe = CONTAINING_RECORD(le, write_data_stripe, list_entry);
 
             if (stripe->status != WriteDataStatus_Ignore) {
-                IoCallDriver(stripe->device->devobj, stripe->Irp);
+                call_device(stripe->device, stripe->Irp);
                 no_wait = false;
             }
 

@@ -1563,7 +1563,7 @@ static NTSTATUS scrub_extent(device_extension* Vcb, chunk* c, ULONG type, uint64
 
     for (i = 0; i < c->chunk_item->num_stripes; i++) {
         if (c->devices[i]->devobj && context.stripes[i].length > 0)
-            IoCallDriver(c->devices[i]->devobj, context.stripes[i].Irp);
+            call_device(c->devices[i], context.stripes[i].Irp);
     }
 
     KeWaitForSingleObject(&context.Event, Executive, KernelMode, false, NULL);
@@ -2756,7 +2756,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
 
             for (i = 0; i < c->chunk_item->num_stripes; i++) {
                 if (c->devices[i]->devobj)
-                    IoCallDriver(c->devices[i]->devobj, context.stripes[i].Irp);
+                    call_device(c->devices[i], context.stripes[i].Irp);
             }
 
             KeWaitForSingleObject(&context.Event, Executive, KernelMode, false, NULL);

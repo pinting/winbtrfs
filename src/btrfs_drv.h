@@ -509,6 +509,8 @@ typedef struct {
     PFILE_OBJECT fileobj;
     struct btrfs_dev_item devitem;
     bool removable;
+    bool sb_known; // sb_csum is set, on a device whose medium can be changed
+    uint8_t sb_csum[2][32]; // checksums of the superblock written last, and of the one before (see same_medium)
     bool seeding;
     bool readonly;
     bool reloc;
@@ -1138,6 +1140,7 @@ NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject
 NTSTATUS chunk_lock_range(_In_ device_extension* Vcb, _In_ chunk* c, _In_ uint64_t start,
                           _In_ uint64_t length);
 void chunk_unlock_range(_In_ device_extension* Vcb, _In_ chunk* c, _In_ uint64_t start, _In_ uint64_t length);
+void call_device(_In_ device* dev, _In_ PIRP Irp);
 void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_nums);
 void init_file_cache(_In_ PFILE_OBJECT FileObject, _In_ CC_FILE_SIZES* ccfs);
 NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT FileObject, _In_ uint64_t StartingOffset, _In_ ULONG Length,

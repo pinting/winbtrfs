@@ -1823,7 +1823,7 @@ NTSTATUS do_tree_writes(device_extension* Vcb, LIST_ENTRY* tree_writes, bool no_
 
                 if (stripe->status != WriteDataStatus_Ignore) {
                     wtc[i].need_wait = true;
-                    IoCallDriver(stripe->device->devobj, stripe->Irp);
+                    call_device(stripe->device, stripe->Irp);
                 }
 
                 le = le->Flink;
@@ -2350,6 +2350,12 @@ static NTSTATUS write_superblock(device_extension* Vcb, device* device, write_su
 
         calc_superblock_checksum(sb);
 
+        if (i == 0 && device->removable) { // from here on, either may be on the medium
+            RtlCopyMemory(device->sb_csum[1], device->sb_known ? device->sb_csum[0] : sb->csum, sizeof(sb->csum));
+            RtlCopyMemory(device->sb_csum[0], sb->csum, sizeof(sb->csum));
+            device->sb_known = true;
+        }
+
         stripe = ExAllocatePoolWithTag(NonPagedPool, sizeof(write_superblocks_stripe), ALLOC_TAG);
         if (!stripe) {
             ERR("out of memory\n");
@@ -2478,7 +2484,7 @@ static NTSTATUS write_superblocks(device_extension* Vcb, PIRP Irp) {
     while (le != &context.stripes) {
         write_superblocks_stripe* stripe = CONTAINING_RECORD(le, write_superblocks_stripe, list_entry);
 
-        IoCallDriver(stripe->device->devobj, stripe->Irp);
+        call_device(stripe->device, stripe->Irp);
 
         le = le->Flink;
     }
@@ -7177,7 +7183,7 @@ static NTSTATUS flush_disk_caches(device_extension* Vcb) {
     }
 
     for (unsigned int i = 0; i < num; i++) {
-        IoCallDriver(context.stripes[i].dev->devobj, context.stripes[i].Irp);
+        call_device(context.stripes[i].dev, context.stripes[i].Irp);
     }
 
     KeWaitForSingleObject(&context.Event, Executive, KernelMode, false, NULL);

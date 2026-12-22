@@ -2604,7 +2604,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
     need_to_wait = false;
     for (i = 0; i < ci->num_stripes; i++) {
         if (context.stripes[i].status != ReadDataStatus_MissingDevice && context.stripes[i].status != ReadDataStatus_Skip) {
-            IoCallDriver(devices[i]->devobj, context.stripes[i].Irp);
+            call_device(devices[i], context.stripes[i].Irp);
             need_to_wait = true;
         }
     }

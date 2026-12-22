@@ -2953,6 +2953,121 @@ exit:
     return Status;
 }
 
+/* Whether the medium in a drive is the one that's mounted, and nobody else has written to it meanwhile: its
+ * superblock is the one we wrote last - or the one before, if the last one didn't get there. */
+static bool is_our_superblock(_In_ device* dev, _In_ const struct btrfs_super_block* sb) {
+    return dev->sb_known && sb->magic == BTRFS_MAGIC &&
+           (RtlCompareMemory(sb->csum, dev->sb_csum[0], sizeof(sb->csum)) == sizeof(sb->csum) ||
+            RtlCompareMemory(sb->csum, dev->sb_csum[1], sizeof(sb->csum)) == sizeof(sb->csum));
+}
+
+static struct btrfs_super_block* read_first_superblock(_In_ device* dev) {
+    NTSTATUS Status;
+    struct btrfs_super_block* sb;
+    ULONG to_read = dev->devobj->SectorSize == 0 ? sizeof(struct btrfs_super_block) :
+                    (ULONG)sector_align(sizeof(struct btrfs_super_block), dev->devobj->SectorSize);
+
+    sb = ExAllocatePoolWithTag(NonPagedPool, to_read, ALLOC_TAG);
+    if (!sb) {
+        ERR("out of memory\n");
+        return NULL;
+    }
+
+    Status = sync_read_phys(dev->devobj, dev->fileobj, superblock_addrs[0], to_read, (PUCHAR)sb, true);
+    if (!NT_SUCCESS(Status) || !check_superblock_checksum(sb)) {
+        WARN("couldn't read the superblock (%08lx)\n", Status);
+        ExFreePool(sb);
+        return NULL;
+    }
+
+    return sb;
+}
+
+static bool same_medium(_In_ device* dev) {
+    struct btrfs_super_block* sb;
+    PDEVICE_OBJECT base;
+    bool same;
+
+    if (!dev->sb_known)
+        return false;
+
+    sb = read_first_superblock(dev);
+    if (!sb)
+        return false;
+
+    same = is_our_superblock(dev, sb);
+    ExFreePool(sb);
+
+    if (!same)
+        return false;
+
+    // the device that refuses requests until this is cleared is the volume manager's, below any filters
+    base = IoGetDeviceAttachmentBaseRef(dev->devobj);
+    base->Flags &= ~DO_VERIFY_VOLUME;
+    ObDereferenceObject(base);
+
+    dev->devobj->Flags &= ~DO_VERIFY_VOLUME;
+
+    return true;
+}
+
+_Function_class_(IO_COMPLETION_ROUTINE)
+static NTSTATUS __stdcall call_device_completion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID conptr) {
+    UNUSED(DeviceObject);
+    UNUSED(Irp);
+
+    KeSetEvent((PKEVENT)conptr, 0, false);
+
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+/* Sends a request of the volume's own to one of its devices: an IRP with a completion routine set that returns
+ * STATUS_MORE_PROCESSING_REQUIRED.
+ *
+ * A disk with removable media - most USB sticks - refuses requests with STATUS_VERIFY_REQUIRED when its medium may
+ * have been changed: after a request that timed out and a reset, say, or after the computer has slept. It wants the
+ * file system to look whether it's still the same. Taken for an I/O error, it failed the commit it met, and the volume
+ * went readonly with the stick untouched. So for these devices we wait for the request here, look at the medium, and
+ * send the request again if it's the same. If not, the request fails as it did. */
+void call_device(_In_ device* dev, _In_ PIRP Irp) {
+    IO_STACK_LOCATION call;
+    PIO_COMPLETION_ROUTINE routine;
+    PVOID context;
+    KEVENT event;
+    unsigned int tries;
+
+    if (!dev->removable) {
+        IoCallDriver(dev->devobj, Irp);
+        return;
+    }
+
+    call = *IoGetNextIrpStackLocation(Irp);
+    routine = call.CompletionRoutine;
+    context = call.Context;
+
+    for (tries = 0; ; tries++) {
+        KeInitializeEvent(&event, NotificationEvent, false);
+
+        *IoGetNextIrpStackLocation(Irp) = call;
+        IoSetCompletionRoutine(Irp, call_device_completion, &event, true, true, true);
+
+        IoCallDriver(dev->devobj, Irp);
+        KeWaitForSingleObject(&event, Executive, KernelMode, false, NULL);
+
+        if (Irp->IoStatus.Status != STATUS_VERIFY_REQUIRED || tries == 5 || !same_medium(dev))
+            break;
+
+        WARN("the medium had to be verified: it's the same one\n");
+
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0;
+        Irp->PendingReturned = false;
+        Irp->Cancel = false;
+    }
+
+    routine(dev->devobj, Irp, context);
+}
+
 bool check_superblock_checksum(struct btrfs_super_block* sb) {
     switch (sb->csum_type) {
         case BTRFS_CSUM_TYPE_CRC32: {
@@ -3557,6 +3672,22 @@ void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_
 
     dev->removable = is_device_removable(dev->devobj);
     dev->change_count = dev->removable ? get_device_change_count(dev->devobj) : 0;
+    dev->sb_known = false;
+
+    if (dev->removable) {
+        struct btrfs_super_block* sb = read_first_superblock(dev);
+
+        // (a device that's just being added has no superblock of ours before the next commit)
+        if (sb) {
+            if (sb->magic == BTRFS_MAGIC && RtlCompareMemory(&sb->fsid, &Vcb->superblock.fsid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE) {
+                RtlCopyMemory(dev->sb_csum[0], sb->csum, sizeof(sb->csum));
+                RtlCopyMemory(dev->sb_csum[1], sb->csum, sizeof(sb->csum));
+                dev->sb_known = true;
+            }
+
+            ExFreePool(sb);
+        }
+    }
 
     if (get_nums) {
         STORAGE_DEVICE_NUMBER sdn;
@@ -5401,6 +5532,13 @@ static NTSTATUS verify_device(_In_ device_extension* Vcb, _Inout_ device* dev) {
 
     if (RtlCompareMemory(&sb->fsid, &Vcb->superblock.fsid, BTRFS_UUID_SIZE) != BTRFS_UUID_SIZE) {
         ERR("different UUIDs\n");
+        ExFreePool(sb);
+        return STATUS_WRONG_VOLUME;
+    }
+
+    // a stick that was changed on another computer is not what we have in memory any more
+    if (dev->sb_known && !is_our_superblock(dev, sb)) {
+        ERR("the file system has been written to by somebody else\n");
         ExFreePool(sb);
         return STATUS_WRONG_VOLUME;
     }
