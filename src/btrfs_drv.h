@@ -818,6 +818,8 @@ typedef struct _device_extension {
     PDEVICE_OBJECT mounted_on;
     HANDLE flush_thread_handle;
     KTIMER flush_thread_timer;
+    bool quick_removal; // Windows' policy for a device: it may be pulled out at any time
+    LONG commit_soon;
     KEVENT flush_thread_finished;
     drv_calc_threads calcthreads;
     balance_info balance;
@@ -1496,6 +1498,7 @@ void volume_lost(device_extension* Vcb);
 // in flushthread.c
 
 _Function_class_(KSTART_ROUTINE)
+void commit_soon(device_extension* Vcb);
 void __stdcall flush_thread(void* context);
 
 NTSTATUS do_write(device_extension* Vcb, PIRP Irp);

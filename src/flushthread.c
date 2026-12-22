@@ -8155,6 +8155,21 @@ static void do_flush(device_extension* Vcb) {
 }
 
 _Function_class_(KSTART_ROUTINE)
+#define COMMIT_SOON_TIME -1000000 // 100 ms
+
+/* A disk with Windows' "quick removal" policy, as USB disks have by default, may be pulled out once nothing on it
+ * is in use: what was changed is committed in a moment, not when flush_interval is up. Files copied one after
+ * another share a commit. (Called with a file object open, so that the volume isn't torn down meanwhile.) */
+void commit_soon(device_extension* Vcb) {
+    LARGE_INTEGER time;
+
+    if (InterlockedExchange(&Vcb->commit_soon, 1))
+        return;
+
+    time.QuadPart = COMMIT_SOON_TIME;
+    KeSetTimer(&Vcb->flush_thread_timer, time, NULL);
+}
+
 void __stdcall flush_thread(void* context) {
     DEVICE_OBJECT* devobj = context;
     device_extension* Vcb = devobj->DeviceExtension;
@@ -8174,10 +8189,20 @@ void __stdcall flush_thread(void* context) {
         if (!(devobj->Vpb->Flags & VPB_MOUNTED) || Vcb->removing)
             break;
 
+        InterlockedExchange(&Vcb->commit_soon, 0);
+
         if (!Vcb->locked)
             do_flush(Vcb);
 
         KeSetTimer(&Vcb->flush_thread_timer, due_time, NULL);
+
+        // commit_soon or uninit may have set it during the flush
+        if (Vcb->commit_soon || Vcb->removing) {
+            LARGE_INTEGER soon;
+
+            soon.QuadPart = COMMIT_SOON_TIME;
+            KeSetTimer(&Vcb->flush_thread_timer, soon, NULL);
+        }
     }
 
     ObDereferenceObject(devobj);

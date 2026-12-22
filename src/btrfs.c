@@ -2166,6 +2166,7 @@ void uninit(_In_ device_extension* Vcb) {
     time.QuadPart = 0;
     KeSetTimer(&Vcb->flush_thread_timer, time, NULL); // trigger the timer early
     KeWaitForSingleObject(&Vcb->flush_thread_finished, Executive, KernelMode, false, NULL);
+    KeCancelTimer(&Vcb->flush_thread_timer); // the thread may have been gone when commit_soon set it
 
     reap_fcb(Vcb->volume_fcb);
     reap_fcb(Vcb->dummy_fcb);
@@ -2745,6 +2746,9 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
            sure we're not holding tree_lock if it does. */
         if (uninitialize_cache_map)
             CcUninitializeCacheMap(FileObject, NULL, NULL);
+
+        if (fcb->Vcb->quick_removal && fcb->Vcb->need_write && !fcb->Vcb->readonly && !fcb->Vcb->removing)
+            commit_soon(fcb->Vcb);
 
         FileObject->Flags |= FO_CLEANUP_COMPLETE;
     }
@@ -3631,9 +3635,11 @@ end:
     return NULL;
 }
 
-static bool is_device_removable(_In_ PDEVICE_OBJECT devobj) {
+static bool is_device_removable(_In_ PDEVICE_OBJECT devobj, _Out_ bool* quick_removal) {
     NTSTATUS Status;
     STORAGE_HOTPLUG_INFO shi;
+
+    *quick_removal = false;
 
     Status = dev_ioctl(devobj, IOCTL_STORAGE_GET_HOTPLUG_INFO, NULL, 0, &shi, sizeof(STORAGE_HOTPLUG_INFO), true, NULL);
 
@@ -3641,6 +3647,9 @@ static bool is_device_removable(_In_ PDEVICE_OBJECT devobj) {
         ERR("dev_ioctl returned %08lx\n", Status);
         return false;
     }
+
+    // WriteCacheEnableOverride: "Better performance" was chosen in the disk's properties
+    *quick_removal = (shi.MediaRemovable || shi.DeviceHotplug) && !shi.WriteCacheEnableOverride;
 
     return shi.MediaRemovable != 0 ? true : false;
 }
@@ -3669,8 +3678,11 @@ void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_
     NTSTATUS Status;
     STORAGE_PROPERTY_QUERY spq;
     DEVICE_TRIM_DESCRIPTOR dtd;
+    bool quick_removal;
 
-    dev->removable = is_device_removable(dev->devobj);
+    dev->removable = is_device_removable(dev->devobj, &quick_removal);
+    if (quick_removal)
+        Vcb->quick_removal = true;
     dev->change_count = dev->removable ? get_device_change_count(dev->devobj) : 0;
     dev->sb_known = false;
 
