@@ -2785,7 +2785,8 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
 
         Status = file_create2(Irp, Vcb, &fpus2, parfileref, options, NULL, 0, &newpar, case_sensitive, rollback);
 
-        if (!NT_SUCCESS(Status)) {
+        // (a collision is no failure: someone else has just created the file, and newpar is that one)
+        if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_COLLISION) {
             ERR("file_create2 returned %08lx\n", Status);
             ExFreePool(fpus2.Buffer);
             return Status;
@@ -3020,14 +3021,17 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
     }
 
     if (existing_dc) {
+        increase_fileref_refcount(existing_dc->fileref);
+        *pfileref = existing_dc->fileref;
+
+        ExReleaseResourceLite(&parfileref->fcb->nonpaged->dir_children_lock);
+
         ExFreePool(dc->utf8.Buffer);
         ExFreePool(dc->name.Buffer);
+        ExFreePool(dc->name_uc.Buffer);
         ExFreePool(dc);
         reap_fileref(Vcb, fileref);
         free_fileref(parfileref);
-
-        increase_fileref_refcount(existing_dc->fileref);
-        *pfileref = existing_dc->fileref;
 
         return STATUS_OBJECT_NAME_COLLISION;
     }
