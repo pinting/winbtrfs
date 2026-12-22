@@ -1411,6 +1411,8 @@ NTSTATUS create_root(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) devi
         t->root = r;
 
         InitializeListHead(&t->itemlist);
+        t->marks = NULL;
+        t->num_marks = t->max_marks = 0;
 
         t->new_address = 0;
         t->has_new_address = false;
@@ -1835,6 +1837,8 @@ void reap_fcb(fcb* fcb) {
 
     if (fcb->adsdata.Buffer)
         ExFreePool(fcb->adsdata.Buffer);
+
+    drop_extent_index(fcb);
 
     while (!IsListEmpty(&fcb->extents)) {
         LIST_ENTRY* le = RemoveHeadList(&fcb->extents);
@@ -2350,6 +2354,9 @@ void uninit(_In_ device_extension* Vcb) {
         ExDeleteResourceLite(&c->partial_stripes_lock);
         ExDeleteResourceLite(&c->lock);
         ExDeleteResourceLite(&c->changed_extents_lock);
+
+        if (c->changed_index)
+            ExFreePool(c->changed_index);
 
         ExFreePool(c->chunk_item);
         ExFreePool(c);
@@ -4111,6 +4118,8 @@ static NTSTATUS load_chunk_root(_In_ _Requires_lock_held_(_Curr_->tree_lock) dev
                 InitializeListHead(&c->space_size);
                 InitializeListHead(&c->deleting);
                 InitializeListHead(&c->changed_extents);
+                c->num_changed_extents = 0;
+                c->changed_index = NULL;
 
                 InitializeListHead(&c->range_locks);
                 ExInitializeResourceLite(&c->range_locks_lock);

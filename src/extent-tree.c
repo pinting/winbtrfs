@@ -2943,19 +2943,78 @@ void update_extent_flags(device_extension* Vcb, uint64_t address, uint64_t flags
     ei->flags = flags;
 }
 
+#define CHANGED_INDEX_SIZE 4096
+#define CHANGED_INDEX_FROM 64
+
+static __inline LIST_ENTRY* changed_index_slot(chunk* c, uint64_t address) {
+    return &c->changed_index[(address >> 12) % CHANGED_INDEX_SIZE];
+}
+
+/* c->changed_extents_lock is held exclusively, or tree_lock is. Random writes make a hundred thousand of them between
+ * two commits, each of which was looked for from the beginning of the list: now by address, once there are many. */
+void add_changed_extent(chunk* c, changed_extent* ce) {
+    InsertTailList(&c->changed_extents, &ce->list_entry);
+    c->num_changed_extents++;
+
+    if (c->changed_index) {
+        InsertTailList(changed_index_slot(c, ce->address), &ce->index_entry);
+        return;
+    }
+
+    if (c->num_changed_extents < CHANGED_INDEX_FROM)
+        return;
+
+    c->changed_index = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY) * CHANGED_INDEX_SIZE, ALLOC_TAG);
+    if (!c->changed_index) // then it's slower
+        return;
+
+    for (unsigned int i = 0; i < CHANGED_INDEX_SIZE; i++) {
+        InitializeListHead(&c->changed_index[i]);
+    }
+
+    for (LIST_ENTRY* le = c->changed_extents.Flink; le != &c->changed_extents; le = le->Flink) {
+        changed_extent* ce2 = CONTAINING_RECORD(le, changed_extent, list_entry);
+
+        InsertTailList(changed_index_slot(c, ce2->address), &ce2->index_entry);
+    }
+}
+
+// The caller frees it, or adds it to another chunk; its address mustn't change before.
+void remove_changed_extent(chunk* c, changed_extent* ce) {
+    RemoveEntryList(&ce->list_entry);
+    c->num_changed_extents--;
+
+    if (c->changed_index) {
+        RemoveEntryList(&ce->index_entry);
+
+        if (c->num_changed_extents == 0) {
+            ExFreePool(c->changed_index);
+            c->changed_index = NULL;
+        }
+    }
+}
+
 changed_extent* get_changed_extent_item(chunk* c, uint64_t address, uint64_t size,
                                         bool no_csum) {
     LIST_ENTRY* le;
     changed_extent* ce;
 
-    le = c->changed_extents.Flink;
-    while (le != &c->changed_extents) {
-        ce = CONTAINING_RECORD(le, changed_extent, list_entry);
+    if (c->changed_index) {
+        LIST_ENTRY* slot = changed_index_slot(c, address);
 
-        if (ce->address == address && ce->size == size)
-            return ce;
+        for (le = slot->Flink; le != slot; le = le->Flink) {
+            ce = CONTAINING_RECORD(le, changed_extent, index_entry);
 
-        le = le->Flink;
+            if (ce->address == address && ce->size == size)
+                return ce;
+        }
+    } else {
+        for (le = c->changed_extents.Flink; le != &c->changed_extents; le = le->Flink) {
+            ce = CONTAINING_RECORD(le, changed_extent, list_entry);
+
+            if (ce->address == address && ce->size == size)
+                return ce;
+        }
     }
 
     ce = ExAllocatePoolWithTag(PagedPool, sizeof(changed_extent), ALLOC_TAG);
@@ -2974,7 +3033,7 @@ changed_extent* get_changed_extent_item(chunk* c, uint64_t address, uint64_t siz
     InitializeListHead(&ce->refs);
     InitializeListHead(&ce->old_refs);
 
-    InsertTailList(&c->changed_extents, &ce->list_entry);
+    add_changed_extent(c, ce);
 
     return ce;
 }
@@ -3018,7 +3077,7 @@ NTSTATUS update_changed_extent_ref(device_extension* Vcb, chunk* c, uint64_t add
         Status = find_item(Vcb, Vcb->extent_root, &tp, &searchkey, false, Irp);
         if (!NT_SUCCESS(Status)) {
             ERR("error - find_item returned %08lx\n", Status);
-            RemoveEntryList(&ce->list_entry);
+            remove_changed_extent(c, ce);
             ExFreePool(ce);
             goto end;
         }
@@ -3026,7 +3085,7 @@ NTSTATUS update_changed_extent_ref(device_extension* Vcb, chunk* c, uint64_t add
         if (tp.item->key.objectid != searchkey.objectid || tp.item->key.type != searchkey.type) {
             ERR("could not find address %I64x in extent tree\n", address);
             Status = STATUS_INTERNAL_ERROR;
-            RemoveEntryList(&ce->list_entry);
+            remove_changed_extent(c, ce);
             ExFreePool(ce);
             goto end;
         }
@@ -3034,7 +3093,7 @@ NTSTATUS update_changed_extent_ref(device_extension* Vcb, chunk* c, uint64_t add
         if (tp.item->key.offset != size) {
             ERR("extent %I64x had size %I64x, not %I64x as expected\n", address, tp.item->key.offset, size);
             Status = STATUS_INTERNAL_ERROR;
-            RemoveEntryList(&ce->list_entry);
+            remove_changed_extent(c, ce);
             ExFreePool(ce);
             goto end;
         }
@@ -3050,7 +3109,7 @@ NTSTATUS update_changed_extent_ref(device_extension* Vcb, chunk* c, uint64_t add
         } else {
             ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, sizeof(struct btrfs_extent_item));
             Status = STATUS_INTERNAL_ERROR;
-            RemoveEntryList(&ce->list_entry);
+            remove_changed_extent(c, ce);
             ExFreePool(ce);
             goto end;
         }
@@ -3176,7 +3235,7 @@ NTSTATUS add_changed_extent_ref(chunk* c, uint64_t address, uint64_t size,
             ERR("out of memory\n");
 
             if (IsListEmpty(&ce->refs) && ce->count == 0) {
-                RemoveEntryList(&ce->list_entry);
+                remove_changed_extent(c, ce);
                 ExFreePool(ce);
             }
 
@@ -3215,7 +3274,7 @@ NTSTATUS add_changed_extent_ref(chunk* c, uint64_t address, uint64_t size,
         ERR("out of memory\n");
 
         if (IsListEmpty(&ce->refs) && ce->count == 0) {
-            RemoveEntryList(&ce->list_entry);
+            remove_changed_extent(c, ce);
             ExFreePool(ce);
         }
 

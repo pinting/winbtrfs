@@ -400,7 +400,7 @@ static NTSTATUS reserve_except_in_place(fcb* fcb, uint64_t start, uint64_t end) 
 
     ExAcquireResourceSharedLite(fcb->Header.Resource, true);
 
-    le = fcb->extents.Flink;
+    le = first_extent_for(fcb, start);
     while (le != &fcb->extents && pos < end) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
         struct btrfs_file_extent_item* ed = &ext->extent_data;
@@ -1134,6 +1134,8 @@ NTSTATUS alloc_chunk(device_extension* Vcb, uint64_t flags, chunk** pc, bool ful
     InitializeListHead(&c->space_size);
     InitializeListHead(&c->deleting);
     InitializeListHead(&c->changed_extents);
+    c->num_changed_extents = 0;
+    c->changed_index = NULL;
 
     InitializeListHead(&c->range_locks);
     ExInitializeResourceLite(&c->range_locks_lock);
@@ -1206,6 +1208,9 @@ end:
                 ExDeleteResourceLite(&c->partial_stripes_lock);
                 ExDeleteResourceLite(&c->lock);
                 ExDeleteResourceLite(&c->changed_extents_lock);
+
+                if (c->changed_index)
+                    ExFreePool(c->changed_index);
             } else if (s)
                 ExFreePool(s);
 
@@ -2945,6 +2950,134 @@ void free_write_data_stripes(write_data_context* wtc) {
     }
 }
 
+#define EXTENT_WALK_LONG 64
+#define EXTENT_INDEX_MIN 1024
+#define EXTENT_INDEX_MAX 65536
+
+/* Called before extents are taken out of the list and freed, which only happens with nobody else looking at it. */
+void drop_extent_index(fcb* fcb) {
+    if (fcb->extent_index) {
+        ExFreePool(fcb->extent_index);
+        fcb->extent_index = NULL;
+    }
+}
+
+static uint32_t extent_index_slot(extent_index* idx, uint64_t offset) {
+    uint64_t slot = offset >> idx->shift;
+
+    return slot < idx->num ? (uint32_t)slot : idx->num - 1;
+}
+
+static void make_extent_index(fcb* fcb) {
+    extent_index* idx;
+    LIST_ENTRY* le;
+    uint64_t end = fcb->inode_item.size, n = 0;
+    uint32_t num = EXTENT_INDEX_MIN;
+    uint8_t shift = fcb->Vcb->sector_shift;
+    size_t size;
+
+    if (fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE)
+        return;
+
+    for (le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+        n++;
+    }
+
+    if (!IsListEmpty(&fcb->extents))
+        end = max(end, CONTAINING_RECORD(fcb->extents.Blink, extent, list_entry)->offset);
+
+    while (num < n && num < EXTENT_INDEX_MAX) {
+        num *= 2;
+    }
+
+    while ((end >> shift) >= num) {
+        shift++;
+    }
+
+    size = offsetof(extent_index, ext) + (num * sizeof(extent*));
+
+    idx = ExAllocatePoolWithTag(PagedPool, size, ALLOC_TAG);
+    if (!idx) // then it's slower
+        return;
+
+    RtlZeroMemory(idx, size);
+    idx->num = num;
+    idx->shift = shift;
+
+    for (le = fcb->extents.Blink; le != &fcb->extents; le = le->Blink) {
+        extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+
+        if (!ext->ignore)
+            idx->ext[extent_index_slot(idx, ext->offset)] = ext;
+    }
+
+    // readers of the file, who only share the lock, may get here at the same time
+    if (InterlockedCompareExchangePointer((void**)&fcb->extent_index, idx, NULL))
+        ExFreePool(idx);
+}
+
+/* Where to begin looking for the extents at offset and after it: at the last one that begins there or before. As
+ * extents that count (ignore isn't set) don't overlap, no earlier one can reach that far. A fragmented file has a
+ * hundred thousand extents and more, and going through them for each read and write made those slower and slower.
+ * The index is only a hint, that gets better with the walks: extents that have been inserted since aren't in it. The
+ * extents in it are in the list, as they're only freed after drop_extent_index. */
+LIST_ENTRY* first_extent_for(fcb* fcb, uint64_t offset) {
+    extent_index* idx = fcb->extent_index;
+    LIST_ENTRY *le = fcb->extents.Flink, *found = le;
+    uint32_t steps = 0, last_slot = UINT32_MAX;
+
+    if (idx) {
+        uint32_t i = extent_index_slot(idx, offset) + 1;
+
+        while (i > 0) {
+            extent* ext = idx->ext[--i];
+
+            if (ext && !ext->ignore && ext->offset <= offset) {
+                found = le = &ext->list_entry;
+                break;
+            }
+        }
+    }
+
+    while (le != &fcb->extents) {
+        extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+
+        if (ext->offset > offset)
+            break;
+
+        if (!ext->ignore) {
+            found = le;
+
+            if (idx) {
+                uint32_t slot = extent_index_slot(idx, ext->offset);
+
+                // (past the end that the index was made for, the last one is of most use)
+                if (slot != last_slot || slot == idx->num - 1) {
+                    idx->ext[slot] = ext;
+                    last_slot = slot;
+                }
+            }
+        }
+
+        steps++;
+        le = le->Flink;
+    }
+
+    if (!idx) {
+        if (steps > EXTENT_WALK_LONG)
+            make_extent_index(fcb);
+    } else if (found != &fcb->extents) {
+        extent* ext = CONTAINING_RECORD(found, extent, list_entry);
+        uint32_t slot = extent_index_slot(idx, offset);
+
+        // nothing begins there (a hole, or a long extent): the next one needn't go back through empty slots either
+        if (!idx->ext[slot] && !ext->ignore && ext->offset <= offset)
+            idx->ext[slot] = ext;
+    }
+
+    return found;
+}
+
 __attribute__((nonnull(1,2,3)))
 void add_extent(_In_ fcb* fcb, _In_ LIST_ENTRY* prevextle, _In_ __drv_aliasesMem extent* newext) {
     LIST_ENTRY* le = prevextle->Flink;
@@ -2988,6 +3121,7 @@ static NTSTATUS record_split_extent(fcb* fcb, extent* newext, LIST_ENTRY* rollba
         NTSTATUS Status = add_insert_extent_rollback(rollback, fcb, newext);
 
         if (!NT_SUCCESS(Status)) {
+            drop_extent_index(fcb);
             RemoveEntryList(&newext->list_entry);
             free_extent(newext);
             return Status;
@@ -3008,11 +3142,14 @@ NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data,
     NTSTATUS Status;
     LIST_ENTRY* le;
 
-    le = fcb->extents.Flink;
+    le = first_extent_for(fcb, start_data);
 
     while (le != &fcb->extents) {
         LIST_ENTRY* le2 = le->Flink;
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+
+        if (ext->offset >= end_data)
+            break;
 
         if (!ext->ignore) {
             struct btrfs_file_extent_item* ed = &ext->extent_data;
@@ -3405,7 +3542,7 @@ NTSTATUS add_extent_to_fcb(_In_ fcb* fcb, _In_ uint64_t offset, _In_reads_bytes_
 
     RtlCopyMemory(&ext->extent_data, ed, edsize);
 
-    le = fcb->extents.Flink;
+    le = first_extent_for(fcb, offset);
     while (le != &fcb->extents) {
         extent* oldext = CONTAINING_RECORD(le, extent, list_entry);
 
@@ -3423,6 +3560,7 @@ end:
     if (rollback) {
         Status = add_insert_extent_rollback(rollback, fcb, ext);
         if (!NT_SUCCESS(Status)) {
+            drop_extent_index(fcb);
             RemoveEntryList(&ext->list_entry);
             ExFreePool(ext);
             return Status;
@@ -3576,7 +3714,7 @@ static NTSTATUS try_extend_data(device_extension* Vcb, fcb* fcb, uint64_t start_
     LIST_ENTRY* le;
     extent* ext = NULL;
 
-    le = fcb->extents.Flink;
+    le = first_extent_for(fcb, start_data);
 
     while (le != &fcb->extents) {
         extent* nextext = CONTAINING_RECORD(le, extent, list_entry);
@@ -4976,7 +5114,7 @@ NTSTATUS do_write_file(fcb* fcb, uint64_t start, uint64_t end_data, void* data, 
 
     last_cow_start = 0;
 
-    le = fcb->extents.Flink;
+    le = first_extent_for(fcb, start);
     while (le != &fcb->extents) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 

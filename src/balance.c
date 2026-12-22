@@ -2246,9 +2246,9 @@ static NTSTATUS balance_data_chunk(device_extension* Vcb, chunk* c, bool* change
             data_reloc* dr = CONTAINING_RECORD(le2, data_reloc, list_entry);
 
             if (ce->address == dr->address) {
+                remove_changed_extent(c, ce);
                 ce->address = dr->new_address;
-                RemoveEntryList(&ce->list_entry);
-                InsertTailList(&dr->newchunk->changed_extents, &ce->list_entry);
+                add_changed_extent(dr->newchunk, ce);
                 break;
             }
 

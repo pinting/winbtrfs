@@ -2697,7 +2697,7 @@ end:
         Status = space_list_add(c, ce->address, ce->size, NULL);
     }
 
-    RemoveEntryList(&ce->list_entry);
+    remove_changed_extent(c, ce);
     ExFreePool(ce);
 
     return Status;
@@ -3148,6 +3148,9 @@ static NTSTATUS split_tree_at(device_extension* Vcb, tree* t, tree_data* newfirs
     nt->list_entry_hash.Flink = NULL;
     nt->buf = NULL;
     InitializeListHead(&nt->itemlist);
+    nt->marks = NULL;
+    nt->num_marks = nt->max_marks = 0;
+    drop_tree_marks(t);
 
     oldlastitem = CONTAINING_RECORD(newfirstitem->list_entry.Blink, tree_data, list_entry);
 
@@ -3268,6 +3271,8 @@ static NTSTATUS split_tree_at(device_extension* Vcb, tree* t, tree_data* newfirs
     pt->list_entry_hash.Flink = NULL;
     pt->buf = NULL;
     InitializeListHead(&pt->itemlist);
+    pt->marks = NULL;
+    pt->num_marks = pt->max_marks = 0;
 
     InsertTailList(&Vcb->trees, &pt->list_entry);
 
@@ -3520,6 +3525,8 @@ static NTSTATUS try_tree_amalgamate(device_extension* Vcb, tree* t, bool* done,
             }
         }
 
+        drop_tree_marks(next_tree);
+
         t->itemlist.Blink->Flink = next_tree->itemlist.Flink;
         t->itemlist.Blink->Flink->Blink = t->itemlist.Blink;
         t->itemlist.Blink = next_tree->itemlist.Blink;
@@ -3578,6 +3585,8 @@ static NTSTATUS try_tree_amalgamate(device_extension* Vcb, tree* t, bool* done,
         bool changed = false;
 
         TRACE("attempting rebalance\n");
+
+        drop_tree_marks(next_tree);
 
         le = next_tree->itemlist.Flink;
         while (le != &next_tree->itemlist && t->size < avg_size && next_tree->header.nritems > 1) {
@@ -4762,348 +4771,383 @@ typedef struct {
     chunk* chunk;
     uint64_t skip_start;
     uint64_t skip_end;
-    LIST_ENTRY list_entry;
+    uint32_t first; // which of the sorted extents are in it
+    uint32_t num;
 } extent_range;
 
-static NTSTATUS rationalize_extents(fcb* fcb, PIRP Irp) {
-    LIST_ENTRY* le;
-    LIST_ENTRY extent_ranges;
-    extent_range* er;
-    bool changed = false, truncating = false;
-    uint32_t num_extents = 0;
-    NTSTATUS Status;
+static __inline uint64_t csum_address(const extent* ext);
 
-    InitializeListHead(&extent_ranges);
+static __inline bool extent_before(const extent* a, const extent* b, bool by_csum) {
+    if (by_csum)
+        return csum_address(a) < csum_address(b);
 
-    le = fcb->extents.Flink;
-    while (le != &fcb->extents) {
+    if (a->extent_data.disk_bytenr != b->extent_data.disk_bytenr)
+        return a->extent_data.disk_bytenr < b->extent_data.disk_bytenr;
+
+    return a->offset < b->offset;
+}
+
+static void sift_extent_down(extent** exts, uint32_t pos, uint32_t num, bool by_csum) {
+    extent* ext = exts[pos];
+
+    while (true) {
+        uint32_t child = (2 * pos) + 1;
+
+        if (child >= num)
+            break;
+
+        if (child + 1 < num && extent_before(exts[child], exts[child + 1], by_csum))
+            child++;
+
+        if (!extent_before(ext, exts[child], by_csum))
+            break;
+
+        exts[pos] = exts[child];
+        pos = child;
+    }
+
+    exts[pos] = ext;
+}
+
+// by the address of the extent, or of what it has checksums of (a heapsort: no recursion, no memory)
+static void sort_extents(extent** exts, uint32_t num, bool by_csum) {
+    for (uint32_t i = num / 2; i > 0; i--) {
+        sift_extent_down(exts, i - 1, num, by_csum);
+    }
+
+    for (uint32_t i = num; i > 1; i--) {
+        extent* last = exts[i - 1];
+
+        exts[i - 1] = exts[0];
+        exts[0] = last;
+        sift_extent_down(exts, 0, i - 1, by_csum);
+    }
+}
+
+// the sectors on the disk that an extent's checksums are of
+static __inline uint64_t csum_address(const extent* ext) {
+    const struct btrfs_file_extent_item* ed = &ext->extent_data;
+
+    return ed->compression == BTRFS_COMPRESS_NONE ? ed->disk_bytenr + ed->offset : ed->disk_bytenr;
+}
+
+static __inline uint64_t csum_sectors(const fcb* fcb, const extent* ext) {
+    const struct btrfs_file_extent_item* ed = &ext->extent_data;
+
+    return (ed->compression == BTRFS_COMPRESS_NONE ? ed->num_bytes : ed->disk_num_bytes) >> fcb->Vcb->sector_shift;
+}
+
+static __inline bool has_new_checksums(const extent* ext) {
+    return ext->inserted && ext->csum && ext->extent_data.type == BTRFS_FILE_EXTENT_REG &&
+           ext->extent_data.disk_num_bytes > 0; // not sparse
+}
+
+#define CSUM_RUN_SECTORS 65536
+
+/* Puts the checksums of what's been written to the file into the checksum tree. Space is mostly given out in the order
+ * of the writes, so what was written all over the file is in one piece on the disk: in the order of the addresses, its
+ * checksums are added together, instead of an item being replaced by one that's a sector longer for each write. */
+static NTSTATUS add_new_checksums(fcb* fcb, PIRP Irp) {
+    device_extension* Vcb = fcb->Vcb;
+    extent** exts;
+    uint8_t* run = NULL;
+    uint32_t num_exts = 0;
+    uint64_t count = 0, total = 0;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
         extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
-        if ((ext->extent_data.type == BTRFS_FILE_EXTENT_REG || ext->extent_data.type == BTRFS_FILE_EXTENT_PREALLOC) && ext->extent_data.compression == BTRFS_COMPRESS_NONE && ext->unique) {
-            if (ext->extent_data.disk_num_bytes != 0) {
-                LIST_ENTRY* le2;
+        if (has_new_checksums(ext)) {
+            count++;
+            total += csum_sectors(fcb, ext);
+        }
+    }
 
-                le2 = extent_ranges.Flink;
-                while (le2 != &extent_ranges) {
-                    extent_range* er2 = CONTAINING_RECORD(le2, extent_range, list_entry);
+    if (count == 0)
+        return STATUS_SUCCESS;
 
-                    if (er2->address == ext->extent_data.disk_bytenr) {
-                        er2->skip_start = min(er2->skip_start, ext->extent_data.offset);
-                        er2->skip_end = min(er2->skip_end, ext->extent_data.disk_num_bytes - ext->extent_data.offset - ext->extent_data.num_bytes);
-                        goto cont;
-                    } else if (er2->address > ext->extent_data.disk_bytenr)
-                        break;
+    exts = count > 1 && count < 0x7fffffff ? ExAllocatePoolWithTag(PagedPool, (SIZE_T)count * sizeof(extent*), ALLOC_TAG) : NULL;
 
-                    le2 = le2->Flink;
-                }
+    if (!exts) { // one by one, then
+        for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+            extent* ext = CONTAINING_RECORD(le, extent, list_entry);
 
-                er = ExAllocatePoolWithTag(PagedPool, sizeof(extent_range), ALLOC_TAG); // FIXME - should be from lookaside?
-                if (!er) {
-                    ERR("out of memory\n");
-                    Status = STATUS_INSUFFICIENT_RESOURCES;
-                    goto end;
-                }
-
-                er->address = ext->extent_data.disk_bytenr;
-                er->length = ext->extent_data.disk_num_bytes;
-                er->offset = ext->offset - ext->extent_data.offset;
-                er->changed = false;
-                er->chunk = NULL;
-                er->skip_start = ext->extent_data.offset;
-                er->skip_end = ext->extent_data.disk_num_bytes - ext->extent_data.offset - ext->extent_data.num_bytes;
-
-                if (er->skip_start != 0 || er->skip_end != 0)
-                    truncating = true;
-
-                InsertHeadList(le2->Blink, &er->list_entry);
-                num_extents++;
+            if (has_new_checksums(ext)) {
+                Status = add_checksum_entry(Vcb, csum_address(ext), (ULONG)csum_sectors(fcb, ext), ext->csum, Irp);
+                if (!NT_SUCCESS(Status))
+                    return Status;
             }
         }
 
-cont:
-        le = le->Flink;
+        return STATUS_SUCCESS;
     }
 
-    if (num_extents == 0 || (num_extents == 1 && !truncating)) {
-        Status = STATUS_SUCCESS;
+    for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+        extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+
+        if (has_new_checksums(ext))
+            exts[num_exts++] = ext;
+    }
+
+    sort_extents(exts, num_exts, true);
+
+    run = ExAllocatePoolWithTag(PagedPool, (SIZE_T)min(total, CSUM_RUN_SECTORS) * Vcb->csum_size, ALLOC_TAG);
+
+    for (uint32_t i = 0; i < num_exts; ) {
+        uint64_t address = csum_address(exts[i]), sectors = 0;
+        uint32_t first = i;
+
+        while (i < num_exts && csum_address(exts[i]) == address + (sectors << Vcb->sector_shift)) {
+            uint64_t n = csum_sectors(fcb, exts[i]);
+
+            if (!run || sectors + n > min(total, CSUM_RUN_SECTORS))
+                break;
+
+            RtlCopyMemory(run + (sectors * Vcb->csum_size), exts[i]->csum, (SIZE_T)n * Vcb->csum_size);
+            sectors += n;
+            i++;
+        }
+
+        if (i == first) { // too long to be put together with others
+            Status = add_checksum_entry(Vcb, address, (ULONG)csum_sectors(fcb, exts[i]), exts[i]->csum, Irp);
+            i++;
+        } else
+            Status = add_checksum_entry(Vcb, address, (ULONG)sectors, run, Irp);
+
+        if (!NT_SUCCESS(Status))
+            break;
+    }
+
+    if (run)
+        ExFreePool(run);
+
+    ExFreePool(exts);
+
+    return Status;
+}
+
+static __inline bool can_rationalize(const extent* ext) {
+    const struct btrfs_file_extent_item* ed = &ext->extent_data;
+
+    return (ed->type == BTRFS_FILE_EXTENT_REG || ed->type == BTRFS_FILE_EXTENT_PREALLOC) &&
+           ed->compression == BTRFS_COMPRESS_NONE && ext->unique && ed->disk_num_bytes != 0;
+}
+
+// Gives back length bytes at address, the unused beginning or end of an extent.
+static NTSTATUS free_extent_part(fcb* fcb, chunk* c, uint64_t address, uint64_t length) {
+    NTSTATUS Status;
+
+    if (!(fcb->inode_item.flags & BTRFS_INODE_NODATASUM)) {
+        Status = add_checksum_entry(fcb->Vcb, address, (ULONG)(length >> fcb->Vcb->sector_shift), NULL, NULL);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
+
+    acquire_chunk_lock(c, fcb->Vcb);
+
+    if (!c->cache_loaded) {
+        Status = load_cache_chunk(fcb->Vcb, c, NULL);
+
+        if (!NT_SUCCESS(Status)) {
+            ERR("load_cache_chunk returned %08lx\n", Status);
+            release_chunk_lock(c, fcb->Vcb);
+            return Status;
+        }
+    }
+
+    c->used -= length;
+
+    Status = space_list_add(c, address, length, NULL);
+
+    release_chunk_lock(c, fcb->Vcb);
+
+    return Status;
+}
+
+// The part of an extent that a file's extent refers to becomes that of the extent new_length bytes long at new_address.
+static NTSTATUS move_extent_ref(fcb* fcb, chunk* c, extent* ext, uint64_t new_address, uint64_t new_length, PIRP Irp) {
+    struct btrfs_file_extent_item* ed = &ext->extent_data;
+    NTSTATUS Status;
+
+    Status = update_changed_extent_ref(fcb->Vcb, c, ed->disk_bytenr, ed->disk_num_bytes, fcb->subvol->id,
+                                       fcb->inode, ext->offset - ed->offset, -1,
+                                       fcb->inode_item.flags & BTRFS_INODE_NODATASUM, true, Irp, NULL);
+    if (!NT_SUCCESS(Status)) {
+        ERR("update_changed_extent_ref returned %08lx\n", Status);
+        return Status;
+    }
+
+    ed->offset = ed->disk_bytenr + ed->offset - new_address;
+    ed->disk_bytenr = new_address;
+    ed->disk_num_bytes = new_length;
+    ed->ram_bytes = new_length;
+
+    return add_changed_extent_ref(c, new_address, new_length, fcb->subvol->id, fcb->inode, ext->offset - ed->offset,
+                                  1, fcb->inode_item.flags & BTRFS_INODE_NODATASUM, NULL);
+}
+
+/* Cuts off what's unused at the beginning and the end of the file's extents, and makes one of those that follow each
+ * other on the disk. Without the memory for that, they stay as they are. */
+static NTSTATUS rationalize_extents(fcb* fcb, PIRP Irp) {
+    extent** exts = NULL;
+    extent_range* ranges = NULL;
+    uint32_t num_exts = 0, num_ranges = 0, last;
+    uint64_t count = 0;
+    bool changed = false, truncating = false;
+    chunk* c = NULL;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+        if (can_rationalize(CONTAINING_RECORD(le, extent, list_entry)))
+            count++;
+    }
+
+    if (count == 0 || count > 0x7fffffff)
+        return STATUS_SUCCESS;
+
+    exts = ExAllocatePoolWithTag(PagedPool, (SIZE_T)count * sizeof(extent*), ALLOC_TAG);
+    if (!exts) {
+        WARN("out of memory\n");
+        return STATUS_SUCCESS;
+    }
+
+    for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+        extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+
+        if (can_rationalize(ext))
+            exts[num_exts++] = ext;
+    }
+
+    sort_extents(exts, num_exts, false);
+
+    for (uint32_t i = 0; i < num_exts; i++) {
+        if (i == 0 || exts[i]->extent_data.disk_bytenr != exts[i - 1]->extent_data.disk_bytenr)
+            num_ranges++;
+    }
+
+    ranges = ExAllocatePoolWithTag(PagedPool, (SIZE_T)num_ranges * sizeof(extent_range), ALLOC_TAG);
+    if (!ranges) {
+        WARN("out of memory\n");
         goto end;
     }
 
-    le = extent_ranges.Flink;
-    while (le != &extent_ranges) {
-        er = CONTAINING_RECORD(le, extent_range, list_entry);
+    num_ranges = 0;
 
-        if (!er->chunk) {
-            LIST_ENTRY* le2;
+    for (uint32_t i = 0; i < num_exts; i++) {
+        struct btrfs_file_extent_item* ed = &exts[i]->extent_data;
+        uint64_t skip_end = ed->disk_num_bytes - ed->offset - ed->num_bytes;
+        extent_range* er;
 
-            er->chunk = get_chunk_from_address(fcb->Vcb, er->address);
+        if (num_ranges > 0 && ranges[num_ranges - 1].address == ed->disk_bytenr) {
+            er = &ranges[num_ranges - 1];
+            er->skip_start = min(er->skip_start, ed->offset);
+            er->skip_end = min(er->skip_end, skip_end);
+            er->num++;
+            continue;
+        }
 
-            if (!er->chunk) {
+        er = &ranges[num_ranges++];
+        er->address = ed->disk_bytenr;
+        er->length = ed->disk_num_bytes;
+        er->offset = exts[i]->offset - ed->offset;
+        er->changed = false;
+        er->skip_start = ed->offset;
+        er->skip_end = skip_end;
+        er->first = i;
+        er->num = 1;
+
+        if (!c || er->address < c->offset || er->address >= c->offset + c->chunk_item->length) {
+            c = get_chunk_from_address(fcb->Vcb, er->address);
+
+            if (!c) {
                 ERR("get_chunk_from_address(%I64x) failed\n", er->address);
                 Status = STATUS_INTERNAL_ERROR;
                 goto end;
             }
-
-            le2 = le->Flink;
-            while (le2 != &extent_ranges) {
-                extent_range* er2 = CONTAINING_RECORD(le2, extent_range, list_entry);
-
-                if (!er2->chunk && er2->address >= er->chunk->offset && er2->address < er->chunk->offset + er->chunk->chunk_item->length)
-                    er2->chunk = er->chunk;
-
-                le2 = le2->Flink;
-            }
         }
 
-        le = le->Flink;
+        er->chunk = c;
+    }
+
+    for (uint32_t i = 0; i < num_ranges; i++) {
+        if (ranges[i].skip_start != 0 || ranges[i].skip_end != 0)
+            truncating = true;
     }
 
     if (truncating) {
         // truncate beginning or end of extent if unused
 
-        le = extent_ranges.Flink;
-        while (le != &extent_ranges) {
-            er = CONTAINING_RECORD(le, extent_range, list_entry);
+        for (uint32_t i = 0; i < num_ranges; i++) {
+            extent_range* er = &ranges[i];
+            uint64_t new_address = er->address + er->skip_start;
+            uint64_t new_length = er->length - er->skip_start - er->skip_end;
+
+            if (er->skip_start == 0 && er->skip_end == 0)
+                continue;
+
+            for (uint32_t j = er->first; j < er->first + er->num; j++) {
+                Status = move_extent_ref(fcb, er->chunk, exts[j], new_address, new_length, Irp);
+                if (!NT_SUCCESS(Status))
+                    goto end;
+            }
 
             if (er->skip_start > 0) {
-                LIST_ENTRY* le2 = fcb->extents.Flink;
-                while (le2 != &fcb->extents) {
-                    extent* ext = CONTAINING_RECORD(le2, extent, list_entry);
-
-                    if ((ext->extent_data.type == BTRFS_FILE_EXTENT_REG || ext->extent_data.type == BTRFS_FILE_EXTENT_PREALLOC) && ext->extent_data.compression == BTRFS_COMPRESS_NONE && ext->unique) {
-                        if (ext->extent_data.disk_num_bytes != 0 && ext->extent_data.disk_bytenr == er->address) {
-                            Status = update_changed_extent_ref(fcb->Vcb, er->chunk, ext->extent_data.disk_bytenr,
-                                                               ext->extent_data.disk_num_bytes, fcb->subvol->id,
-                                                               fcb->inode, ext->offset - ext->extent_data.offset,
-                                                               -1, fcb->inode_item.flags & BTRFS_INODE_NODATASUM,
-                                                               true, Irp, NULL);
-                            if (!NT_SUCCESS(Status)) {
-                                ERR("update_changed_extent_ref returned %08lx\n", Status);
-                                goto end;
-                            }
-
-                            ext->extent_data.ram_bytes -= er->skip_start;
-                            ext->extent_data.disk_num_bytes -= er->skip_start;
-                            ext->extent_data.disk_bytenr += er->skip_start;
-                            ext->extent_data.offset -= er->skip_start;
-
-                            Status = add_changed_extent_ref(er->chunk, ext->extent_data.disk_bytenr,
-                                                            ext->extent_data.disk_num_bytes,
-                                                            fcb->subvol->id, fcb->inode,
-                                                            ext->offset - ext->extent_data.offset,
-                                                            1, fcb->inode_item.flags & BTRFS_INODE_NODATASUM,
-                                                            NULL);
-                            if (!NT_SUCCESS(Status))
-                                goto end;
-                        }
-                    }
-
-                    le2 = le2->Flink;
-                }
-
-                if (!(fcb->inode_item.flags & BTRFS_INODE_NODATASUM)) {
-                    Status = add_checksum_entry(fcb->Vcb, er->address,
-                                                (ULONG)(er->skip_start >> fcb->Vcb->sector_shift),
-                                                NULL, NULL);
-                    if (!NT_SUCCESS(Status))
-                        goto end;
-                }
-
-                acquire_chunk_lock(er->chunk, fcb->Vcb);
-
-                if (!er->chunk->cache_loaded) {
-                    Status = load_cache_chunk(fcb->Vcb, er->chunk, NULL);
-
-                    if (!NT_SUCCESS(Status)) {
-                        ERR("load_cache_chunk returned %08lx\n", Status);
-                        release_chunk_lock(er->chunk, fcb->Vcb);
-                        goto end;
-                    }
-                }
-
-                er->chunk->used -= er->skip_start;
-
-                Status = space_list_add(er->chunk, er->address, er->skip_start,
-                                        NULL);
-                if (!NT_SUCCESS(Status)) {
-                    release_chunk_lock(er->chunk, fcb->Vcb);
+                Status = free_extent_part(fcb, er->chunk, er->address, er->skip_start);
+                if (!NT_SUCCESS(Status))
                     goto end;
-                }
-
-                release_chunk_lock(er->chunk, fcb->Vcb);
-
-                er->address += er->skip_start;
-                er->length -= er->skip_start;
             }
 
             if (er->skip_end > 0) {
-                LIST_ENTRY* le2 = fcb->extents.Flink;
-                while (le2 != &fcb->extents) {
-                    extent* ext = CONTAINING_RECORD(le2, extent, list_entry);
-
-                    if ((ext->extent_data.type == BTRFS_FILE_EXTENT_REG || ext->extent_data.type == BTRFS_FILE_EXTENT_PREALLOC) && ext->extent_data.compression == BTRFS_COMPRESS_NONE && ext->unique) {
-                        if (ext->extent_data.disk_num_bytes != 0 && ext->extent_data.disk_bytenr == er->address) {
-                            Status = update_changed_extent_ref(fcb->Vcb, er->chunk, ext->extent_data.disk_bytenr,
-                                                               ext->extent_data.disk_num_bytes, fcb->subvol->id,
-                                                               fcb->inode, ext->offset - ext->extent_data.offset,
-                                                               -1, fcb->inode_item.flags & BTRFS_INODE_NODATASUM,
-                                                               true, Irp, NULL);
-                            if (!NT_SUCCESS(Status)) {
-                                ERR("update_changed_extent_ref returned %08lx\n", Status);
-                                goto end;
-                            }
-
-                            ext->extent_data.ram_bytes -= er->skip_end;
-                            ext->extent_data.disk_num_bytes -= er->skip_end;
-
-                            Status = add_changed_extent_ref(er->chunk, ext->extent_data.disk_bytenr,
-                                                            ext->extent_data.disk_num_bytes,
-                                                            fcb->subvol->id, fcb->inode,
-                                                            ext->offset - ext->extent_data.offset,
-                                                            1, fcb->inode_item.flags & BTRFS_INODE_NODATASUM,
-                                                            NULL);
-                            if (!NT_SUCCESS(Status))
-                                goto end;
-                        }
-                    }
-
-                    le2 = le2->Flink;
-                }
-
-                if (!(fcb->inode_item.flags & BTRFS_INODE_NODATASUM)) {
-                    Status = add_checksum_entry(fcb->Vcb, er->address + er->length - er->skip_end,
-                                                (ULONG)(er->skip_end >> fcb->Vcb->sector_shift),
-                                                NULL, NULL);
-                    if (!NT_SUCCESS(Status))
-                        goto end;
-                }
-
-                acquire_chunk_lock(er->chunk, fcb->Vcb);
-
-                if (!er->chunk->cache_loaded) {
-                    Status = load_cache_chunk(fcb->Vcb, er->chunk, NULL);
-
-                    if (!NT_SUCCESS(Status)) {
-                        ERR("load_cache_chunk returned %08lx\n", Status);
-                        release_chunk_lock(er->chunk, fcb->Vcb);
-                        goto end;
-                    }
-                }
-
-                er->chunk->used -= er->skip_end;
-
-                Status = space_list_add(er->chunk, er->address + er->length - er->skip_end,
-                                        er->skip_end, NULL);
-                if (!NT_SUCCESS(Status)) {
-                    release_chunk_lock(er->chunk, fcb->Vcb);
+                Status = free_extent_part(fcb, er->chunk, new_address + new_length, er->skip_end);
+                if (!NT_SUCCESS(Status))
                     goto end;
-                }
-
-                release_chunk_lock(er->chunk, fcb->Vcb);
-
-                er->length -= er->skip_end;
             }
 
-            le = le->Flink;
+            er->offset += er->skip_start;
+            er->address = new_address;
+            er->length = new_length;
         }
-    }
-
-    if (num_extents < 2) {
-        Status = STATUS_SUCCESS;
-        goto end;
     }
 
     // merge together adjacent extents
-    le = extent_ranges.Flink;
-    while (le != &extent_ranges) {
-        er = CONTAINING_RECORD(le, extent_range, list_entry);
+    last = 0;
 
-        if (le->Flink != &extent_ranges && er->length < MAX_EXTENT_SIZE) {
-            extent_range* er2 = CONTAINING_RECORD(le->Flink, extent_range, list_entry);
+    for (uint32_t i = 1; i < num_ranges; i++) {
+        extent_range* er = &ranges[last];
+        extent_range* er2 = &ranges[i];
 
-            if (er->chunk == er2->chunk) {
-                if (er2->address == er->address + er->length && er2->offset >= er->offset + er->length) {
-                    if (er->length + er2->length <= MAX_EXTENT_SIZE) {
-                        er->length += er2->length;
-                        er->changed = true;
-
-                        RemoveEntryList(&er2->list_entry);
-                        ExFreePool(er2);
-
-                        changed = true;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        le = le->Flink;
+        if (er->chunk == er2->chunk && er2->address == er->address + er->length &&
+            er2->offset >= er->offset + er->length && er->length + er2->length <= MAX_EXTENT_SIZE) {
+            er->length += er2->length;
+            er->num += er2->num;
+            er->changed = true;
+            changed = true;
+        } else
+            ranges[++last] = *er2;
     }
 
-    if (!changed) {
-        Status = STATUS_SUCCESS;
+    if (!changed)
         goto end;
-    }
 
-    le = fcb->extents.Flink;
-    while (le != &fcb->extents) {
-        extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+    for (uint32_t i = 0; i <= last; i++) {
+        extent_range* er = &ranges[i];
 
-        if ((ext->extent_data.type == BTRFS_FILE_EXTENT_REG || ext->extent_data.type == BTRFS_FILE_EXTENT_PREALLOC) && ext->extent_data.compression == BTRFS_COMPRESS_NONE && ext->unique) {
-            if (ext->extent_data.disk_num_bytes != 0) {
-                LIST_ENTRY* le2;
+        if (!er->changed)
+            continue;
 
-                le2 = extent_ranges.Flink;
-                while (le2 != &extent_ranges) {
-                    extent_range* er2 = CONTAINING_RECORD(le2, extent_range, list_entry);
-
-                    if (ext->extent_data.disk_bytenr >= er2->address && ext->extent_data.disk_bytenr + ext->extent_data.disk_num_bytes <= er2->address + er2->length && er2->changed) {
-                        NTSTATUS Status;
-
-                        Status = update_changed_extent_ref(fcb->Vcb, er2->chunk, ext->extent_data.disk_bytenr,
-                                                           ext->extent_data.disk_num_bytes, fcb->subvol->id, fcb->inode,
-                                                           ext->offset - ext->extent_data.offset, -1,
-                                                           fcb->inode_item.flags & BTRFS_INODE_NODATASUM,
-                                                           true, Irp, NULL);
-                        if (!NT_SUCCESS(Status)) {
-                            ERR("update_changed_extent_ref returned %08lx\n", Status);
-                            goto end;
-                        }
-
-                        ext->extent_data.offset += ext->extent_data.disk_bytenr - er2->address;
-                        ext->extent_data.disk_bytenr = er2->address;
-                        ext->extent_data.disk_num_bytes = er2->length;
-                        ext->extent_data.ram_bytes = ext->extent_data.disk_num_bytes;
-
-                        Status = add_changed_extent_ref(er2->chunk, ext->extent_data.disk_bytenr,
-                                                        ext->extent_data.disk_num_bytes,
-                                                        fcb->subvol->id, fcb->inode,
-                                                        ext->offset - ext->extent_data.offset,
-                                                        1, fcb->inode_item.flags & BTRFS_INODE_NODATASUM,
-                                                        NULL);
-                        if (!NT_SUCCESS(Status))
-                            goto end;
-
-                        break;
-                    }
-
-                    le2 = le2->Flink;
-                }
-            }
+        for (uint32_t j = er->first; j < er->first + er->num; j++) {
+            Status = move_extent_ref(fcb, er->chunk, exts[j], er->address, er->length, Irp);
+            if (!NT_SUCCESS(Status))
+                goto end;
         }
-
-        le = le->Flink;
     }
-
-    Status = STATUS_SUCCESS;
 
 end:
-    while (!IsListEmpty(&extent_ranges)) {
-        le = RemoveHeadList(&extent_ranges);
-        er = CONTAINING_RECORD(le, extent_range, list_entry);
+    if (ranges)
+        ExFreePool(ranges);
 
-        ExFreePool(er);
-    }
+    ExFreePool(exts);
 
     return Status;
 }
@@ -5168,6 +5212,8 @@ NTSTATUS flush_fcb(fcb* fcb, bool cache, LIST_ENTRY* batchlist, PIRP Irp) {
         bool prealloc = false, extents_inline = false;
         uint64_t last_end;
 
+        drop_extent_index(fcb);
+
         // delete ignored extent items
         le = fcb->extents.Flink;
         while (le != &fcb->extents) {
@@ -5186,30 +5232,9 @@ NTSTATUS flush_fcb(fcb* fcb, bool cache, LIST_ENTRY* batchlist, PIRP Irp) {
             le = le2;
         }
 
-        le = fcb->extents.Flink;
-        while (le != &fcb->extents) {
-            extent* ext = CONTAINING_RECORD(le, extent, list_entry);
-
-            if (ext->inserted && ext->csum && ext->extent_data.type == BTRFS_FILE_EXTENT_REG) {
-                if (ext->extent_data.disk_num_bytes > 0) { // not sparse
-                    if (ext->extent_data.compression == BTRFS_COMPRESS_NONE) {
-                        Status = add_checksum_entry(fcb->Vcb,
-                                                    ext->extent_data.disk_bytenr + ext->extent_data.offset,
-                                                    (ULONG)(ext->extent_data.num_bytes >> fcb->Vcb->sector_shift),
-                                                    ext->csum, Irp);
-                    } else {
-                        Status = add_checksum_entry(fcb->Vcb, ext->extent_data.disk_bytenr,
-                                                    (ULONG)(ext->extent_data.disk_num_bytes >> fcb->Vcb->sector_shift),
-                                                    ext->csum, Irp);
-                    }
-
-                    if (!NT_SUCCESS(Status))
-                        goto end;
-                }
-            }
-
-            le = le->Flink;
-        }
+        Status = add_new_checksums(fcb, Irp);
+        if (!NT_SUCCESS(Status))
+            goto end;
 
         if (!IsListEmpty(&fcb->extents)) {
             Status = rationalize_extents(fcb, Irp);
@@ -6048,6 +6073,9 @@ static NTSTATUS drop_chunk(device_extension* Vcb, chunk* c, LIST_ENTRY* batchlis
     ExDeleteResourceLite(&c->range_locks_lock);
     ExDeleteResourceLite(&c->lock);
     ExDeleteResourceLite(&c->changed_extents_lock);
+
+    if (c->changed_index)
+        ExFreePool(c->changed_index);
 
     ExFreePool(c);
 

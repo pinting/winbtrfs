@@ -62,6 +62,8 @@ NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, 
     t->uniqueness_determined = false;
 
     InitializeListHead(&t->itemlist);
+    t->marks = NULL;
+    t->num_marks = t->max_marks = 0;
 
     if (t->header.level == 0) { // leaf node
         struct btrfs_item* ln = (struct btrfs_item*)(buf + sizeof(struct btrfs_header));
@@ -278,6 +280,8 @@ void free_tree(tree* t) {
             t->paritem->treeholder.tree = NULL;
     }
 
+    drop_tree_marks(t);
+
     while (!IsListEmpty(&t->itemlist)) {
         tree_data* td = CONTAINING_RECORD(RemoveHeadList(&t->itemlist), tree_data, list_entry);
 
@@ -450,11 +454,69 @@ NTSTATUS skip_to_difference(device_extension* Vcb, traverse_ptr* tp, traverse_pt
     }
 }
 
+/* A leaf is only split at the end of a commit, and until then holds everything that was put into it, and all that was
+ * deleted: a hundred thousand items, after enough random writes, each found by going through those before it. So a leaf
+ * that has become long is given marks: every so many items a pointer to one, among which can be searched by halves.
+ * They're only made and changed with tree_lock held exclusively, as is always so when items are added. Items are only
+ * taken out of a leaf where trees are split and joined, which drops the marks. */
+#define TREE_MARK_EVERY 64
+
+void drop_tree_marks(tree* t) {
+    if (t->marks) {
+        ExFreePool(t->marks);
+        t->marks = NULL;
+    }
+
+    t->num_marks = t->max_marks = 0;
+}
+
+// Returns how many of the marks are before key.
+static uint32_t tree_marks_before(const tree* t, const struct btrfs_key* key) {
+    uint32_t from = 0, to = t->num_marks;
+
+    while (from < to) {
+        uint32_t mid = from + ((to - from) / 2);
+
+        if (keycmp((*key), t->marks[mid]->key) == 1)
+            from = mid + 1;
+        else
+            to = mid;
+    }
+
+    return from;
+}
+
+static bool add_tree_mark(tree* t, uint32_t pos, tree_data* td) {
+    if (t->num_marks == t->max_marks) {
+        uint32_t max_marks = t->max_marks == 0 ? 64 : t->max_marks * 2;
+        tree_data** marks = ExAllocatePoolWithTag(PagedPool, max_marks * sizeof(tree_data*), ALLOC_TAG);
+
+        if (!marks) // then it's slower
+            return false;
+
+        if (t->marks) {
+            RtlCopyMemory(marks, t->marks, t->num_marks * sizeof(tree_data*));
+            ExFreePool(t->marks);
+        }
+
+        t->marks = marks;
+        t->max_marks = max_marks;
+    }
+
+    RtlMoveMemory(&t->marks[pos + 1], &t->marks[pos], (t->num_marks - pos) * sizeof(tree_data*));
+    t->marks[pos] = td;
+    t->num_marks++;
+
+    return true;
+}
+
 __attribute__((nonnull(1,2,3,4)))
 static NTSTATUS find_item_in_tree(device_extension* Vcb, tree* t, traverse_ptr* tp, const struct btrfs_key* searchkey, bool ignore, uint8_t level, PIRP Irp) {
     int cmp;
     tree_data *td, *lasttd;
     struct btrfs_key key2;
+    uint32_t mark = 0, steps = 0;
+    bool marking = true;
 
     cmp = 1;
     td = first_item(t);
@@ -464,10 +526,23 @@ static NTSTATUS find_item_in_tree(device_extension* Vcb, tree* t, traverse_ptr* 
 
     key2 = *searchkey;
 
+    if (t->num_marks > 0) {
+        mark = tree_marks_before(t, &key2);
+
+        if (mark > 0)
+            td = t->marks[mark - 1];
+    }
+
     do {
         cmp = keycmp(key2, td->key);
 
         if (cmp == 1) {
+            if (++steps > TREE_MARK_EVERY && t->header.level == 0 && marking) {
+                marking = ExIsResourceAcquiredExclusiveLite(&Vcb->tree_lock) && add_tree_mark(t, mark, td);
+                mark++;
+                steps = 0;
+            }
+
             lasttd = td;
             td = next_item(t, td);
         }
@@ -1215,7 +1290,7 @@ void do_rollback(device_extension* Vcb, LIST_ENTRY* rollback) {
                             ExFreePool(cer);
                         }
 
-                        RemoveEntryList(&ce->list_entry);
+                        remove_changed_extent(c, ce);
                         ExFreePool(ce);
                     }
 

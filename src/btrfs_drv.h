@@ -219,6 +219,13 @@ typedef struct {
     struct btrfs_file_extent_item extent_data;
 } extent;
 
+// Landmarks in an fcb's list of extents, so that one needn't be looked for from the beginning: see first_extent_for
+typedef struct {
+    uint32_t num;
+    uint8_t shift;
+    extent* ext[1]; // for each 2^shift bytes of the file, an extent that begins there or before, or NULL
+} extent_index;
+
 typedef struct {
     uint64_t parent;
     uint64_t index;
@@ -282,6 +289,7 @@ typedef struct _fcb {
     SHARE_ACCESS share_access;
     bool csum_loaded;
     LIST_ENTRY extents;
+    extent_index* extent_index;
     ANSI_STRING reparse_xattr;
     ANSI_STRING ea_xattr;
     ULONG ealen;
@@ -427,6 +435,9 @@ typedef struct _tree {
     bool is_unique;
     bool uniqueness_determined;
     uint8_t* buf;
+    struct _tree_data** marks; // some of the items of a long leaf, in order: see find_item_in_tree
+    uint32_t num_marks;
+    uint32_t max_marks;
 } tree;
 
 typedef struct {
@@ -558,6 +569,8 @@ typedef struct {
     LIST_ENTRY space_size;
     LIST_ENTRY deleting;
     LIST_ENTRY changed_extents;
+    uint32_t num_changed_extents;
+    LIST_ENTRY* changed_index; // the same by address once there are many, see add_changed_extent
     LIST_ENTRY range_locks;
     ERESOURCE range_locks_lock;
     KEVENT range_locks_event;
@@ -592,6 +605,7 @@ typedef struct {
     LIST_ENTRY refs;
     LIST_ENTRY old_refs;
     LIST_ENTRY list_entry;
+    LIST_ENTRY index_entry;
 } changed_extent;
 
 typedef struct {
@@ -1378,6 +1392,9 @@ void make_room_for_mapping(fcb* fcb) __attribute__((nonnull(1)));
 NTSTATUS alloc_grown_part(fcb* fcb, PIRP Irp) __attribute__((nonnull(1)));
 void note_data_allocation(device_extension* Vcb, uint64_t length) __attribute__((nonnull(1)));
 void note_commit(device_extension* Vcb) __attribute__((nonnull(1)));
+LIST_ENTRY* first_extent_for(fcb* fcb, uint64_t offset) __attribute__((nonnull(1)));
+void drop_extent_index(fcb* fcb) __attribute__((nonnull(1)));
+void drop_tree_marks(tree* t) __attribute__((nonnull(1)));
 uint64_t data_space_to_use(device_extension* Vcb) __attribute__((nonnull(1)));
 void note_unreserved_write(device_extension* Vcb, bool failed) __attribute__((nonnull(1)));
 void release_data_space(fcb* fcb, uint64_t start, uint64_t end) __attribute__((nonnull(1)));
@@ -1609,6 +1626,8 @@ uint64_t get_extent_refcount(device_extension* Vcb, uint64_t address, uint64_t s
 bool is_extent_unique(device_extension* Vcb, uint64_t address, uint64_t size, PIRP Irp);
 uint64_t get_extent_flags(device_extension* Vcb, uint64_t address, PIRP Irp);
 void update_extent_flags(device_extension* Vcb, uint64_t address, uint64_t flags, PIRP Irp);
+void add_changed_extent(chunk* c, changed_extent* ce) __attribute__((nonnull(1,2)));
+void remove_changed_extent(chunk* c, changed_extent* ce) __attribute__((nonnull(1,2)));
 NTSTATUS update_changed_extent_ref(device_extension* Vcb, chunk* c, uint64_t address,
                                    uint64_t size, uint64_t root, uint64_t objid,
                                    uint64_t offset, int32_t count, bool no_csum,
