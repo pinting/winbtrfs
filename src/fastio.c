@@ -446,6 +446,13 @@ static BOOLEAN __stdcall fast_io_lock(PFILE_OBJECT FileObject, PLARGE_INTEGER Fi
     FsRtlEnterFileSystem();
     ExAcquireResourceSharedLite(fcb->Header.Resource, true);
 
+    // a lock ends others' read caches: drv_lock_control sees to that
+    if (!FsRtlOplockIsFastIoPossible(fcb_oplock(fcb))) {
+        ExReleaseResourceLite(fcb->Header.Resource);
+        FsRtlExitFileSystem();
+        return false;
+    }
+
     ret = FsRtlFastLock(&fcb->lock, FileObject, FileOffset, Length, ProcessId, Key, FailImmediately,
                         ExclusiveLock, IoStatus, NULL, false);
 

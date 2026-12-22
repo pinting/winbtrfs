@@ -5204,8 +5204,10 @@ static NTSTATUS fsctl_oplock(device_extension* Vcb, PIRP* Pirp) {
 
     bool shared_request = (fsctl == FSCTL_REQUEST_OPLOCK_LEVEL_2) || (fsctl == FSCTL_REQUEST_OPLOCK && !(buf->RequestedOplockLevel & OPLOCK_LEVEL_CACHE_WRITE));
 
-    if (fcb->type == BTRFS_FT_DIR && (fsctl != FSCTL_REQUEST_OPLOCK || !shared_request)) {
-        WARN("oplock requests on directories can only be for read or read-handle oplocks\n");
+    // Nothing breaks a directory's oplock when a file in it is created, renamed or deleted: whoever cached its
+    // listing (SMB's directory leases) would never learn of it. As before Windows 8, there are none.
+    if (fcb->type == BTRFS_FT_DIR) {
+        TRACE("no oplocks on directories\n");
         return STATUS_INVALID_PARAMETER;
     }
 
