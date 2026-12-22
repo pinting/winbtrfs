@@ -7171,6 +7171,8 @@ static NTSTATUS flush_disk_caches(device_extension* Vcb) {
                         IoFreeIrp(context.stripes[i].Irp);
                 }
 
+                ExFreePool(context.stripes);
+
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
 
