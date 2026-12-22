@@ -744,9 +744,6 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
         }
 
         if (remove) {
-            if (vde->name.Buffer)
-                ExFreePool(vde->name.Buffer);
-
             if (Vcb)
                 Vcb->vde = NULL;
 

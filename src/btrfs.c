@@ -6528,6 +6528,7 @@ NTSTATUS __stdcall AddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Physica
     LIST_ENTRY* le;
     NTSTATUS Status;
     UNICODE_STRING volname;
+    WCHAR volname_buf[BTRFS_VOLUME_NAME_CHARS];
     ULONG i;
     WCHAR* s;
     pdo_device_extension* pdode = NULL;
@@ -6571,14 +6572,8 @@ NTSTATUS __stdcall AddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Physica
         goto end2;
     }
 
-    volname.Length = volname.MaximumLength = (sizeof(BTRFS_VOLUME_PREFIX) - sizeof(WCHAR)) + ((36 + 1) * sizeof(WCHAR));
-    volname.Buffer = ExAllocatePoolWithTag(PagedPool, volname.MaximumLength, ALLOC_TAG); // FIXME - when do we free this?
-
-    if (!volname.Buffer) {
-        ERR("out of memory\n");
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        goto end2;
-    }
+    volname.Length = volname.MaximumLength = sizeof(volname_buf);
+    volname.Buffer = volname_buf;
 
     RtlCopyMemory(volname.Buffer, BTRFS_VOLUME_PREFIX, sizeof(BTRFS_VOLUME_PREFIX) - sizeof(WCHAR));
     RtlCopyMemory(arc_name, arc_name_prefix, sizeof(arc_name_prefix) - sizeof(WCHAR));
@@ -6624,7 +6619,9 @@ NTSTATUS __stdcall AddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Physica
 
     vde = voldev->DeviceExtension;
     vde->type = VCB_TYPE_VOLUME;
-    vde->name = volname;
+    RtlCopyMemory(vde->name_buf, volname_buf, sizeof(volname_buf));
+    vde->name.Length = vde->name.MaximumLength = sizeof(volname_buf);
+    vde->name.Buffer = vde->name_buf;
     vde->device = voldev;
     vde->mounted_device = NULL;
     vde->pdo = PhysicalDeviceObject;

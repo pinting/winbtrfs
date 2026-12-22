@@ -69,9 +69,6 @@ void free_vol(volume_device_extension* vde) {
         Vcb->vde = NULL;
     }
 
-    if (vde->name.Buffer)
-        ExFreePool(vde->name.Buffer);
-
     ExDeleteResourceLite(&vde->pdode->child_lock);
 
     detach_vol(vde);
@@ -405,29 +402,22 @@ static NTSTATUS vol_query_device_name(volume_device_extension* vde, PIRP Irp) {
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    /* remove_volume_child frees the name with the device when nobody has it open, while requests can still
-     * come (see lock_vol_children): bugcheck 0x50 copying the freed name, for filter manager's mount attempt
-     * on the volume (IoVolumeDeviceToDosName), harness F24 under Driver Verifier. pdo_list_lock is held while
-     * it frees. */
-    ExAcquireResourceSharedLite(&pdo_list_lock, true);
-
-    if (vde->removing) {
-        ExReleaseResourceLite(&pdo_list_lock);
+    /* No lock: the cache manager asks for the name while a file is being read for the first time
+     * (CcInitializeCacheMap, IoVolumeDeviceToGuid), so with the file's locks held. A removal of the volume's disk holds
+     * pdo_list_lock while it waits for those (purge_fcb_caches): with pdo_list_lock taken here, Windows froze. The
+     * name is part of the device extension, which stays for as long as requests can come. */
+    if (vde->removing)
         return STATUS_NO_SUCH_DEVICE;
-    }
 
     name = Irp->AssociatedIrp.SystemBuffer;
     name->NameLength = vde->name.Length;
 
     if (IrpSp->Parameters.DeviceIoControl.OutputBufferLength < offsetof(MOUNTDEV_NAME, Name[0]) + name->NameLength) {
-        ExReleaseResourceLite(&pdo_list_lock);
         Irp->IoStatus.Information = sizeof(MOUNTDEV_NAME);
         return STATUS_BUFFER_OVERFLOW;
     }
 
     RtlCopyMemory(name->Name, vde->name.Buffer, vde->name.Length);
-
-    ExReleaseResourceLite(&pdo_list_lock);
 
     Irp->IoStatus.Information = offsetof(MOUNTDEV_NAME, Name[0]) + name->NameLength;
 

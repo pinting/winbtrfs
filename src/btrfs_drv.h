@@ -111,6 +111,7 @@
 #endif
 
 #define BTRFS_VOLUME_PREFIX L"\\Device\\Btrfs{"
+#define BTRFS_VOLUME_NAME_CHARS ((sizeof(BTRFS_VOLUME_PREFIX) / sizeof(WCHAR)) - 1 + 36 + 1) // ... UUID and closing brace
 
 #if defined(_MSC_VER) || defined(__clang__)
 #define try __try
@@ -880,7 +881,7 @@ struct pdo_device_extension;
 
 typedef struct _volume_device_extension {
     uint32_t type;
-    UNICODE_STRING name;
+    UNICODE_STRING name; // in name_buf: it can be read without a lock for as long as the device exists
     PDEVICE_OBJECT device;
     PDEVICE_OBJECT mounted_device;
     PDEVICE_OBJECT pdo;
@@ -892,6 +893,7 @@ typedef struct _volume_device_extension {
     bool device_deleted;
     bool detached;
     LONG open_count;
+    WCHAR name_buf[BTRFS_VOLUME_NAME_CHARS];
 } volume_device_extension;
 
 typedef struct pdo_device_extension {
