@@ -1938,6 +1938,70 @@ static NTSTATUS zero_data(device_extension* Vcb, fcb* fcb, uint64_t start, uint6
     return STATUS_SUCCESS;
 }
 
+// METHOD_NEITHER control codes get the caller's own pointers, which nobody has checked: they're only used in these two.
+static NTSTATUS copy_from_user(PIRP Irp, void* dest, const void* user, ULONG length) {
+    try {
+        if (Irp->RequestorMode != KernelMode)
+            ProbeForRead((void*)user, length, 1);
+
+        RtlCopyMemory(dest, user, length);
+    } except (EXCEPTION_EXECUTE_HANDLER) {
+        return GetExceptionCode();
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS copy_to_user(PIRP Irp, void* user, const void* src, ULONG length) {
+    try {
+        if (Irp->RequestorMode != KernelMode)
+            ProbeForWrite(user, length, 1);
+
+        RtlCopyMemory(user, src, length);
+    } except (EXCEPTION_EXECUTE_HANDLER) {
+        return GetExceptionCode();
+    }
+
+    return STATUS_SUCCESS;
+}
+
+// The part of the file's data that only the cache has goes to the disk, so that the extents tell all of it.
+static NTSTATUS flush_file_data(fcb* fcb) {
+    IO_STATUS_BLOCK iosb;
+
+    if (!fcb->nonpaged->segment_object.DataSectionObject)
+        return STATUS_SUCCESS;
+
+    iosb.Status = STATUS_SUCCESS;
+    CcFlushCache(&fcb->nonpaged->segment_object, NULL, 0, &iosb);
+
+    if (!NT_SUCCESS(iosb.Status))
+        ERR("CcFlushCache returned %08lx\n", iosb.Status);
+
+    return iosb.Status;
+}
+
+// The cache forgets [start, end) of the file, which has been flushed (its length can take more than 32 bits). It can't
+// if the file is mapped: the view would go on showing the old data.
+static NTSTATUS purge_file_data(fcb* fcb, uint64_t start, uint64_t end) {
+    if (!fcb->nonpaged->segment_object.DataSectionObject)
+        return STATUS_SUCCESS;
+
+    while (start < end) {
+        ULONG length = (ULONG)min(end - start, 0x40000000);
+        LARGE_INTEGER off;
+
+        off.QuadPart = start;
+
+        if (!CcPurgeCacheSection(&fcb->nonpaged->segment_object, &off, length, false))
+            return STATUS_USER_MAPPED_FILE;
+
+        start += length;
+    }
+
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS set_zero_data(device_extension* Vcb, PFILE_OBJECT FileObject, void* data, ULONG length, PIRP Irp) {
     FILE_ZERO_DATA_INFORMATION* fzdi = data;
     NTSTATUS Status;
@@ -1949,7 +2013,6 @@ static NTSTATUS set_zero_data(device_extension* Vcb, PFILE_OBJECT FileObject, vo
     struct btrfs_timespec now;
     uint64_t start, end;
     extent* ext;
-    IO_STATUS_BLOCK iosb;
 
     if (!data || length < sizeof(FILE_ZERO_DATA_INFORMATION))
         return STATUS_INVALID_PARAMETER;
@@ -1995,21 +2058,48 @@ static NTSTATUS set_zero_data(device_extension* Vcb, PFILE_OBJECT FileObject, vo
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
-    CcFlushCache(FileObject->SectionObjectPointer, NULL, 0, &iosb);
-
-    if (fcb->type != BTRFS_FT_REG_FILE) {
+    if (!fcb->ads && fcb->type != BTRFS_FT_REG_FILE) {
         WARN("FileObject did not point to a file\n");
         Status = STATUS_INVALID_PARAMETER;
         goto end;
     }
 
-    if (fcb->ads) {
-        ERR("FileObject is stream\n");
+    if (fzdi->FileOffset.QuadPart < 0) {
         Status = STATUS_INVALID_PARAMETER;
         goto end;
     }
 
-    if ((uint64_t)fzdi->FileOffset.QuadPart >= fcb->inode_item.size) {
+    if (fzdi->FileOffset.QuadPart >= fcb->Header.FileSize.QuadPart) {
+        Status = STATUS_SUCCESS;
+        goto end;
+    }
+
+    Status = flush_file_data(fcb);
+    if (!NT_SUCCESS(Status))
+        goto end;
+
+    // before anything's changed: if there's a mapped view, it's refused
+    Status = purge_file_data(fcb, fzdi->FileOffset.QuadPart, min(fzdi->BeyondFinalZero.QuadPart, fcb->Header.FileSize.QuadPart));
+    if (!NT_SUCCESS(Status))
+        goto end;
+
+    if (fcb->ads) {
+        start = fzdi->FileOffset.QuadPart;
+        end = min((uint64_t)fzdi->BeyondFinalZero.QuadPart, fcb->adsdata.Length);
+
+        if (start < end)
+            RtlZeroMemory(&fcb->adsdata.Buffer[start], (ULONG)(end - start));
+
+        mark_fcb_dirty(fcb);
+        mark_fileref_dirty(fileref);
+        note_write_time(fcb, ccb);
+
+        if (fileref->parent) {
+            mark_fcb_dirty(fileref->parent->fcb);
+            queue_notification_fcb(fileref->parent, FILE_NOTIFY_CHANGE_STREAM_WRITE, FILE_ACTION_MODIFIED_STREAM,
+                                   fileref->dc ? &fileref->dc->name : NULL);
+        }
+
         Status = STATUS_SUCCESS;
         goto end;
     }
@@ -2079,7 +2169,7 @@ static NTSTATUS set_zero_data(device_extension* Vcb, PFILE_OBJECT FileObject, vo
         }
     }
 
-    CcPurgeCacheSection(FileObject->SectionObjectPointer, &fzdi->FileOffset, (ULONG)(fzdi->BeyondFinalZero.QuadPart - fzdi->FileOffset.QuadPart), false);
+    purge_file_data(fcb, fzdi->FileOffset.QuadPart, min(fzdi->BeyondFinalZero.QuadPart, fcb->Header.FileSize.QuadPart));
 
     KeQuerySystemTime(&time);
     win_time_to_unix(time, &now);
@@ -3554,10 +3644,32 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
-    ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+    // Both exclusively, as flushing needs them so, and in an order that doesn't depend on which one is the source: two
+    // threads that clone between the same files would wait for each other.
+    if (fcb < sourcefcb)
+        ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
-    if (fcb != sourcefcb)
-        ExAcquireResourceSharedLite(sourcefcb->Header.Resource, true);
+    ExAcquireResourceExclusiveLite(sourcefcb->Header.Resource, true);
+
+    if (fcb > sourcefcb)
+        ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+    // The extents are what gets cloned, so the source's data has to be in them, not just in the cache; and the target's
+    // mustn't be written over the clone later.
+    Status = flush_file_data(sourcefcb);
+    if (!NT_SUCCESS(Status))
+        goto end;
+
+    if (fcb != sourcefcb) {
+        Status = flush_file_data(fcb);
+        if (!NT_SUCCESS(Status))
+            goto end;
+    }
+
+    Status = purge_file_data(fcb, ded->TargetFileOffset.QuadPart,
+                             (uint64_t)ded->TargetFileOffset.QuadPart + (uint64_t)ded->ByteCount.QuadPart);
+    if (!NT_SUCCESS(Status))
+        goto end;
 
     if (!FsRtlFastCheckLockForWrite(&fcb->lock, &ded->TargetFileOffset, &ded->ByteCount, 0, FileObject, PsGetCurrentProcess())) {
         Status = STATUS_FILE_LOCK_CONFLICT;
@@ -3792,6 +3904,11 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
 
                     InsertTailList(&newexts, &ext2->list_entry);
 
+                    if (ext->extent_data.disk_num_bytes == 0) { // a hole that's been written down
+                        le = le->Flink;
+                        continue;
+                    }
+
                     c = get_chunk_from_address(Vcb, ext->extent_data.disk_bytenr);
                     if (!c) {
                         ERR("get_chunk_from_address(%I64x) failed\n", ext->extent_data.disk_bytenr);
@@ -3893,8 +4010,7 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
 
     mark_fcb_dirty(fcb);
 
-    if (FileObject->SectionObjectPointer->DataSectionObject)
-        CcPurgeCacheSection(FileObject->SectionObjectPointer, &ded->TargetFileOffset, (ULONG)ded->ByteCount.QuadPart, false);
+    purge_file_data(fcb, ded->TargetFileOffset.QuadPart, (uint64_t)ded->TargetFileOffset.QuadPart + (uint64_t)ded->ByteCount.QuadPart);
 
     Status = STATUS_SUCCESS;
 
