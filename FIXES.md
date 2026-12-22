@@ -119,6 +119,8 @@ image after the test.
 | `3683ea08` | A file's write time was that of the cache's flush, up to seconds late, and replaced the time that a program had set in between (copies and unpacked archives lost their dates). | The times were set by the paging writes. The cached write sets them now; paging writes do so for mapped data only. | F37 |
 | `d84f7a67` | Overwriting a plain file as a hidden one was refused, FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE did nothing, callers could set the reparse point or directory attribute (such a file couldn't be opened any more), and a hard link over itself was refused. | See the commit. | WinBtrfs' own tests, F37 |
 | `22123c36` | `file:stream:$data` in lower case made a stream of that name, a stream's handle listed only that stream, and a stream could be renamed to the names that WinBtrfs keeps for itself. | The suffix was compared with its case, and the reserved names' lengths with their terminators. | WinBtrfs' own tests, F37 |
+| `914f4f3d` | With the disk nearly full, data that WriteFile had accepted was lost: FlushFileBuffers or the lazy writer got "disk full" for it. The same for files written through a mapping. | Preallocated extents took the space that cached data had been promised, and files made longer for a mapping had holes instead of space. | F38 |
+| `18effce1` | The free space shown was up to 30 seconds old, and included space that files can't have. | It was calculated from the superblock's bytes_used, which only commits update. | F38 |
 
 ## Known, not fixed
 
