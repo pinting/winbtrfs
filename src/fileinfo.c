@@ -3031,6 +3031,12 @@ static bool handle_is_cached(fcb* fcb) {
            (fFsRtlCurrentOplockH(fcb_oplock(fcb)) || FsRtlCurrentBatchOplock(fcb_oplock(fcb)));
 }
 
+// Whether somebody has the file open who didn't allow it to be deleted (FILE_SHARE_DELETE): POSIX semantics, too,
+// replace a file under those who did only.
+static bool delete_not_shared(file_ref* fileref) {
+    return fileref->open_count > 0 && fileref->fcb->share_access.SharedDelete < fileref->fcb->share_access.OpenCount;
+}
+
 static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OBJECT FileObject, PFILE_OBJECT tfo, bool ex,
                                        file_ref** busy) {
     FILE_RENAME_INFORMATION_EX* fri = Irp->AssociatedIrp.SystemBuffer;
@@ -3173,8 +3179,9 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
             } else if (fileref == oldfileref) {
                 Status = STATUS_ACCESS_DENIED;
                 goto end;
-            } else if (!(flags & FILE_RENAME_POSIX_SEMANTICS) && (oldfileref->open_count > 0 || has_open_children(oldfileref)) && !oldfileref->deleted) {
-                Status = STATUS_ACCESS_DENIED;
+            } else if ((flags & FILE_RENAME_POSIX_SEMANTICS ? delete_not_shared(oldfileref) :
+                        (oldfileref->open_count > 0 || has_open_children(oldfileref))) && !oldfileref->deleted) {
+                Status = flags & FILE_RENAME_POSIX_SEMANTICS ? STATUS_SHARING_VIOLATION : STATUS_ACCESS_DENIED;
 
                 if (oldfileref->open_count > 0 && handle_is_cached(oldfileref->fcb)) {
                     *busy = oldfileref; // with our reference
@@ -3829,8 +3836,9 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
             } else if (fileref == oldfileref) {
                 Status = STATUS_ACCESS_DENIED;
                 goto end;
-            } else if (!(flags & FILE_LINK_POSIX_SEMANTICS) && (oldfileref->open_count > 0 || has_open_children(oldfileref)) && !oldfileref->deleted) {
-                Status = STATUS_ACCESS_DENIED;
+            } else if ((flags & FILE_LINK_POSIX_SEMANTICS ? delete_not_shared(oldfileref) :
+                        (oldfileref->open_count > 0 || has_open_children(oldfileref))) && !oldfileref->deleted) {
+                Status = flags & FILE_LINK_POSIX_SEMANTICS ? STATUS_SHARING_VIOLATION : STATUS_ACCESS_DENIED;
 
                 if (oldfileref->open_count > 0 && handle_is_cached(oldfileref->fcb)) {
                     *busy = oldfileref; // with our reference
