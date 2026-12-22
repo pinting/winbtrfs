@@ -22,6 +22,9 @@
 #endif
 #include "crc32c.h"
 
+extern tFsRtlCurrentOplockH fFsRtlCurrentOplockH;
+extern tFsRtlOplockBreakH fFsRtlOplockBreakH;
+
 // not currently in mingw - introduced with Windows 10
 #ifndef _MSC_VER
 #define FileIdInformation (enum _FILE_INFORMATION_CLASS)59
@@ -3021,7 +3024,15 @@ fail:
     return Status;
 }
 
-static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OBJECT FileObject, PFILE_OBJECT tfo, bool ex) {
+// Whether somebody has fcb open only in case it's needed again (an oplock that caches the handle, as the SMB server
+// asks for on behalf of its clients): the handle is closed if they're asked for it.
+static bool handle_is_cached(fcb* fcb) {
+    return fFsRtlOplockBreakH && fFsRtlCurrentOplockH &&
+           (fFsRtlCurrentOplockH(fcb_oplock(fcb)) || FsRtlCurrentBatchOplock(fcb_oplock(fcb)));
+}
+
+static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OBJECT FileObject, PFILE_OBJECT tfo, bool ex,
+                                       file_ref** busy) {
     FILE_RENAME_INFORMATION_EX* fri = Irp->AssociatedIrp.SystemBuffer;
     fcb* fcb = FileObject->FsContext;
     ccb* ccb = FileObject->FsContext2;
@@ -3163,8 +3174,14 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
                 Status = STATUS_ACCESS_DENIED;
                 goto end;
             } else if (!(flags & FILE_RENAME_POSIX_SEMANTICS) && (oldfileref->open_count > 0 || has_open_children(oldfileref)) && !oldfileref->deleted) {
-                WARN("trying to overwrite open file\n");
                 Status = STATUS_ACCESS_DENIED;
+
+                if (oldfileref->open_count > 0 && handle_is_cached(oldfileref->fcb)) {
+                    *busy = oldfileref; // with our reference
+                    oldfileref = NULL;
+                } else
+                    WARN("trying to overwrite open file\n");
+
                 goto end;
             } else if (!(flags & FILE_RENAME_IGNORE_READONLY_ATTRIBUTE) && oldfileref->fcb->atts & FILE_ATTRIBUTE_READONLY) {
                 WARN("trying to overwrite readonly file\n");
@@ -3679,7 +3696,8 @@ static NTSTATUS set_position_information(PFILE_OBJECT FileObject, PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJECT FileObject, PFILE_OBJECT tfo, bool ex) {
+static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJECT FileObject, PFILE_OBJECT tfo, bool ex,
+                                     file_ref** busy) {
     FILE_LINK_INFORMATION_EX* fli = Irp->AssociatedIrp.SystemBuffer;
     fcb *fcb = FileObject->FsContext, *tfofcb, *parfcb;
     ccb* ccb = FileObject->FsContext2;
@@ -3812,8 +3830,14 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
                 Status = STATUS_ACCESS_DENIED;
                 goto end;
             } else if (!(flags & FILE_LINK_POSIX_SEMANTICS) && (oldfileref->open_count > 0 || has_open_children(oldfileref)) && !oldfileref->deleted) {
-                WARN("trying to overwrite open file\n");
                 Status = STATUS_ACCESS_DENIED;
+
+                if (oldfileref->open_count > 0 && handle_is_cached(oldfileref->fcb)) {
+                    *busy = oldfileref; // with our reference
+                    oldfileref = NULL;
+                } else
+                    WARN("trying to overwrite open file\n");
+
                 goto end;
             } else if (!(flags & FILE_LINK_IGNORE_READONLY_ATTRIBUTE) && oldfileref->fcb->atts & FILE_ATTRIBUTE_READONLY) {
                 WARN("trying to overwrite readonly file\n");
@@ -4216,6 +4240,38 @@ static NTSTATUS set_case_sensitive_information(PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
+// Renames and links, which may replace a file. If that one is open, but by somebody who only keeps the handle in case
+// it's needed again, they're asked to close it, with no lock held, and it's tried again.
+static NTSTATUS rename_or_link(device_extension* Vcb, PIRP Irp, bool link, bool ex) {
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    NTSTATUS Status;
+
+    for (unsigned int tries = 0; ; tries++) {
+        file_ref* busy = NULL;
+        NTSTATUS Status2;
+
+        if (link)
+            Status = set_link_information(Vcb, Irp, IrpSp->FileObject, IrpSp->Parameters.SetFile.FileObject, ex, &busy);
+        else
+            Status = set_rename_information(Vcb, Irp, IrpSp->FileObject, IrpSp->Parameters.SetFile.FileObject, ex, &busy);
+
+        if (!busy)
+            break;
+
+        if (FsRtlCurrentBatchOplock(fcb_oplock(busy->fcb)))
+            Status2 = FsRtlCheckOplock(fcb_oplock(busy->fcb), Irp, NULL, NULL, NULL);
+        else
+            Status2 = fFsRtlOplockBreakH(fcb_oplock(busy->fcb), Irp, 0, NULL, NULL, NULL);
+
+        free_fileref(busy);
+
+        if (!NT_SUCCESS(Status2) || tries == 3)
+            break;
+    }
+
+    return Status;
+}
+
 _Dispatch_type_(IRP_MJ_SET_INFORMATION)
 _Function_class_(DRIVER_DISPATCH)
 NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
@@ -4336,7 +4392,7 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
 
         case FileLinkInformation:
             TRACE("FileLinkInformation\n");
-            Status = set_link_information(Vcb, Irp, IrpSp->FileObject, IrpSp->Parameters.SetFile.FileObject, false);
+            Status = rename_or_link(Vcb, Irp, true, false);
             break;
 
         case FilePositionInformation:
@@ -4346,7 +4402,7 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
 
         case FileRenameInformation:
             TRACE("FileRenameInformation\n");
-            Status = set_rename_information(Vcb, Irp, IrpSp->FileObject, IrpSp->Parameters.SetFile.FileObject, false);
+            Status = rename_or_link(Vcb, Irp, false, false);
             break;
 
         case FileValidDataLengthInformation:
@@ -4385,12 +4441,12 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
 
         case FileRenameInformationEx:
             TRACE("FileRenameInformationEx\n");
-            Status = set_rename_information(Vcb, Irp, IrpSp->FileObject, IrpSp->Parameters.SetFile.FileObject, true);
+            Status = rename_or_link(Vcb, Irp, false, true);
             break;
 
         case FileLinkInformationEx:
             TRACE("FileLinkInformationEx\n");
-            Status = set_link_information(Vcb, Irp, IrpSp->FileObject, IrpSp->Parameters.SetFile.FileObject, true);
+            Status = rename_or_link(Vcb, Irp, true, true);
             break;
 
         case FileCaseSensitiveInformation:
