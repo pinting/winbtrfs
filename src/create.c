@@ -3734,7 +3734,8 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
         LARGE_INTEGER time;
         struct btrfs_timespec now;
 
-        if (!fileref->fcb->ads && (IrpSp->Parameters.Create.FileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != ((fileref->fcb->atts & (FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN))))
+        // whoever overwrites a hidden or system file has to say so; others can become hidden or system files
+        if (!fileref->fcb->ads && fileref->fcb->atts & ~IrpSp->Parameters.Create.FileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))
             return STATUS_ACCESS_DENIED;
 
         if (fileref->fcb->ads) {

@@ -254,7 +254,10 @@ static NTSTATUS set_basic_information(device_extension* Vcb, PIRP Irp, PFILE_OBJ
         LARGE_INTEGER time;
         struct btrfs_timespec now;
 
-        fbi->FileAttributes &= ~FILE_ATTRIBUTE_NORMAL;
+        // these say what the file is: they aren't the caller's to set. A plain file with the reparse point's couldn't be opened.
+        fbi->FileAttributes &= ~(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_SPARSE_FILE |
+                                 FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED);
+        fbi->FileAttributes |= fcb->atts & FILE_ATTRIBUTE_SPARSE_FILE;
 
         defda = get_file_attributes(Vcb, fcb->subvol, fcb->inode, fcb->type, fileref && fileref->dc && fileref->dc->name.Length >= sizeof(WCHAR) && fileref->dc->name.Buffer[0] == '.',
                                     true, Irp);
@@ -353,7 +356,7 @@ static NTSTATUS set_disposition_information(device_extension* Vcb, PIRP Irp, PFI
 
     TRACE("atts = %lx\n", atts);
 
-    if (atts & FILE_ATTRIBUTE_READONLY) {
+    if (atts & FILE_ATTRIBUTE_READONLY && !(ex && flags & FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE)) {
         TRACE("not allowing readonly file to be deleted\n");
         Status = STATUS_CANNOT_DELETE;
         goto end;
@@ -3833,8 +3836,13 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
             if (!(flags & FILE_LINK_REPLACE_IF_EXISTS)) {
                 Status = STATUS_OBJECT_NAME_COLLISION;
                 goto end;
-            } else if (fileref == oldfileref) {
-                Status = STATUS_ACCESS_DENIED;
+            } else if (fileref == oldfileref) { // it's there already
+                if (related) {
+                    free_fileref(related);
+                    related = NULL;
+                }
+
+                Status = STATUS_SUCCESS;
                 goto end;
             } else if ((flags & FILE_LINK_POSIX_SEMANTICS ? delete_not_shared(oldfileref) :
                         (oldfileref->open_count > 0 || has_open_children(oldfileref))) && !oldfileref->deleted) {
