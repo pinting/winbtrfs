@@ -533,7 +533,7 @@ static NTSTATUS duplicate_fcb(fcb* oldfcb, fcb** pfcb) {
                 else
                     len = (ULONG)ext->extent_data.disk_num_bytes;
 
-                len = (len * sizeof(uint32_t)) >> Vcb->sector_shift;
+                len = (len * Vcb->csum_size) >> Vcb->sector_shift;
 
                 ext2->csum = ExAllocatePoolWithTag(PagedPool, len, ALLOC_TAG);
                 if (!ext2->csum) {
