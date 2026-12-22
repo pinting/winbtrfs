@@ -2671,7 +2671,7 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
     PFILE_OBJECT FileObject = IrpSp->FileObject;
     device_extension* Vcb = DeviceObject->DeviceExtension;
     fcb* fcb = FileObject->FsContext;
-    bool top_level;
+    bool top_level, handle_closed = false;
 
     FsRtlEnterFileSystem();
 
@@ -2704,7 +2704,7 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
         goto exit;
     }
 
-    FsRtlCheckOplock(fcb_oplock(fcb), Irp, NULL, NULL, NULL);
+    handle_closed = true;
 
     // We have to use the pointer to Vcb stored in the fcb, as we can receive cleanup
     // messages belonging to other devices.
@@ -2873,6 +2873,18 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
     Status = STATUS_SUCCESS;
 
 exit:
+    // The handle's oplock ends, or this is its answer to a break. Whoever waits for that goes on at once (an open even
+    // within this call), and must find the handle gone: so it's after the share access and open_count, with no lock held.
+    if (handle_closed) {
+        FsRtlCheckOplock(fcb_oplock(fcb), Irp, NULL, NULL, NULL);
+
+        if (fcb->type == BTRFS_FT_REG_FILE && fcb->Header.IsFastIoPossible == FastIoIsNotPossible) {
+            ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+            fcb->Header.IsFastIoPossible = fast_io_possible(fcb);
+            ExReleaseResourceLite(fcb->Header.Resource);
+        }
+    }
+
     TRACE("returning %08lx\n", Status);
 
     Irp->IoStatus.Status = Status;
