@@ -14,6 +14,9 @@ image after the test.
 | Commit | What went wrong | Cause | Found by |
 |---|---|---|---|
 | `2a4f8fd8` | A standard user could read a file in a directory that `icacls /inheritance:r /grant Administrators:... SYSTEM:...` had closed to everyone else. | The root's DACL had no SE_DACL_AUTO_INHERITED, and new files got their SDs without SEF_DACL_AUTO_INHERIT. Windows then can't tell inherited ACEs from explicit ones, and protecting the directory's DACL kept the inherited ones (Users: read) as explicit. | F8 (file security as a standard user) |
+| `ec8e6bd3` | Any program could make the kernel write to an address of its choosing, or crash it, with FSCTL_QUERY_ALLOCATED_RANGES or FSCTL_GET_RETRIEVAL_POINTERS. | METHOD_NEITHER hands the driver the caller's own pointers, which weren't checked. They go through probed copies now. Buffered codes (object IDs, xattrs, the volume's stable GUID) wrote to Irp->UserBuffer in place of the system buffer. | Code review, F37 |
+| `6e049ec6` | Who had no right to delete a file could replace it, by a rename or a hard link over it. Backup programs with their privileges were refused files whose ACL left them out. | These requests arrive with the kernel's mode, with which every access check passes: UserMode is asked for now. FILE_DELETE_CHILD on the folder counts, as in NTFS, and so do the privileges that the I/O manager has granted at an open. | F37 |
+| `1347c63f` | A file made with an ACL of its own, as programs do for private files, got the folder's inheritable entries too: others could read it. | SEF_DACL_AUTO_INHERIT was given to SeAssignSecurityEx whether or not the caller had given a DACL. | F37 |
 
 ## Data loss and corruption
 
@@ -42,6 +45,9 @@ image after the test.
 | `b9154201` | A file or directory creation that failed late (the name taken by a racing create, or out of memory) left an inode on disk with no directory entry. btrfs check: "link count wrong". | file_create2 cleared the new inode's deleted flag before the last checks; their failure paths dropped the directory entry, but the inode stayed queued for writing. | F21 under Driver Verifier |
 | `c7819518` | A commit could write trees built on a walk cut short: when a tree block couldn't be read (for want of memory, or damaged), the walk ended there as if at the tree's end, and the free space tree, for one, kept stale entries under a wrong count. | find_next_item and find_prev_item answer false both at a tree's end and on a failed read. | Code review (F17 investigation) |
 | `eca7d286` | A database written to for a while (SQLite: some thousands of commits, on a local disk or through a shared folder) got an I/O error, and the volume took no more writes until it was mounted again. What had been committed was intact. | rationalize_extents joins neighbouring extents. If the second one's pages came first in the file, the joined extent was on the list of changed extents before the first one, which starts at the same address; the commit found that one's item there, with another length, and gave up. | F34, F36 (random page writes with flushes) |
+| `88da8883` | CopyFile of a file that had just been written gave a copy with its old contents, without an error. Zeroing a range over 4 GB, or of a mapped file, left the old data to be read. | Cloning looked at the extents on the disk, not at the cache; both files are flushed first now. The cache was purged with a length cut to 32 bits, and before the flush. | F37 |
+| `ec8e6bd3` | FSCTL_QUERY_ALLOCATED_RANGES left out what was still in the cache, so a sparse copy of a new file lacked it. | The file is flushed first now, and the answer is cut to the range asked for. | Code review, F37 |
+| `986c031e` | A file that a program had open without sharing its deletion could be replaced under it with POSIX semantics (MoveFileEx uses them). | Only open_count without the POSIX flag was looked at. It's a sharing violation now, as in NTFS. | F37 |
 
 ## Crashes and hangs
 
@@ -110,6 +116,9 @@ image after the test.
 | `3b3991dc` | When such a holder closed its handle as asked, the other program could get "access denied" or a sharing violation all the same, rarely. | drv_cleanup ended the oplock before it took back the share access and open_count. | F34 |
 | `35b79fb8` | Oplocks differed from NTFS: opens with FILE_COMPLETE_IF_OPLOCKED weren't told of a break, FILE_OPEN_REQUIRING_OPLOCK and FILE_RESERVE_OPFILTER did nothing, filter oplocks survived opens for writing, byte-range locks left others' read caches valid, and directories had oplocks that nothing broke, so a cached listing could stay out of date. | See the commit. Directories have no oplocks now, as before Windows 8. | F35 (WinBtrfs' own oplock tests, compared with NTFS) |
 | `76210ed9` | Every rename leaked a little paged pool. | The buffer with the new name in UTF-8 was never freed. | Code review |
+| `3683ea08` | A file's write time was that of the cache's flush, up to seconds late, and replaced the time that a program had set in between (copies and unpacked archives lost their dates). | The times were set by the paging writes. The cached write sets them now; paging writes do so for mapped data only. | F37 |
+| `d84f7a67` | Overwriting a plain file as a hidden one was refused, FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE did nothing, callers could set the reparse point or directory attribute (such a file couldn't be opened any more), and a hard link over itself was refused. | See the commit. | WinBtrfs' own tests, F37 |
+| `22123c36` | `file:stream:$data` in lower case made a stream of that name, a stream's handle listed only that stream, and a stream could be renamed to the names that WinBtrfs keeps for itself. | The suffix was compared with its case, and the reserved names' lengths with their terminators. | WinBtrfs' own tests, F37 |
 
 ## Known, not fixed
 
