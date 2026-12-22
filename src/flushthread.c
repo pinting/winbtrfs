@@ -2941,19 +2941,29 @@ static NTSTATUS update_chunk_usage(device_extension* Vcb, PIRP Irp) {
             }
         }
 
-        le2 = c->changed_extents.Flink;
-        while (le2 != &c->changed_extents) {
-            LIST_ENTRY* le3 = le2->Flink;
-            changed_extent* ce = CONTAINING_RECORD(le2, changed_extent, list_entry);
+        // First the extents that nothing refers to any more: a new one can start where one of them did, with another
+        // length (rationalize_extents joins neighbours), and there can only be one extent item at an address. They're
+        // not on the list in that order.
+        for (unsigned int pass = 0; pass < 2; pass++) {
+            le2 = c->changed_extents.Flink;
+            while (le2 != &c->changed_extents) {
+                LIST_ENTRY* le3 = le2->Flink;
+                changed_extent* ce = CONTAINING_RECORD(le2, changed_extent, list_entry);
 
-            Status = flush_changed_extent(Vcb, c, ce, Irp);
-            if (!NT_SUCCESS(Status)) {
-                ERR("flush_changed_extent returned %08lx\n", Status);
-                release_chunk_lock(c, Vcb);
-                goto end;
+                if (pass == 0 && ce->count > 0) {
+                    le2 = le3;
+                    continue;
+                }
+
+                Status = flush_changed_extent(Vcb, c, ce, Irp);
+                if (!NT_SUCCESS(Status)) {
+                    ERR("flush_changed_extent returned %08lx\n", Status);
+                    release_chunk_lock(c, Vcb);
+                    goto end;
+                }
+
+                le2 = le3;
             }
-
-            le2 = le3;
         }
 
         // This is usually done by update_chunks, but we have to check again in case any new chunks
