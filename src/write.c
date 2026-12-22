@@ -472,6 +472,7 @@ void note_unreserved_write(device_extension* Vcb, bool failed) {
 void note_commit(device_extension* Vcb) {
     Vcb->data_free_at_commit = data_space_available(Vcb);
     InterlockedExchange64(&Vcb->data_since_commit, 0);
+    InterlockedExchange64(&Vcb->data_to_free, 0);
     InterlockedExchange(&Vcb->unreserved_since_commit, 0);
     InterlockedExchange(&Vcb->commit_wanted, 0);
 }
@@ -490,6 +491,25 @@ static void commit_for_space(device_extension* Vcb, PIRP Irp) {
     }
 
     ExReleaseResourceLite(&Vcb->tree_lock);
+}
+
+/* How much more data can be written, for programs that ask: what's free or will be with the next commit (which a
+ * writer who finds the disk full waits for), less what's been promised to cached data. */
+uint64_t data_space_to_use(device_extension* Vcb) {
+    uint64_t avail;
+    LONG64 to_free = Vcb->data_to_free;
+
+    // (not to wait for a commit, which holds the lock)
+    if (ExAcquireResourceSharedLite(&Vcb->chunk_lock, false)) {
+        avail = data_space_available(Vcb);
+        ExReleaseResourceLite(&Vcb->chunk_lock);
+    } else
+        avail = Vcb->data_avail;
+
+    if (to_free > 0)
+        avail += to_free;
+
+    return avail > Vcb->data_reserved ? avail - Vcb->data_reserved : 0;
 }
 
 /* A request found the disk full: commits, if this thread may do that, as what's been deleted since the last commit

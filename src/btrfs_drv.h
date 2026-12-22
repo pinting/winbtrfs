@@ -844,6 +844,7 @@ typedef struct _device_extension {
     LIST_ENTRY list_entry;
     FILESYSTEM_STATISTICS stats; // counters for FSCTL_FILESYSTEM_GET_STATISTICS, updated with interlocked adds
     LONG64 data_since_commit; // data allocated since the last commit, see note_data_allocation
+    LONG64 data_to_free; // what the next commit frees, see note_extent_count
     uint64_t data_free_at_commit; // what data could use when the last commit ended
     LONG unreserved_since_commit; // a paging write has written data no reservation covered (a mapped view's)
     LONG commit_wanted;
@@ -1377,6 +1378,7 @@ void make_room_for_mapping(fcb* fcb) __attribute__((nonnull(1)));
 NTSTATUS alloc_grown_part(fcb* fcb, PIRP Irp) __attribute__((nonnull(1)));
 void note_data_allocation(device_extension* Vcb, uint64_t length) __attribute__((nonnull(1)));
 void note_commit(device_extension* Vcb) __attribute__((nonnull(1)));
+uint64_t data_space_to_use(device_extension* Vcb) __attribute__((nonnull(1)));
 void note_unreserved_write(device_extension* Vcb, bool failed) __attribute__((nonnull(1)));
 void release_data_space(fcb* fcb, uint64_t start, uint64_t end) __attribute__((nonnull(1)));
 NTSTATUS extend_file(fcb* fcb, file_ref* fileref, uint64_t end, bool prealloc, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,6)));

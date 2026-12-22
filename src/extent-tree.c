@@ -2979,6 +2979,14 @@ changed_extent* get_changed_extent_item(chunk* c, uint64_t address, uint64_t siz
     return ce;
 }
 
+// Keeps count of the space that the next commit frees, as it is no file's any more.
+static void note_extent_count(device_extension* Vcb, uint64_t size, uint64_t before, uint64_t after) {
+    if (before != 0 && after == 0)
+        InterlockedExchangeAdd64(&Vcb->data_to_free, (LONG64)size);
+    else if (before == 0 && after != 0)
+        InterlockedExchangeAdd64(&Vcb->data_to_free, -(LONG64)size);
+}
+
 NTSTATUS update_changed_extent_ref(device_extension* Vcb, chunk* c, uint64_t address,
                                    uint64_t size, uint64_t root, uint64_t objid,
                                    uint64_t offset, int32_t count, bool no_csum,
@@ -3070,6 +3078,7 @@ NTSTATUS update_changed_extent_ref(device_extension* Vcb, chunk* c, uint64_t add
         cer = CONTAINING_RECORD(le, changed_extent_ref, list_entry);
 
         if (cer->type == BTRFS_EXTENT_DATA_REF_KEY && cer->edr.root == root && cer->edr.objectid == objid && cer->edr.offset == offset) {
+            note_extent_count(Vcb, size, ce->count, ce->count + count);
             ce->count += count;
             cer->edr.count += count;
             Status = STATUS_SUCCESS;
@@ -3130,6 +3139,7 @@ NTSTATUS update_changed_extent_ref(device_extension* Vcb, chunk* c, uint64_t add
 
     InsertTailList(&ce->refs, &cer->list_entry);
 
+    note_extent_count(Vcb, size, ce->count, ce->count + count);
     ce->count += count;
 
     if (superseded)

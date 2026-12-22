@@ -655,8 +655,10 @@ end:
     return Status;
 }
 
-static void calculate_total_space(_In_ device_extension* Vcb, _Out_ uint64_t* totalsize, _Out_ uint64_t* freespace) {
+// usable is what of the free space files can have: the rest is kept for the metadata
+static void calculate_total_space(_In_ device_extension* Vcb, _Out_ uint64_t* totalsize, _Out_ uint64_t* freespace, _Out_ uint64_t* usable) {
     uint64_t nfactor, dfactor, sectors_used;
+    LONG64 used;
 
     if (Vcb->data_flags & BTRFS_BLOCK_GROUP_DUP || Vcb->data_flags & BTRFS_BLOCK_GROUP_RAID1 || Vcb->data_flags & BTRFS_BLOCK_GROUP_RAID10) {
         nfactor = 1;
@@ -678,10 +680,13 @@ static void calculate_total_space(_In_ device_extension* Vcb, _Out_ uint64_t* to
         dfactor = 1;
     }
 
-    sectors_used = Vcb->superblock.bytes_used >> Vcb->sector_shift;
+    // bytes_used is as of the last commit
+    used = (LONG64)(Vcb->superblock.bytes_used + Vcb->data_reserved) + Vcb->data_since_commit - Vcb->data_to_free;
+    sectors_used = used > 0 ? (uint64_t)used >> Vcb->sector_shift : 0;
 
     *totalsize = (Vcb->superblock.total_bytes >> Vcb->sector_shift) * nfactor / dfactor;
     *freespace = sectors_used > *totalsize ? 0 : (*totalsize - sectors_used);
+    *usable = min(*freespace, data_space_to_use(Vcb) >> Vcb->sector_shift);
 }
 
 // simplified version of FsRtlAreNamesEqual, which can be a bottleneck!
@@ -1133,8 +1138,8 @@ static NTSTATUS __stdcall drv_query_volume_information(_In_ PDEVICE_OBJECT Devic
 
             TRACE("FileFsFullSizeInformation\n");
 
-            calculate_total_space(Vcb, (uint64_t*)&ffsi->TotalAllocationUnits.QuadPart, (uint64_t*)&ffsi->ActualAvailableAllocationUnits.QuadPart);
-            ffsi->CallerAvailableAllocationUnits.QuadPart = ffsi->ActualAvailableAllocationUnits.QuadPart;
+            calculate_total_space(Vcb, (uint64_t*)&ffsi->TotalAllocationUnits.QuadPart, (uint64_t*)&ffsi->ActualAvailableAllocationUnits.QuadPart,
+                                  (uint64_t*)&ffsi->CallerAvailableAllocationUnits.QuadPart);
             ffsi->SectorsPerAllocationUnit = Vcb->superblock.sectorsize / 512;
             ffsi->BytesPerSector = 512;
 
@@ -1162,10 +1167,11 @@ static NTSTATUS __stdcall drv_query_volume_information(_In_ PDEVICE_OBJECT Devic
         case FileFsSizeInformation:
         {
             FILE_FS_SIZE_INFORMATION* ffsi = Irp->AssociatedIrp.SystemBuffer;
+            uint64_t freespace;
 
             TRACE("FileFsSizeInformation\n");
 
-            calculate_total_space(Vcb, (uint64_t*)&ffsi->TotalAllocationUnits.QuadPart, (uint64_t*)&ffsi->AvailableAllocationUnits.QuadPart);
+            calculate_total_space(Vcb, (uint64_t*)&ffsi->TotalAllocationUnits.QuadPart, &freespace, (uint64_t*)&ffsi->AvailableAllocationUnits.QuadPart);
             ffsi->SectorsPerAllocationUnit = Vcb->superblock.sectorsize / 512;
             ffsi->BytesPerSector = 512;
 
