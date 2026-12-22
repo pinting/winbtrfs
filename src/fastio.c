@@ -337,7 +337,10 @@ static NTSTATUS __stdcall fast_io_acquire_for_ccflush(PFILE_OBJECT FileObject, P
     ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
-    IoSetTopLevelIrp((PIRP)FSRTL_CACHE_TOP_LEVEL_IRP);
+    // The flush may be part of a request of ours (CcCopyWrite through a write-through handle): that one stays
+    // the top level. It would find nothing there afterwards, and take itself for a nested request.
+    if (!IoGetTopLevelIrp())
+        IoSetTopLevelIrp((PIRP)FSRTL_CACHE_TOP_LEVEL_IRP);
 
     return STATUS_SUCCESS;
 }
