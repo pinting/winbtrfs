@@ -3029,7 +3029,7 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
     WCHAR* fn;
     ULONG fnlen, utf8len;
     UNICODE_STRING fnus;
-    ANSI_STRING utf8;
+    ANSI_STRING utf8 = { 0 };
     NTSTATUS Status;
     LIST_ENTRY rollback;
     SECURITY_SUBJECT_CONTEXT subjcont;
@@ -3273,6 +3273,9 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
         Status = move_across_directories(fileref, ccb, related, &utf8, &fnus, Irp);
 
 end:
+    if (utf8.Buffer)
+        ExFreePool(utf8.Buffer);
+
     if (oldfileref)
         free_fileref(oldfileref);
 
@@ -3684,7 +3687,7 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
     WCHAR* fn;
     ULONG fnlen, utf8len;
     UNICODE_STRING fnus;
-    ANSI_STRING utf8;
+    ANSI_STRING utf8 = { 0 };
     NTSTATUS Status;
     LARGE_INTEGER time;
     struct btrfs_timespec now;
@@ -4006,7 +4009,6 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
     }
 
     RtlCopyMemory(hl->utf8.Buffer, utf8.Buffer, utf8.Length);
-    ExFreePool(utf8.Buffer);
 
     InsertTailList(&fcb->hardlinks, &hl->list_entry);
 
@@ -4045,6 +4047,9 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
     Status = STATUS_SUCCESS;
 
 end:
+    if (utf8.Buffer)
+        ExFreePool(utf8.Buffer);
+
     if (oldfileref)
         free_fileref(oldfileref);
 
