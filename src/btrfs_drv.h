@@ -1067,6 +1067,8 @@ void __stdcall do_xor_avx2(uint8_t* buf1, uint8_t* buf2, uint32_t len);
 _Ret_maybenull_
 device* find_device_from_uuid(_In_ device_extension* Vcb, _In_ uint8_t* uuid);
 
+NTSTATUS commit_for_flush(device_extension* Vcb, bool whole_volume, PIRP Irp);
+
 _Success_(return)
 bool get_file_attributes_from_xattr(_In_reads_bytes_(len) char* val, _In_ uint16_t len, _Out_ ULONG* atts);
 

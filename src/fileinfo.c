@@ -4412,6 +4412,13 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
             WARN("unknown FileInformationClass %u\n", IrpSp->Parameters.SetFile.FileInformationClass);
     }
 
+    // A write-through handle (MOVEFILE_WRITE_THROUGH, say): the change is on the disk when the call returns.
+    // The lazy writer's requests (AdvanceOnly) come with its own locks held.
+    if (NT_SUCCESS(Status) && IrpSp->FileObject->Flags & FO_WRITE_THROUGH && top_level && !(Irp->Flags & IRP_PAGING_IO) &&
+        IrpSp->Parameters.SetFile.FileInformationClass != FilePositionInformation &&
+        !(IrpSp->Parameters.SetFile.FileInformationClass == FileEndOfFileInformation && IrpSp->Parameters.SetFile.AdvanceOnly))
+        Status = commit_for_flush(Vcb, false, Irp);
+
 end:
     Irp->IoStatus.Status = Status;
 

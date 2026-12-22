@@ -5214,6 +5214,10 @@ NTSTATUS __stdcall drv_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
 
         ExAcquireResourceSharedLite(&Vcb->fileref_lock, true);
 
+        // Windows leaves this to the file system; the cache manager and fast I/O go by it
+        if (IrpSp->Parameters.Create.Options & FILE_WRITE_THROUGH)
+            IrpSp->FileObject->Flags |= FO_WRITE_THROUGH;
+
         Status = open_file(DeviceObject, Vcb, Irp, &rollback, &opctx);
 
         if (!NT_SUCCESS(Status))
@@ -5225,6 +5229,11 @@ NTSTATUS __stdcall drv_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
 
         if (!skip_lock)
             ExReleaseResourceLite(&Vcb->tree_lock);
+
+        // a new or emptied file's write-through handle: that is on the disk already when the call returns
+        if (Status == STATUS_SUCCESS && !skip_lock && top_level && IrpSp->Parameters.Create.Options & FILE_WRITE_THROUGH &&
+            !(IrpSp->Flags & SL_OPEN_TARGET_DIRECTORY) && Irp->IoStatus.Information != FILE_OPENED)
+            commit_for_flush(Vcb, false, Irp);
     }
 
 exit:

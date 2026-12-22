@@ -553,7 +553,7 @@ end:
 
 /* Writes out the current transaction, so that what's been flushed is still there after a power
  * cut - the data on its own is of no use if the metadata doesn't refer to it yet. */
-static NTSTATUS commit_for_flush(device_extension* Vcb, bool whole_volume, PIRP Irp) {
+NTSTATUS commit_for_flush(device_extension* Vcb, bool whole_volume, PIRP Irp) {
     NTSTATUS Status = STATUS_SUCCESS;
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
@@ -2859,6 +2859,10 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
            sure we're not holding tree_lock if it does. */
         if (uninitialize_cache_map)
             CcUninitializeCacheMap(FileObject, NULL, NULL);
+
+        // a file deleted through a write-through handle is gone from the disk when CloseHandle returns
+        if (fileref && fileref->delete_on_close && FileObject->Flags & FO_WRITE_THROUGH && top_level)
+            commit_for_flush(fcb->Vcb, false, Irp);
 
         if (fcb->Vcb->quick_removal && fcb->Vcb->need_write && !fcb->Vcb->readonly && !fcb->Vcb->removing)
             commit_soon(fcb->Vcb);

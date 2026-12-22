@@ -5688,6 +5688,7 @@ exit:
 }
 
 NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_write) {
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS Status = write_file_once(Vcb, Irp, wait, deferred_write);
 
     // The cache and memory managers can raise STATUS_CANT_WAIT out of a copy that was allowed to
@@ -5709,6 +5710,11 @@ NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_wr
             Status = write_file_once(Vcb, Irp, wait, deferred_write);
         } while (Status == STATUS_CANT_WAIT && tries < 50);
     }
+
+    // FILE_FLAG_WRITE_THROUGH: what the call wrote is on the disk when it returns, and can be found there
+    if (NT_SUCCESS(Status) && Status != STATUS_PENDING && IrpSp->FileObject->Flags & FO_WRITE_THROUGH &&
+        !(Irp->Flags & IRP_PAGING_IO) && IoGetTopLevelIrp() == Irp)
+        Status = commit_for_flush(Vcb, false, Irp);
 
     return Status;
 }
@@ -5795,6 +5801,9 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
 
             Irp->MdlAddress = NULL;
             Status = STATUS_SUCCESS;
+
+            if (FileObject->Flags & FO_WRITE_THROUGH && top_level)
+                Status = commit_for_flush(Vcb, false, Irp);
         } else {
             if (!(Irp->Flags & IRP_PAGING_IO))
                 FsRtlCheckOplock(fcb_oplock(fcb), Irp, NULL, NULL, NULL);
