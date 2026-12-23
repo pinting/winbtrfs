@@ -3103,6 +3103,12 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
     ExAcquireResourceExclusiveLite(&Vcb->fileref_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
+    // deleted with POSIX semantics, while this handle was open: it has no name to change
+    if (!fileref || fileref->deleted || (fcb->ads && fileref->parent && fileref->parent->deleted)) {
+        Status = STATUS_ACCESS_DENIED;
+        goto end;
+    }
+
     if (fcb->inode == BTRFS_FIRST_FREE_OBJECTID && fcb->subvol->id == BTRFS_FS_TREE_OBJECTID) {
         WARN("not allowing \\$Root to be renamed\n");
         Status = STATUS_ACCESS_DENIED;
@@ -3813,6 +3819,12 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
     if (fcb->ads) {
         WARN("tried to create hard link on stream\n");
         Status = STATUS_INVALID_PARAMETER;
+        goto end;
+    }
+
+    // Deleted while this handle was open; a file that has other names can get another one.
+    if (!fileref || (fileref->deleted && (fcb->inode_item.nlink == 0 || IsListEmpty(&fcb->hardlinks)))) {
+        Status = STATUS_ACCESS_DENIED;
         goto end;
     }
 
@@ -4998,7 +5010,10 @@ static NTSTATUS fill_in_hard_link_information(FILE_LINKS_INFORMATION* fli, file_
 
         if (fcb == fcb->Vcb->root_fileref->fcb)
             namelen = sizeof(WCHAR);
-        else
+        else if (!fileref->dc) { // deleted
+            Status = STATUS_INVALID_PARAMETER;
+            goto end;
+        } else
             namelen = fileref->dc->name.Length;
 
         bytes_needed += sizeof(FILE_LINK_ENTRY_INFORMATION) - sizeof(WCHAR) + namelen;
@@ -5164,7 +5179,10 @@ static NTSTATUS fill_in_hard_link_full_id_information(FILE_LINKS_FULL_ID_INFORMA
 
         if (fcb == fcb->Vcb->root_fileref->fcb)
             namelen = sizeof(WCHAR);
-        else
+        else if (!fileref->dc) { // deleted
+            Status = STATUS_INVALID_PARAMETER;
+            goto end;
+        } else
             namelen = fileref->dc->name.Length;
 
         bytes_needed += offsetof(FILE_LINK_ENTRY_FULL_ID_INFORMATION, FileName[0]) + namelen;
@@ -5195,6 +5213,11 @@ static NTSTATUS fill_in_hard_link_full_id_information(FILE_LINKS_FULL_ID_INFORMA
         }
     } else {
         if (IsListEmpty(&fcb->hardlinks)) {
+            if (!fileref->dc) { // deleted
+                Status = STATUS_INVALID_PARAMETER;
+                goto end;
+            }
+
             bytes_needed += offsetof(FILE_LINK_ENTRY_FULL_ID_INFORMATION, FileName[0]) + fileref->dc->name.Length;
 
             if (bytes_needed > *length)
@@ -5298,6 +5321,7 @@ static NTSTATUS fill_in_hard_link_full_id_information(FILE_LINKS_FULL_ID_INFORMA
 
     Status = overflow ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
 
+end:
     ExReleaseResourceLite(fcb->Header.Resource);
     ExReleaseResourceLite(&fcb->Vcb->fileref_lock);
 
