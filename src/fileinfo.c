@@ -1049,6 +1049,8 @@ static NTSTATUS move_across_subvols(file_ref* fileref, ccb* ccb, file_ref* destd
                     me->fileref->fcb->reparse_xattr_changed = !!me->fileref->fcb->reparse_xattr.Buffer;
                     me->fileref->fcb->ea_changed = !!me->fileref->fcb->ea_xattr.Buffer;
                     me->fileref->fcb->xattrs_changed = !IsListEmpty(&me->fileref->fcb->xattrs);
+                    me->fileref->fcb->prop_compression_changed = me->fileref->fcb->prop_compression != PropCompression_None;
+                    me->fileref->fcb->case_sensitive_set = false; // the new inode has none yet
                     me->fileref->fcb->inode_item_changed = true;
 
                     le2 = me->fileref->fcb->xattrs.Flink;
@@ -1196,6 +1198,8 @@ static NTSTATUS move_across_subvols(file_ref* fileref, ccb* ccb, file_ref* destd
         InterlockedIncrement(&me->dummyfileref->fcb->refcount);
 
         me->dummyfileref->oldutf8 = me->fileref->oldutf8;
+        me->fileref->oldutf8.Buffer = NULL;
+        me->fileref->oldutf8.Length = me->fileref->oldutf8.MaximumLength = 0;
         me->dummyfileref->oldindex = me->fileref->dc->index;
 
         if (le == move_list.Flink && (me->fileref->dc->utf8.Length != utf8->Length || RtlCompareMemory(me->fileref->dc->utf8.Buffer, utf8->Buffer, utf8->Length) != utf8->Length))
@@ -1227,7 +1231,7 @@ static NTSTATUS move_across_subvols(file_ref* fileref, ccb* ccb, file_ref* destd
         InsertTailList(&me->dummyfileref->parent->children, &me->dummyfileref->list_entry);
         ExReleaseResourceLite(&me->dummyfileref->parent->fcb->nonpaged->dir_children_lock);
 
-        if (me->dummyfileref->fcb->type == BTRFS_FT_DIR)
+        if (me->dummyfileref->fcb->type == BTRFS_FT_DIR && me->dummyfileref->fcb != me->fileref->fcb)
             me->dummyfileref->fcb->fileref = me->dummyfileref;
 
         if (!me->parent) {
