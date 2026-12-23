@@ -2223,6 +2223,26 @@ void free_chunk(_In_ _Post_ptr_invalid_ chunk* c) {
     ExFreePool(c);
 }
 
+/* Not with tree_lock held: both need it to come to an end. finished is set even if there has never been one, and is the
+ * last thing the threads touch of Vcb. */
+void stop_balance_and_scrub(device_extension* Vcb) {
+    if (Vcb->balance.thread) {
+        Vcb->balance.paused = false;
+        Vcb->balance.stopping = true;
+        KeSetEvent(&Vcb->balance.event, 0, false);
+    }
+
+    KeWaitForSingleObject(&Vcb->balance.finished, Executive, KernelMode, false, NULL);
+
+    if (Vcb->scrub.thread) {
+        Vcb->scrub.paused = false;
+        Vcb->scrub.stopping = true;
+        KeSetEvent(&Vcb->scrub.event, 0, false);
+    }
+
+    KeWaitForSingleObject(&Vcb->scrub.finished, Executive, KernelMode, false, NULL);
+}
+
 void uninit(_In_ device_extension* Vcb) {
     uint64_t i;
     PDEVICE_OBJECT mounted_on;
@@ -2249,19 +2269,7 @@ void uninit(_In_ device_extension* Vcb) {
     if (Vcb->list_entry.Flink)
         RemoveEntryList(&Vcb->list_entry);
 
-    if (Vcb->balance.thread) {
-        Vcb->balance.paused = false;
-        Vcb->balance.stopping = true;
-        KeSetEvent(&Vcb->balance.event, 0, false);
-        KeWaitForSingleObject(&Vcb->balance.finished, Executive, KernelMode, false, NULL);
-    }
-
-    if (Vcb->scrub.thread) {
-        Vcb->scrub.paused = false;
-        Vcb->scrub.stopping = true;
-        KeSetEvent(&Vcb->scrub.event, 0, false);
-        KeWaitForSingleObject(&Vcb->scrub.finished, Executive, KernelMode, false, NULL);
-    }
+    stop_balance_and_scrub(Vcb);
 
     if (Vcb->running_sends != 0) {
         bool send_cancelled = false;
@@ -5017,6 +5025,8 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     ExInitializeResourceLite(&Vcb->dirty_filerefs_lock);
     ExInitializeResourceLite(&Vcb->dirty_subvols_lock);
     ExInitializeResourceLite(&Vcb->scrub.stats_lock);
+    KeInitializeEvent(&Vcb->balance.finished, NotificationEvent, true); // (none is running)
+    KeInitializeEvent(&Vcb->scrub.finished, NotificationEvent, true);
 
     ExInitializeResourceLite(&Vcb->load_lock);
     ExAcquireResourceExclusiveLite(&Vcb->load_lock, true);

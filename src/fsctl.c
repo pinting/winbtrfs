@@ -5149,14 +5149,11 @@ static NTSTATUS resize_device(device_extension* Vcb, void* data, ULONG len, PIRP
         delta = dev->devitem.total_bytes - br->size;
 
         if (need_balance) {
-            OBJECT_ATTRIBUTES oa;
             int i;
 
-            if (Vcb->balance.thread) {
-                WARN("balance already running\n");
-                Status = STATUS_DEVICE_NOT_READY;
+            Status = can_start_balance(Vcb);
+            if (!NT_SUCCESS(Status))
                 goto end;
-            }
 
             RtlZeroMemory(Vcb->balance.opts, sizeof(btrfs_balance_opts) * 3);
 
@@ -5170,23 +5167,15 @@ static NTSTATUS resize_device(device_extension* Vcb, void* data, ULONG len, PIRP
             Vcb->balance.paused = false;
             Vcb->balance.removing = false; // (is still set if a device was removed before)
             Vcb->balance.shrinking = true;
-            Vcb->balance.stopping = false;
-            Vcb->balance.status = STATUS_SUCCESS;
-            KeInitializeEvent(&Vcb->balance.event, NotificationEvent, !Vcb->balance.paused);
-            KeInitializeEvent(&Vcb->balance.finished, NotificationEvent, false);
 
             Status = space_list_subtract2(&dev->space, NULL, br->size, delta,
                                           NULL, NULL);
             if (!NT_SUCCESS(Status))
                 goto end;
 
-            InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-
-            Status = PsCreateSystemThread(&Vcb->balance.thread, 0, &oa, NULL, NULL, balance_thread, Vcb);
-            if (!NT_SUCCESS(Status)) {
-                ERR("PsCreateSystemThread returned %08lx\n", Status);
+            Status = start_balance_thread(Vcb);
+            if (!NT_SUCCESS(Status))
                 goto end;
-            }
 
             Status = STATUS_MORE_PROCESSING_REQUIRED;
 

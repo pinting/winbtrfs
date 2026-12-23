@@ -1542,6 +1542,7 @@ void do_unlock_volume(device_extension* Vcb);
 void trim_whole_device(device* dev);
 void flush_subvol_fcbs(root* subvol);
 bool fcb_is_inline(fcb* fcb);
+void stop_balance_and_scrub(device_extension* Vcb);
 NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp);
 void flush_fcb_caches(device_extension* Vcb);
 void purge_fcb_caches(device_extension* Vcb);
@@ -1718,6 +1719,8 @@ NTSTATUS remove_device(device_extension* Vcb, void* data, ULONG length, KPROCESS
 
 _Function_class_(KSTART_ROUTINE)
 void __stdcall balance_thread(void* context);
+NTSTATUS start_balance_thread(device_extension* Vcb);
+NTSTATUS can_start_balance(device_extension* Vcb);
 
 // in volume.c
 NTSTATUS vol_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp);

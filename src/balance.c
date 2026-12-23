@@ -3772,20 +3772,39 @@ end:
     KeSetEvent(&Vcb->balance.finished, 0, false);
 }
 
-NTSTATUS start_balance(device_extension* Vcb, void* data, ULONG length, KPROCESSOR_MODE processor_mode) {
+/* Starts the thread that moves chunks, with Vcb->balance's options set. Under tree_lock, so that a dismount, which looks
+ * for the thread with it held, can't miss one that's just starting. */
+_Requires_exclusive_lock_held_(Vcb->tree_lock)
+NTSTATUS start_balance_thread(device_extension* Vcb) {
     NTSTATUS Status;
-    btrfs_start_balance* bsb = (btrfs_start_balance*)data;
     OBJECT_ATTRIBUTES oa;
-    uint8_t i;
 
-    if (length < sizeof(btrfs_start_balance) || !data)
-        return STATUS_INVALID_PARAMETER;
+    // the last one has gone, but may be about to say so
+    KeWaitForSingleObject(&Vcb->balance.finished, Executive, KernelMode, false, NULL);
 
-    if (!SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_MANAGE_VOLUME_PRIVILEGE), processor_mode))
-        return STATUS_PRIVILEGE_NOT_HELD;
+    Vcb->balance.stopping = false;
+    Vcb->balance.status = STATUS_SUCCESS;
+    KeInitializeEvent(&Vcb->balance.event, NotificationEvent, !Vcb->balance.paused);
+    KeClearEvent(&Vcb->balance.finished);
 
-    if (Vcb->locked) {
-        WARN("cannot start balance while locked\n");
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    Status = PsCreateSystemThread(&Vcb->balance.thread, 0, &oa, NULL, NULL, balance_thread, Vcb);
+    if (!NT_SUCCESS(Status)) {
+        ERR("PsCreateSystemThread returned %08lx\n", Status);
+        Vcb->balance.thread = NULL;
+        KeSetEvent(&Vcb->balance.finished, 0, false);
+    }
+
+    return Status;
+}
+
+/* Whether a balance, or the removal or shrinking of a device, can start now. A scrub and a balance keep the chunks that
+ * they have yet to do in lists through the same member. */
+_Requires_lock_held_(Vcb->tree_lock)
+NTSTATUS can_start_balance(device_extension* Vcb) {
+    if (Vcb->removing || Vcb->locked) {
+        WARN("cannot start balance while locked or dismounted\n");
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -3801,6 +3820,20 @@ NTSTATUS start_balance(device_extension* Vcb, void* data, ULONG length, KPROCESS
 
     if (Vcb->readonly)
         return STATUS_MEDIA_WRITE_PROTECTED;
+
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS start_balance(device_extension* Vcb, void* data, ULONG length, KPROCESSOR_MODE processor_mode) {
+    NTSTATUS Status;
+    btrfs_start_balance* bsb = (btrfs_start_balance*)data;
+    uint8_t i;
+
+    if (length < sizeof(btrfs_start_balance) || !data)
+        return STATUS_INVALID_PARAMETER;
+
+    if (!SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_MANAGE_VOLUME_PRIVILEGE), processor_mode))
+        return STATUS_PRIVILEGE_NOT_HELD;
 
     if (!(bsb->opts[BALANCE_OPTS_DATA].flags & BTRFS_BALANCE_OPTS_ENABLED) &&
         !(bsb->opts[BALANCE_OPTS_METADATA].flags & BTRFS_BALANCE_OPTS_ENABLED) &&
@@ -3868,6 +3901,12 @@ NTSTATUS start_balance(device_extension* Vcb, void* data, ULONG length, KPROCESS
         }
     }
 
+    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+    Status = can_start_balance(Vcb);
+    if (!NT_SUCCESS(Status))
+        goto end;
+
     RtlCopyMemory(&Vcb->balance.opts[BALANCE_OPTS_DATA], &bsb->opts[BALANCE_OPTS_DATA], sizeof(btrfs_balance_opts));
     RtlCopyMemory(&Vcb->balance.opts[BALANCE_OPTS_METADATA], &bsb->opts[BALANCE_OPTS_METADATA], sizeof(btrfs_balance_opts));
     RtlCopyMemory(&Vcb->balance.opts[BALANCE_OPTS_SYSTEM], &bsb->opts[BALANCE_OPTS_SYSTEM], sizeof(btrfs_balance_opts));
@@ -3875,20 +3914,13 @@ NTSTATUS start_balance(device_extension* Vcb, void* data, ULONG length, KPROCESS
     Vcb->balance.paused = false;
     Vcb->balance.removing = false;
     Vcb->balance.shrinking = false;
-    Vcb->balance.stopping = false;
-    Vcb->balance.status = STATUS_SUCCESS;
-    KeInitializeEvent(&Vcb->balance.event, NotificationEvent, !Vcb->balance.paused);
-    KeInitializeEvent(&Vcb->balance.finished, NotificationEvent, false);
 
-    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    Status = start_balance_thread(Vcb);
 
-    Status = PsCreateSystemThread(&Vcb->balance.thread, 0, &oa, NULL, NULL, balance_thread, Vcb);
-    if (!NT_SUCCESS(Status)) {
-        ERR("PsCreateSystemThread returned %08lx\n", Status);
-        return Status;
-    }
+end:
+    ExReleaseResourceLite(&Vcb->tree_lock);
 
-    return STATUS_SUCCESS;
+    return Status;
 }
 
 NTSTATUS look_for_balance_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb) {
@@ -3896,7 +3928,6 @@ NTSTATUS look_for_balance_item(_Requires_lock_held_(_Curr_->tree_lock) device_ex
     traverse_ptr tp;
     NTSTATUS Status;
     struct btrfs_balance_item* bi;
-    OBJECT_ATTRIBUTES oa;
     int i;
 
     searchkey.objectid = BTRFS_BALANCE_OBJECTID;
@@ -3960,20 +3991,8 @@ NTSTATUS look_for_balance_item(_Requires_lock_held_(_Curr_->tree_lock) device_ex
 
     Vcb->balance.removing = false;
     Vcb->balance.shrinking = false;
-    Vcb->balance.stopping = false;
-    Vcb->balance.status = STATUS_SUCCESS;
-    KeInitializeEvent(&Vcb->balance.event, NotificationEvent, !Vcb->balance.paused);
-    KeInitializeEvent(&Vcb->balance.finished, NotificationEvent, false);
 
-    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-
-    Status = PsCreateSystemThread(&Vcb->balance.thread, 0, &oa, NULL, NULL, balance_thread, Vcb);
-    if (!NT_SUCCESS(Status)) {
-        ERR("PsCreateSystemThread returned %08lx\n", Status);
-        return Status;
-    }
-
-    return STATUS_SUCCESS;
+    return start_balance_thread(Vcb);
 }
 
 NTSTATUS query_balance(device_extension* Vcb, void* data, ULONG length) {
@@ -4071,7 +4090,6 @@ NTSTATUS remove_device(device_extension* Vcb, void* data, ULONG length, KPROCESS
     NTSTATUS Status;
     int i;
     uint64_t num_rw_devices;
-    OBJECT_ATTRIBUTES oa;
 
     TRACE("(%p, %p, %lx)\n", Vcb, data, length);
 
@@ -4083,11 +4101,12 @@ NTSTATUS remove_device(device_extension* Vcb, void* data, ULONG length, KPROCESS
 
     devid = *(uint64_t*)data;
 
-    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
-    if (Vcb->readonly) {
+    Status = can_start_balance(Vcb);
+    if (!NT_SUCCESS(Status)) {
         ExReleaseResourceLite(&Vcb->tree_lock);
-        return STATUS_MEDIA_WRITE_PROTECTED;
+        return Status;
     }
 
     num_rw_devices = 0;
@@ -4148,13 +4167,6 @@ NTSTATUS remove_device(device_extension* Vcb, void* data, ULONG length, KPROCESS
         }
     }
 
-    ExReleaseResourceLite(&Vcb->tree_lock);
-
-    if (Vcb->balance.thread) {
-        WARN("balance already running\n");
-        return STATUS_DEVICE_NOT_READY;
-    }
-
     dev->reloc = true;
 
     RtlZeroMemory(Vcb->balance.opts, sizeof(btrfs_balance_opts) * 3);
@@ -4167,19 +4179,12 @@ NTSTATUS remove_device(device_extension* Vcb, void* data, ULONG length, KPROCESS
     Vcb->balance.paused = false;
     Vcb->balance.removing = true;
     Vcb->balance.shrinking = false;
-    Vcb->balance.stopping = false;
-    Vcb->balance.status = STATUS_SUCCESS;
-    KeInitializeEvent(&Vcb->balance.event, NotificationEvent, !Vcb->balance.paused);
-    KeInitializeEvent(&Vcb->balance.finished, NotificationEvent, false);
 
-    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-
-    Status = PsCreateSystemThread(&Vcb->balance.thread, 0, &oa, NULL, NULL, balance_thread, Vcb);
-    if (!NT_SUCCESS(Status)) {
-        ERR("PsCreateSystemThread returned %08lx\n", Status);
+    Status = start_balance_thread(Vcb);
+    if (!NT_SUCCESS(Status))
         dev->reloc = false;
-        return Status;
-    }
 
-    return STATUS_SUCCESS;
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    return Status;
 }

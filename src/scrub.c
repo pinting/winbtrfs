@@ -3508,29 +3508,39 @@ NTSTATUS start_scrub(device_extension* Vcb, KPROCESSOR_MODE processor_mode) {
     if (!SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_MANAGE_VOLUME_PRIVILEGE), processor_mode))
         return STATUS_PRIVILEGE_NOT_HELD;
 
-    if (Vcb->locked) {
-        WARN("cannot start scrub while locked\n");
-        return STATUS_DEVICE_NOT_READY;
+    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true); // (see start_balance_thread)
+
+    if (Vcb->removing || Vcb->locked) {
+        WARN("cannot start scrub while locked or dismounted\n");
+        Status = STATUS_DEVICE_NOT_READY;
+        goto end;
     }
 
     if (Vcb->balance.thread) {
         WARN("cannot start scrub while balance running\n");
-        return STATUS_DEVICE_NOT_READY;
+        Status = STATUS_DEVICE_NOT_READY;
+        goto end;
     }
 
     if (Vcb->scrub.thread) {
         WARN("scrub already running\n");
-        return STATUS_DEVICE_NOT_READY;
+        Status = STATUS_DEVICE_NOT_READY;
+        goto end;
     }
 
-    if (Vcb->readonly)
-        return STATUS_MEDIA_WRITE_PROTECTED;
+    if (Vcb->readonly) {
+        Status = STATUS_MEDIA_WRITE_PROTECTED;
+        goto end;
+    }
+
+    // the last one has gone, but may be about to say so
+    KeWaitForSingleObject(&Vcb->scrub.finished, Executive, KernelMode, false, NULL);
 
     Vcb->scrub.stopping = false;
     Vcb->scrub.paused = false;
     Vcb->scrub.error = STATUS_SUCCESS;
     KeInitializeEvent(&Vcb->scrub.event, NotificationEvent, !Vcb->scrub.paused);
-    KeInitializeEvent(&Vcb->scrub.finished, NotificationEvent, false);
+    KeClearEvent(&Vcb->scrub.finished);
 
     // query_scrub says "running" only while chunks are left, and the thread counts them only after
     // it has written out what is pending: until then a query would find the scrub stopped already,
@@ -3547,10 +3557,14 @@ NTSTATUS start_scrub(device_extension* Vcb, KPROCESSOR_MODE processor_mode) {
         ExAcquireResourceExclusiveLite(&Vcb->scrub.stats_lock, true);
         Vcb->scrub.chunks_left = 0;
         ExReleaseResourceLite(&Vcb->scrub.stats_lock);
-        return Status;
+        Vcb->scrub.thread = NULL;
+        KeSetEvent(&Vcb->scrub.finished, 0, false);
     }
 
-    return STATUS_SUCCESS;
+end:
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    return Status;
 }
 
 NTSTATUS query_scrub(device_extension* Vcb, KPROCESSOR_MODE processor_mode, void* data, ULONG length) {
