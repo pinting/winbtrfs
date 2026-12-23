@@ -2717,6 +2717,9 @@ static NTSTATUS remove_superblocks(device* dev) {
     NTSTATUS Status;
     struct btrfs_super_block* sb;
     int i = 0;
+    KEVENT event;
+    PIRP Irp;
+    IO_STATUS_BLOCK iosb;
 
     sb = ExAllocatePoolWithTag(PagedPool, sizeof(struct btrfs_super_block), ALLOC_TAG);
     if (!sb) {
@@ -2739,7 +2742,24 @@ static NTSTATUS remove_superblocks(device* dev) {
 
     ExFreePool(sb);
 
-    return STATUS_SUCCESS;
+    // It's no longer one of the volume's devices, whose caches the commits flush: with the superblocks still in its own
+    // cache, a power cut or unplugging it would bring them back.
+    KeInitializeEvent(&event, NotificationEvent, false);
+
+    Irp = IoBuildSynchronousFsdRequest(IRP_MJ_FLUSH_BUFFERS, dev->devobj, NULL, 0, NULL, &event, &iosb);
+    if (!Irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    Status = IoCallDriver(dev->devobj, Irp);
+    if (Status == STATUS_PENDING) {
+        KeWaitForSingleObject(&event, Executive, KernelMode, false, NULL);
+        Status = iosb.Status;
+    }
+
+    if (Status == STATUS_INVALID_DEVICE_REQUEST || Status == STATUS_NOT_SUPPORTED) // (it has no cache)
+        return STATUS_SUCCESS;
+
+    return Status;
 }
 
 // The next commit takes the chunks that have been emptied out of Vcb->chunks and the trees.
