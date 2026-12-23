@@ -279,6 +279,13 @@ NTSTATUS __stdcall drv_device_control(IN PDEVICE_OBJECT DeviceObject, IN PIRP Ir
         goto end;
     }
 
+    // A file or directory doesn't answer for its volume, as on NTFS: GetVolumePathName takes one that does for a mount
+    // point.
+    if (IrpSp->FileObject && IrpSp->FileObject->FsContext && IrpSp->FileObject->FsContext != Vcb->volume_fcb) {
+        Status = STATUS_INVALID_PARAMETER;
+        goto end;
+    }
+
     switch (IrpSp->Parameters.DeviceIoControl.IoControlCode) {
         case IOCTL_MOUNTDEV_QUERY_STABLE_GUID:
             Status = mountdev_query_stable_guid(Vcb, Irp);
