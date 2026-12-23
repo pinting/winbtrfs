@@ -3169,8 +3169,12 @@ static NTSTATUS try_consolidation(device_extension* Vcb, uint64_t flags, chunk**
             if (Vcb->readonly)
                 Vcb->balance.stopping = true;
 
-            if (Vcb->balance.stopping)
+            if (Vcb->balance.stopping) {
+                rc->list_entry_balance.Flink = NULL;
+                rc->reloc = false;
+                *newchunk = NULL;
                 return STATUS_SUCCESS;
+            }
         } while (changed);
 
         rc->list_entry_balance.Flink = NULL;
@@ -3420,9 +3424,12 @@ void __stdcall balance_thread(void* context) {
                     ERR("try_consolidation returned %08lx\n", Status);
                     Vcb->balance.status = Status;
                     goto end;
-                } else
-                    c->balance_num = Vcb->balance.balance_num;
+                }
 
+                if (!c) // stopped
+                    goto end;
+
+                c->balance_num = Vcb->balance.balance_num;
                 consolidated = true;
 
                 if (Vcb->balance.stopping)
@@ -3451,9 +3458,12 @@ void __stdcall balance_thread(void* context) {
                     ERR("try_consolidation returned %08lx\n", Status);
                     Vcb->balance.status = Status;
                     goto end;
-                } else
-                    c->balance_num = Vcb->balance.balance_num;
+                }
 
+                if (!c) // stopped
+                    goto end;
+
+                c->balance_num = Vcb->balance.balance_num;
                 consolidated = true;
 
                 if (Vcb->balance.stopping)
@@ -3482,9 +3492,12 @@ void __stdcall balance_thread(void* context) {
                     ERR("try_consolidation returned %08lx\n", Status);
                     Vcb->balance.status = Status;
                     goto end;
-                } else
-                    c->balance_num = Vcb->balance.balance_num;
+                }
 
+                if (!c) // stopped
+                    goto end;
+
+                c->balance_num = Vcb->balance.balance_num;
                 consolidated = true;
 
                 if (Vcb->balance.stopping)
@@ -3557,8 +3570,8 @@ void __stdcall balance_thread(void* context) {
         chunk* c;
         bool changed;
 
-        le = RemoveHeadList(&chunks);
-        c = CONTAINING_RECORD(le, chunk, list_entry_balance);
+        // it stays in the list until it's done, for the clean-up at the end
+        c = CONTAINING_RECORD(chunks.Flink, chunk, list_entry_balance);
 
         if (c->chunk_item->type & BTRFS_BLOCK_GROUP_METADATA || c->chunk_item->type & BTRFS_BLOCK_GROUP_SYSTEM) {
             do {
@@ -3585,23 +3598,23 @@ void __stdcall balance_thread(void* context) {
         if (Vcb->balance.stopping)
             break;
 
+        RemoveEntryList(&c->list_entry_balance);
         c->list_entry_balance.Flink = NULL;
 
         Vcb->balance.chunks_left--;
     }
 
 end:
+    // the list's head is on this thread's stack
+    while (!IsListEmpty(&chunks)) {
+        chunk* c = CONTAINING_RECORD(RemoveHeadList(&chunks), chunk, list_entry_balance);
+
+        c->reloc = false;
+        c->list_entry_balance.Flink = NULL;
+    }
+
     if (!Vcb->readonly) {
         if (Vcb->balance.stopping || !NT_SUCCESS(Vcb->balance.status)) {
-            le = chunks.Flink;
-            while (le != &chunks) {
-                chunk* c = CONTAINING_RECORD(le, chunk, list_entry_balance);
-                c->reloc = false;
-
-                le = le->Flink;
-                c->list_entry_balance.Flink = NULL;
-            }
-
             if (old_data_flags != 0)
                 Vcb->data_flags = old_data_flags;
 
@@ -3630,7 +3643,7 @@ end:
             }
 
             if (dev) {
-                if (Vcb->balance.chunks_left == 0) {
+                if (!Vcb->balance.stopping && NT_SUCCESS(Vcb->balance.status)) {
                     Status = finish_removing_device(Vcb, dev);
 
                     if (!NT_SUCCESS(Status)) {
