@@ -18,8 +18,35 @@
 #include "btrfs_drv.h"
 #include "crc32c.h"
 
+// The checksum says that the node is as it was written, not that it makes sense: the lists made from it point into it.
+__attribute__((nonnull(1,3)))
+static NTSTATUS check_node(device_extension* Vcb, uint64_t addr, uint8_t* buf) {
+    struct btrfs_header* th = (struct btrfs_header*)buf;
+    uint32_t space = Vcb->superblock.nodesize - sizeof(struct btrfs_header);
+    uint32_t itemsize = th->level == 0 ? sizeof(struct btrfs_item) : sizeof(struct btrfs_key_ptr);
+
+    if ((uint64_t)th->nritems * itemsize > space || (th->level > 0 && th->nritems == 0)) {
+        ERR("tree at %I64x, level %x, has %x items\n", addr, th->level, th->nritems);
+        return STATUS_FILE_CORRUPT_ERROR;
+    }
+
+    if (th->level == 0) {
+        struct btrfs_item* ln = (struct btrfs_item*)(buf + sizeof(struct btrfs_header));
+
+        for (uint32_t i = 0; i < th->nritems; i++) {
+            if (ln[i].size > space - sizeof(struct btrfs_item) || (uint64_t)ln[i].offset + ln[i].size > space) {
+                ERR("item %x in tree %I64x is outside of it (offset %x, size %x)\n", i, addr, ln[i].offset, ln[i].size);
+                return STATUS_FILE_CORRUPT_ERROR;
+            }
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
 __attribute__((nonnull(1,3,4,5)))
 NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, tree** pt) {
+    NTSTATUS Status;
     struct btrfs_header* th;
     tree* t;
     tree_data* td;
@@ -28,6 +55,10 @@ NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, 
     LIST_ENTRY* le;
 
     th = (struct btrfs_header*)buf;
+
+    Status = check_node(Vcb, addr, buf);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     t = ExAllocatePoolWithTag(PagedPool, sizeof(tree), ALLOC_TAG);
     if (!t) {
@@ -69,18 +100,12 @@ NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, 
         struct btrfs_item* ln = (struct btrfs_item*)(buf + sizeof(struct btrfs_header));
         unsigned int i;
 
-        if ((t->header.nritems * sizeof(struct btrfs_item)) + sizeof(struct btrfs_header) > Vcb->superblock.nodesize) {
-            ERR("tree at %I64x has more items than expected (%x)\n", addr, t->header.nritems);
-            ExFreePool(t);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
         for (i = 0; i < t->header.nritems; i++) {
             td = ExAllocateFromPagedLookasideList(&Vcb->tree_data_lookaside);
             if (!td) {
                 ERR("out of memory\n");
-                ExFreePool(t);
-                return STATUS_INSUFFICIENT_RESOURCES;
+                Status = STATUS_INSUFFICIENT_RESOURCES;
+                goto fail;
             }
 
             td->key = ln[i].key;
@@ -89,13 +114,6 @@ NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, 
                 td->data = buf + sizeof(struct btrfs_header) + ln[i].offset;
             else
                 td->data = NULL;
-
-            if (ln[i].size + sizeof(struct btrfs_header) + sizeof(struct btrfs_item) > Vcb->superblock.nodesize) {
-                ERR("overlarge item in tree %I64x: %u > %Iu\n", addr, ln[i].size, Vcb->superblock.nodesize - sizeof(struct btrfs_header) - sizeof(struct btrfs_item));
-                ExFreeToPagedLookasideList(&t->Vcb->tree_data_lookaside, td);
-                ExFreePool(t);
-                return STATUS_INTERNAL_ERROR;
-            }
 
             td->size = (uint16_t)ln[i].size;
             td->ignore = false;
@@ -112,18 +130,12 @@ NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, 
         struct btrfs_key_ptr* in = (struct btrfs_key_ptr*)(buf + sizeof(struct btrfs_header));
         unsigned int i;
 
-        if ((t->header.nritems * sizeof(struct btrfs_key_ptr)) + sizeof(struct btrfs_header) > Vcb->superblock.nodesize) {
-            ERR("tree at %I64x has more items than expected (%x)\n", addr, t->header.nritems);
-            ExFreePool(t);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
         for (i = 0; i < t->header.nritems; i++) {
             td = ExAllocateFromPagedLookasideList(&Vcb->tree_data_lookaside);
             if (!td) {
                 ERR("out of memory\n");
-                ExFreePool(t);
-                return STATUS_INSUFFICIENT_RESOURCES;
+                Status = STATUS_INSUFFICIENT_RESOURCES;
+                goto fail;
             }
 
             td->key = in[i].key;
@@ -192,6 +204,18 @@ NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, 
     *pt = t;
 
     return STATUS_SUCCESS;
+
+fail:
+    while (!IsListEmpty(&t->itemlist)) {
+        ExFreeToPagedLookasideList(&Vcb->tree_data_lookaside, CONTAINING_RECORD(RemoveHeadList(&t->itemlist), tree_data, list_entry));
+    }
+
+    if (t->nonpaged)
+        ExFreePool(t->nonpaged);
+
+    ExFreePool(t);
+
+    return Status;
 }
 
 __attribute__((nonnull(1,2,3,4)))
@@ -199,6 +223,13 @@ static NTSTATUS do_load_tree2(device_extension* Vcb, tree_holder* th, uint8_t* b
     if (!th->tree) {
         NTSTATUS Status;
         tree* nt;
+        struct btrfs_header* hdr = (struct btrfs_header*)buf;
+
+        // With the levels going down, no node can be its own descendant; and only a root may be empty.
+        if (t && (hdr->level != t->header.level - 1 || hdr->nritems == 0)) {
+            ERR("tree at %I64x has level %x and %x items, and its parent level %x\n", th->address, hdr->level, hdr->nritems, t->header.level);
+            return STATUS_FILE_CORRUPT_ERROR;
+        }
 
         Status = load_tree(Vcb, th->address, buf, r, &nt);
         if (!NT_SUCCESS(Status)) {
@@ -207,10 +238,6 @@ static NTSTATUS do_load_tree2(device_extension* Vcb, tree_holder* th, uint8_t* b
         }
 
         nt->parent = t;
-
-#ifdef DEBUG_PARANOID
-        if (t && t->header.level <= nt->header.level) int3;
-#endif
 
         nt->paritem = td;
 
