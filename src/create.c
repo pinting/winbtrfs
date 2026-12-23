@@ -2609,7 +2609,7 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
     ExAcquireResourceExclusiveLite(&parfileref->fcb->nonpaged->dir_children_lock, true);
 
     // check again doesn't already exist
-    if (case_sensitive) {
+    if (case_sensitive || parfileref->fcb->case_sensitive) {
         uint32_t dc_hash = calc_crc32c(0xffffffff, (uint8_t*)fpus->Buffer, fpus->Length);
 
         if (parfileref->fcb->hash_ptrs[dc_hash >> 24]) {
@@ -2696,12 +2696,12 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
         return Status;
     }
 
-    /* Only now: the fcb is on the dirty list since mark_fcb_dirty above, and a failure before this point (the
-     * name taken meanwhile, add_dir_child out of memory) reaps the fileref but leaves the fcb there. Not deleted,
-     * the next commit wrote its inode with no directory entry: btrfs check "link count wrong". */
     if (open)
         share_new_file(Irp, fileref);
 
+    /* Only now: the fcb is on the dirty list since mark_fcb_dirty above, and a failure before this point (the
+     * name taken meanwhile, add_dir_child out of memory) reaps the fileref but leaves the fcb there. Not deleted,
+     * the next commit wrote its inode with no directory entry: btrfs check "link count wrong". */
     fcb->deleted = false;
 
     fileref->parent = parfileref;
@@ -3023,6 +3023,10 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
     win_time_to_unix(time, &now);
 
     ExAcquireResourceExclusiveLite(&parfileref->fcb->nonpaged->dir_children_lock, true);
+
+    // (as open_fileref has it, the file's folder decides for its streams too)
+    if (parfileref->parent && parfileref->parent->fcb->case_sensitive)
+        case_sensitive = true;
 
     LIST_ENTRY* le = parfileref->fcb->dir_children_index.Flink;
     while (le != &parfileref->fcb->dir_children_index) {
