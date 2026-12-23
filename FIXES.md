@@ -158,6 +158,7 @@ image after the test.
 | `d501c7af`, `069bdd5a` | On RAID0, 10, 5 and 6, memory leaked: with nearly each tree block written to RAID10, and with each request to an encrypted disk. | Memory descriptors of disks that had no part in a write weren't freed, and the mappings of the others weren't undone. | Code review |
 | `96d7b58f` | Sending a subvolume that was deleted at the same moment could crash Windows. | The subvolumes weren't kept in memory between their check and the start of the send. | Code review, B19 |
 | `1f8f10af` | Removing or shrinking a device during a scrub crashed Windows. | Both keep their chunks in lists through the same member, and only a balance looked whether a scrub was running. | Code review, B18 |
+| `c0040cdb` | Closing a subvolume's handle during a send could hang for good. | The send cleared the event that tells it to stop, just before it waited for it. | Code review |
 
 ## Wrong results
 
@@ -224,6 +225,7 @@ image after the test.
 | `8d17753b`, `e8fb1964` | The balance dialog didn't start a balance for a volume mounted in a folder with a space in its name, and showed garbage behind some devices' names. | The command was cut at the first space; a length in bytes was taken for one in characters. | Code review |
 | `9866e8b5` | Space was lost until the next mount if the shrinking of a device was stopped. | It was still taken for shrinking while the chunks emptied so far were dropped. | Code review |
 | `6067bdfa` | After a power cut, a device that had been removed could turn up as a part of the file system again. | That its superblocks had been erased was left in the disk's cache. | Code review, B18 |
+| `aacbc0d3` | A send went on after its volume had been dismounted, and could put what was written there since into the stream. | Only the closing of the last file stopped it. | Code review, B17 |
 
 ## Known, not fixed
 
