@@ -2011,7 +2011,7 @@ static NTSTATUS set_zero_data(device_extension* Vcb, PFILE_OBJECT FileObject, vo
     LIST_ENTRY rollback, *le;
     LARGE_INTEGER time;
     struct btrfs_timespec now;
-    uint64_t start, end;
+    uint64_t start, end, beyond;
     extent* ext;
 
     if (!data || length < sizeof(FILE_ZERO_DATA_INFORMATION))
@@ -2074,18 +2074,21 @@ static NTSTATUS set_zero_data(device_extension* Vcb, PFILE_OBJECT FileObject, vo
         goto end;
     }
 
+    // what's behind the file's end isn't there to be zeroed
+    beyond = min(fzdi->BeyondFinalZero.QuadPart, fcb->Header.FileSize.QuadPart);
+
     Status = flush_file_data(fcb);
     if (!NT_SUCCESS(Status))
         goto end;
 
     // before anything's changed: if there's a mapped view, it's refused
-    Status = purge_file_data(fcb, fzdi->FileOffset.QuadPart, min(fzdi->BeyondFinalZero.QuadPart, fcb->Header.FileSize.QuadPart));
+    Status = purge_file_data(fcb, fzdi->FileOffset.QuadPart, beyond);
     if (!NT_SUCCESS(Status))
         goto end;
 
     if (fcb->ads) {
         start = fzdi->FileOffset.QuadPart;
-        end = min((uint64_t)fzdi->BeyondFinalZero.QuadPart, fcb->adsdata.Length);
+        end = min(beyond, fcb->adsdata.Length);
 
         if (start < end)
             RtlZeroMemory(&fcb->adsdata.Buffer[start], (ULONG)(end - start));
@@ -2123,7 +2126,7 @@ static NTSTATUS set_zero_data(device_extension* Vcb, PFILE_OBJECT FileObject, vo
     }
 
     if (ext->extent_data.type == BTRFS_FILE_EXTENT_INLINE) {
-        Status = zero_data(Vcb, fcb, fzdi->FileOffset.QuadPart, fzdi->BeyondFinalZero.QuadPart - fzdi->FileOffset.QuadPart, Irp, &rollback);
+        Status = zero_data(Vcb, fcb, fzdi->FileOffset.QuadPart, beyond - fzdi->FileOffset.QuadPart, Irp, &rollback);
         if (!NT_SUCCESS(Status)) {
             ERR("zero_data returned %08lx\n", Status);
             goto end;
@@ -2131,13 +2134,13 @@ static NTSTATUS set_zero_data(device_extension* Vcb, PFILE_OBJECT FileObject, vo
     } else {
         start = sector_align(fzdi->FileOffset.QuadPart, Vcb->superblock.sectorsize);
 
-        if ((uint64_t)fzdi->BeyondFinalZero.QuadPart > fcb->inode_item.size)
+        if (beyond >= fcb->inode_item.size)
             end = sector_align(fcb->inode_item.size, Vcb->superblock.sectorsize);
         else
-            end = (fzdi->BeyondFinalZero.QuadPart >> Vcb->sector_shift) << Vcb->sector_shift;
+            end = (beyond >> Vcb->sector_shift) << Vcb->sector_shift;
 
         if (end <= start) {
-            Status = zero_data(Vcb, fcb, fzdi->FileOffset.QuadPart, fzdi->BeyondFinalZero.QuadPart - fzdi->FileOffset.QuadPart, Irp, &rollback);
+            Status = zero_data(Vcb, fcb, fzdi->FileOffset.QuadPart, beyond - fzdi->FileOffset.QuadPart, Irp, &rollback);
             if (!NT_SUCCESS(Status)) {
                 ERR("zero_data returned %08lx\n", Status);
                 goto end;
@@ -2151,8 +2154,8 @@ static NTSTATUS set_zero_data(device_extension* Vcb, PFILE_OBJECT FileObject, vo
                 }
             }
 
-            if (end < (uint64_t)fzdi->BeyondFinalZero.QuadPart) {
-                Status = zero_data(Vcb, fcb, end, fzdi->BeyondFinalZero.QuadPart - end, Irp, &rollback);
+            if (end < beyond) {
+                Status = zero_data(Vcb, fcb, end, beyond - end, Irp, &rollback);
                 if (!NT_SUCCESS(Status)) {
                     ERR("zero_data returned %08lx\n", Status);
                     goto end;
@@ -2169,7 +2172,7 @@ static NTSTATUS set_zero_data(device_extension* Vcb, PFILE_OBJECT FileObject, vo
         }
     }
 
-    purge_file_data(fcb, fzdi->FileOffset.QuadPart, min(fzdi->BeyondFinalZero.QuadPart, fcb->Header.FileSize.QuadPart));
+    purge_file_data(fcb, fzdi->FileOffset.QuadPart, beyond);
 
     KeQuerySystemTime(&time);
     win_time_to_unix(time, &now);
