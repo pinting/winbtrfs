@@ -2837,25 +2837,33 @@ end4:
                 }
                 IoFreeIrp(context.stripes[i].Irp);
                 context.stripes[i].Irp = NULL;
+            }
+        }
 
-                if (context.stripes[i].rewrite) {
-                    Status = write_data_phys(c->devices[i]->devobj, c->devices[i]->fileobj, c->chunk_item->stripe[i].offset + context.stripes[i].offset,
-                                             context.stripes[i].buf, (uint32_t)(read_stripes * c->chunk_item->stripe_len));
+        if (!NT_SUCCESS(Status)) // then the buffers aren't what should be on the disks
+            break;
 
-                    if (!NT_SUCCESS(Status)) {
-                        ERR("write_data_phys returned %08lx\n", Status);
-                        log_device_error(Vcb, c->devices[i], BTRFS_DEV_STAT_WRITE_ERRS);
-                        goto end3;
-                    }
+        for (i = 0; i < c->chunk_item->num_stripes; i++) {
+            if (context.stripes[i].rewrite && c->devices[i]->devobj && !c->devices[i]->readonly) {
+                NTSTATUS Status2 = write_data_phys(c->devices[i]->devobj, c->devices[i]->fileobj, c->chunk_item->stripe[i].offset + context.stripes[i].offset,
+                                                   context.stripes[i].buf, (uint32_t)(read_stripes * c->chunk_item->stripe_len));
+
+                if (!NT_SUCCESS(Status2)) {
+                    ERR("write_data_phys returned %08lx\n", Status2);
+                    log_device_error(Vcb, c->devices[i], BTRFS_DEV_STAT_WRITE_ERRS);
+
+                    if (NT_SUCCESS(Status))
+                        Status = Status2;
                 }
             }
+
+            context.stripes[i].rewrite = false;
         }
 
         if (!NT_SUCCESS(Status))
             break;
     } while (stripe < stripe_end);
 
-end3:
     chunk_unlock_range(Vcb, c, run_start, run_end - run_start);
 
 end2:
