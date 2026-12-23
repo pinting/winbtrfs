@@ -2781,6 +2781,8 @@ static NTSTATUS finish_inode(send_context* context) {
         return STATUS_SUCCESS;
 
     if (!context->lastinode.deleting) {
+        bool chown;
+
         if (context->lastinode.file) {
             Status = flush_extents(context);
             if (!NT_SUCCESS(Status)) {
@@ -2794,11 +2796,13 @@ static NTSTATUS finish_inode(send_context* context) {
             send_truncate_command(context, context->lastinode.path, context->lastinode.size);
         }
 
-        if (context->lastinode.new || context->lastinode.uid != context->lastinode.olduid || context->lastinode.gid != context->lastinode.oldgid)
+        chown = context->lastinode.new || context->lastinode.uid != context->lastinode.olduid || context->lastinode.gid != context->lastinode.oldgid;
+
+        if (chown)
             send_chown_command(context, context->lastinode.path, context->lastinode.uid, context->lastinode.gid);
 
         if (((context->lastinode.mode & __S_IFLNK) != __S_IFLNK || ((context->lastinode.mode & 07777) != 0777)) &&
-            (context->lastinode.new || context->lastinode.mode != context->lastinode.oldmode))
+            (context->lastinode.new || context->lastinode.mode != context->lastinode.oldmode || (chown && context->lastinode.mode & 06000))) // Linux clears these
             send_chmod_command(context, context->lastinode.path, context->lastinode.mode);
 
         send_utimes_command(context, context->lastinode.path, &context->lastinode.atime, &context->lastinode.mtime, &context->lastinode.ctime);
