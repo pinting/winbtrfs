@@ -368,6 +368,20 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
         context->lastinode.new = false;
 
         context->lastinode.o = find_orphan(context, tp->item->key.objectid);
+
+        if (S_ISDIR(ii->mode) && tp->item->key.objectid != BTRFS_FIRST_FREE_OBJECTID) {
+            Status = find_send_dir(context, tp->item->key.objectid, ii->generation, &context->lastinode.sd, NULL);
+            if (!NT_SUCCESS(Status)) {
+                ERR("find_send_dir returned %08lx\n", Status);
+                return Status;
+            }
+
+            // these are sent again after each change in the directory
+            context->lastinode.sd->atime = ii->atime;
+            context->lastinode.sd->mtime = ii->mtime;
+            context->lastinode.sd->ctime = ii->ctime;
+            context->lastinode.sd->dummy = false;
+        }
     } else
         context->lastinode.new = true;
 
@@ -1386,6 +1400,9 @@ static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_pt
 
                 if (!r->sd->dummy)
                     send_utimes_command_dir(context, r->sd, &r->sd->atime, &r->sd->mtime, &r->sd->ctime);
+
+                if (or->sd != r->sd && !or->sd->dummy)
+                    send_utimes_command_dir(context, or->sd, &or->sd->atime, &or->sd->mtime, &or->sd->ctime);
 
                 if (context->lastinode.sd->name)
                     ExFreePool(context->lastinode.sd->name);
@@ -3647,6 +3664,9 @@ static void __stdcall send_thread(void* ctx) {
             ExReleaseResourceLite(&context->Vcb->tree_lock);
             goto end;
         }
+
+        // Temporary names have come and gone in the root directory.
+        send_utimes_command(context, NULL, &context->root_dir->atime, &context->root_dir->mtime, &context->root_dir->ctime);
 
         ExReleaseResourceLite(&context->Vcb->tree_lock);
 
