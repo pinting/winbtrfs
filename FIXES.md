@@ -133,32 +133,24 @@ image after the test.
 | `18effce1` | The free space shown was up to 30 seconds old, and included space that files can't have. | It was calculated from the superblock's bytes_used, which only commits update. | F38 |
 | `1c3d7ee6` | Random writes to a big file got slower with every write (from 7,000 to 600 a second within 30,000 writes), and the commit after them locked the volume for up to 46 seconds. | The file's extents, the chunk's changed extents and the items of a leaf were gone through from the beginning for each write, and for each extent in the commit. | P2 |
 | `a0742a8d` | A part only of the checksums was copied when a file was moved to another subvolume of a volume with xxhash, sha256 or blake2. No harm from it was seen: the copy is of the file that's deleted. | The length was that of crc32c's. | Code review |
+| `357ed455` | A TRIM that couldn't be sent for want of memory could hang the volume. | The commit waited for requests that were never sent. | Code review |
+| `14060118` | A power cut or a failed commit could leave the disk's last good state damaged after chunks had been dropped. | A dropped chunk's space was used again, or trimmed, by the commit that dropped it, before the superblock was on the disk: until then the last commit still needs it. It's given back afterwards now. | Code review |
+| `0d48d95a` | After a failed commit (a disk that refuses writes, no memory), folders and files couldn't be read until the volume was mounted again: "data error (cyclic redundancy check)". The disk was fine. | The trees' roots pointed at new blocks that the commit never wrote. They're set back to the last commit's; the volume is read-only then, as before. | F24, B13 |
+| `a865d176` | A debug build hung the volume, or stopped in the debugger, at an error that the commit handles. | Two int3 in commit_batch_list_root. | Code review |
+| `9a6e226c` | Memory running out while a tree was split could crash Windows. | A new tree kept a pointer to its parent's item that wasn't its own. | Code review |
+| `a4ed2392` | "Safely remove", or an NVMe hot-unplug, was refused for as long as Explorer showed a folder of the volume. | Explorer asks which device it should watch, and was told WinBtrfs' own volume device, which isn't part of any disk. It's told the disk's volume now, and closes its handles when the disk is to go. | F23 |
+| `7b03e3d9` | The removal of a disk and a commit, a dismount or a verify at the same moment could wait for each other forever, and the removal, or the check after a wake-up, could use a volume that a dismount had just freed. | Two locks were taken in both orders, and the volume was used without being counted. | Code review |
 
 ## Known, not fixed
 
-- **Data written into a symlink.** WinBtrfs's own test program (reparse.cpp, "reparse5") turns a file into a relative
-  symlink, then writes 4096 bytes into it. WinBtrfs keeps a POSIX symlink's target in the file's data, so the data
-  replaces the target, as a regular extent. btrfs check then reports "inline file extent too large" (errors 8000). This
-  is a design limit, not a corruption, and has no small fix.
-- **int3 in debug builds.** commit_batch_list_root executes int3 under `_DEBUG` after handle_batch_collision fails.
-  Without a debugger attached, the exception is caught in drv_write while tree_lock is held exclusively, so every thread
-  hangs. Release builds don't have it.
-- **"Data error (cyclic redundancy check)" after a failed commit.** When a commit fails (for want of memory, say), the
-  volume turns read-only, and its in-memory trees are dropped while their roots already point at the new blocks the
-  commit never wrote. Reading those blocks fails the checksum or generation check, so listings and reads report a CRC
-  error until the volume is mounted again. The disk is fine: the superblock wasn't written, and btrfs check (data
-  checksums included) finds nothing. Seen in F24 under Driver Verifier's low-resources simulation. A fix would roll the
-  in-memory state back to the last commit, a design change.
-- **Explorer open on a Btrfs drive refuses its "Safely remove".** On an internal disk's volume, Explorer's handle
-  notifications are on WinBtrfs's volume device, which isn't part of the disk being removed, so Explorer never hears
-  of the removal and keeps its handles: the removal is refused until its window is closed.
-- **Lock refused while files are open.** About one B5 run in 30 inside WinLUKS, locking the volume fails with
-  c0000022 because WinBtrfs counts open files. It looked like Windows Defender scanning the volume's files. The harness
-  now retries.
 - **Free space tree count off after the low-resources simulation (seen once).** One F17 run on Btrfs inside LUKS under
   Driver Verifier left an empty data block group whose FREE_SPACE_INFO counts one extent while no FREE_SPACE_EXTENT
-  follows it; btrfs check reports "free space info recorded 1 extents, counted 0". Four more F17 runs, three of them
-  with a build that checks every commit's free space tree before writing it, didn't show it again, and the code paths
-  read (update_chunk_cache_tree, update_free_space_info, drop_chunk) pass their errors on. A related weakness, a walk
-  that takes a failed tree read for the tree's end, can no longer reach the disk through a commit (c7819518); whether
-  it caused this case is unknown.
+  follows it; btrfs check reports "free space info recorded 1 extents, counted 0". It hasn't been seen again, also not
+  with a build that checked every commit's free space tree before writing it, and reading the code again found one
+  possible cause only: a walk that takes a failed tree read for the tree's end. Such a commit isn't written any more
+  (`c7819518`). Whether that was the cause isn't proven.
+
+## Not bugs
+
+- **Lock refused while files are open.** Locking the volume fails with c0000022 while any program, such as Windows
+  Defender's scanner, has a file open. NTFS refuses then too, and programs are meant to try again.
