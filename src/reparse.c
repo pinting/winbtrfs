@@ -602,6 +602,10 @@ NTSTATUS delete_reparse_point(PIRP Irp) {
         }
 
         symlink_to_file(fcb, fileref, ccb);
+    } else if (!(fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        // what follows empties a file: its data is the reparse point
+        Status = STATUS_NOT_A_REPARSE_POINT;
+        goto end;
     } else if (fcb->type == BTRFS_FT_REG_FILE) {
         LARGE_INTEGER time;
         struct btrfs_timespec now;
