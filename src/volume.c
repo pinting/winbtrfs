@@ -1623,6 +1623,7 @@ void add_volume_device(struct btrfs_super_block* sb, PUNICODE_STRING devpath, ui
 
             if (!dev->devobj && RtlCompareMemory(&dev->devitem.uuid, &sb->dev_item.uuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE) {
                 dev->devobj = DeviceObject;
+                dev->fileobj = FileObject;
                 dev->disk_num = disk_num;
                 dev->part_num = part_num;
                 init_device(Vcb, dev, false);

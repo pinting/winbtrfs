@@ -636,6 +636,7 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
 
             if (dev->devobj == vc->devobj) {
                 dev->devobj = NULL; // mark as missing
+                dev->fileobj = NULL;
                 break;
             }
 
@@ -680,6 +681,7 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
 
                 if (dev->devobj == vc->devobj) {
                     dev->devobj = NULL; // mark as missing
+                    dev->fileobj = NULL;
                     break;
                 }
 
