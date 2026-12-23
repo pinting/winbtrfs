@@ -636,8 +636,10 @@ static void send_subvol(const wstring& subvol, const wstring& file, const wstrin
             do {
                 Status = NtFsControlFile(dirh, nullptr, nullptr, nullptr, &iosb, FSCTL_BTRFS_READ_SEND_BUFFER, nullptr, 0, buf, SEND_BUFFER_LEN);
 
-                if (NT_SUCCESS(Status))
-                    WriteFile(stream, buf, (DWORD)iosb.Information, nullptr, nullptr);
+                if (NT_SUCCESS(Status)) {
+                    if (!WriteFile(stream, buf, (DWORD)iosb.Information, nullptr, nullptr))
+                        throw last_error(GetLastError());
+                }
             } while (NT_SUCCESS(Status));
 
             if (Status != STATUS_END_OF_FILE)
