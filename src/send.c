@@ -1482,7 +1482,8 @@ static NTSTATUS flush_refs(send_context* context) {
                 context->lastinode.sd->dummy = true;
                 context->lastinode.sd->parent = NULL;
 
-                send_utimes_command(context, NULL, &context->root_dir->atime, &context->root_dir->mtime, &context->root_dir->ctime);
+                if (!or->sd->dummy)
+                    send_utimes_command_dir(context, or->sd, &or->sd->atime, &or->sd->mtime, &or->sd->ctime);
 
                 Status = add_pending_rmdir(context, last_inode);
                 if (!NT_SUCCESS(Status)) {
