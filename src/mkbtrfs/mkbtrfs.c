@@ -212,7 +212,7 @@ int main(int argc, char** argv) {
         if (!fn)
             fn = argv[0];
 
-        if (!MultiByteToWideChar(CP_OEMCP, MB_PRECOMPOSED, fn, -1, fnw, sizeof(fnw) / sizeof(WCHAR))) {
+        if (!MultiByteToWideChar(CP_ACP, MB_PRECOMPOSED, fn, -1, fnw, sizeof(fnw) / sizeof(WCHAR))) {
             print_string(stderr, IDS_MULTIBYTE_FAILED, GetLastError());
             return 1;
         }
@@ -249,7 +249,7 @@ int main(int argc, char** argv) {
         } else
             baddrive = true;
     } else {
-        if (!MultiByteToWideChar(CP_OEMCP, MB_PRECOMPOSED, ds, -1, dsw2, sizeof(dsw2) / sizeof(WCHAR))) {
+        if (!MultiByteToWideChar(CP_ACP, MB_PRECOMPOSED, ds, -1, dsw2, sizeof(dsw2) / sizeof(WCHAR))) {
             print_string(stderr, IDS_MULTIBYTE_FAILED, GetLastError());
             return 1;
         }
@@ -259,7 +259,7 @@ int main(int argc, char** argv) {
     }
 
     if (baddrive) {
-        if (!MultiByteToWideChar(CP_OEMCP, MB_PRECOMPOSED, ds, -1, dsw2, sizeof(dsw2) / sizeof(WCHAR))) {
+        if (!MultiByteToWideChar(CP_ACP, MB_PRECOMPOSED, ds, -1, dsw2, sizeof(dsw2) / sizeof(WCHAR))) {
             print_string(stderr, IDS_MULTIBYTE_FAILED, GetLastError());
             return 1;
         }
@@ -269,7 +269,7 @@ int main(int argc, char** argv) {
     }
 
     if (labels) {
-        if (!MultiByteToWideChar(CP_OEMCP, MB_PRECOMPOSED, labels, -1, labelw, sizeof(labelw) / sizeof(WCHAR))) {
+        if (!MultiByteToWideChar(CP_ACP, MB_PRECOMPOSED, labels, -1, labelw, sizeof(labelw) / sizeof(WCHAR))) {
             print_string(stderr, IDS_MULTIBYTE_FAILED, GetLastError());
             return 1;
         }
