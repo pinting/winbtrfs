@@ -43,7 +43,7 @@ typedef struct {
 
 typedef struct {
     KEVENT Event;
-    NTSTATUS Status;
+    NTSTATUS Status; // the error of a device that failed to read
     chunk* c;
     uint64_t address;
     uint32_t buflen;
@@ -55,6 +55,8 @@ typedef struct {
     bool tree;
     read_data_stripe* stripes;
     uint8_t* va;
+    ULONG* unread; // NULL, or the sectors that no disk has delivered
+    RTL_BITMAP unread_bmp;
 } read_data_context;
 
 extern bool diskacc;
@@ -241,6 +243,78 @@ bool check_sector_csum(device_extension* Vcb, void* buf, void* csum) {
     return false;
 }
 
+// Marks the sectors of a failed read, and those of a missing device: without a checksum, nothing else tells them from good ones.
+static NTSTATUS find_unread_sectors(device_extension* Vcb, uint64_t reladdr, uint32_t length, read_data_context* context, struct btrfs_chunk* ci,
+                                    device** devices) {
+    ULONG sectors = length >> Vcb->sector_shift;
+
+    context->unread = ExAllocatePoolWithTag(NonPagedPool, sector_align(sectors, sizeof(ULONG) * 8) / 8, ALLOC_TAG);
+    if (!context->unread) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlInitializeBitMap(&context->unread_bmp, context->unread, sectors);
+    RtlClearAllBits(&context->unread_bmp);
+
+    for (ULONG i = 0; i < sectors; i++) {
+        uint64_t sectaddr = reladdr + ((uint64_t)i << Vcb->sector_shift), off;
+        uint16_t stripe, first = 0, copies = 1;
+
+        if (context->type == BTRFS_BLOCK_GROUP_RAID5 || context->type == BTRFS_BLOCK_GROUP_RAID6) {
+            uint16_t data_stripes = ci->num_stripes - (context->type == BTRFS_BLOCK_GROUP_RAID6 ? 2 : 1);
+            uint16_t parity = ((sectaddr / (data_stripes * ci->stripe_len)) + data_stripes) % ci->num_stripes;
+
+            get_raid0_offset(sectaddr, ci->stripe_len, data_stripes, &off, &stripe);
+            first = (parity + ci->num_stripes - data_stripes + stripe) % ci->num_stripes;
+        } else if (context->type == BTRFS_BLOCK_GROUP_RAID10) {
+            get_raid0_offset(sectaddr, ci->stripe_len, ci->num_stripes / ci->sub_stripes, &off, &stripe);
+            first = stripe * ci->sub_stripes;
+            copies = ci->sub_stripes;
+        } else // DUP: only one of its copies was asked for
+            copies = ci->num_stripes;
+
+        for (uint16_t j = first; j < first + copies; j++) {
+            if (context->stripes[j].status == ReadDataStatus_Error || (copies == 1 && (!devices[j] || !devices[j]->devobj))) {
+                RtlSetBits(&context->unread_bmp, i, 1);
+                break;
+            }
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static __inline bool sector_unread(read_data_context* context, ULONG i) {
+    return context->unread && RtlCheckBit(&context->unread_bmp, i);
+}
+
+static bool sector_bad(device_extension* Vcb, read_data_context* context, uint8_t* buf, ULONG i, void* csum) {
+    if (csum) // if it's right, it doesn't matter where the data comes from
+        return !check_sector_csum(Vcb, buf + (i << Vcb->sector_shift), csum);
+
+    return sector_unread(context, i);
+}
+
+// What to say about data that couldn't be recovered
+static __inline NTSTATUS unrecovered_status(read_data_context* context) {
+    return NT_SUCCESS(context->Status) ? STATUS_CRC_ERROR : context->Status;
+}
+
+// The device's read failed as a whole: it may still have this one sector.
+static bool reread_sector(device_extension* Vcb, read_data_context* context, struct btrfs_chunk* ci, device** devices, uint16_t stripe,
+                          uint64_t off, uint8_t* sector, void* csum) {
+    NTSTATUS Status;
+
+    if (context->stripes[stripe].status != ReadDataStatus_Error)
+        return false;
+
+    Status = sync_read_phys(devices[stripe]->devobj, devices[stripe]->fileobj, ci->stripe[stripe].offset + off, Vcb->superblock.sectorsize,
+                            sector, false);
+
+    return NT_SUCCESS(Status) && (!csum || check_sector_csum(Vcb, sector, csum));
+}
+
 static NTSTATUS read_data_dup(device_extension* Vcb, uint8_t* buf, uint64_t addr, read_data_context* context, struct btrfs_chunk* ci,
                               device** devices, uint64_t generation) {
     bool checksum_error = false;
@@ -248,20 +322,18 @@ static NTSTATUS read_data_dup(device_extension* Vcb, uint8_t* buf, uint64_t addr
     NTSTATUS Status;
 
     for (j = 0; j < ci->num_stripes; j++) {
-        if (context->stripes[j].status == ReadDataStatus_Error) {
-            WARN("stripe %u returned error %08lx\n", j, context->stripes[j].iosb.Status);
-            log_device_error(Vcb, devices[j], BTRFS_DEV_STAT_READ_ERRS);
-            return context->stripes[j].iosb.Status;
-        } else if (context->stripes[j].status == ReadDataStatus_Success) {
+        if (context->stripes[j].status == ReadDataStatus_Success || context->stripes[j].status == ReadDataStatus_Error) {
             stripe = j;
             break;
         }
     }
 
-    if (context->stripes[stripe].status != ReadDataStatus_Success)
+    if (j == ci->num_stripes)
         return STATUS_INTERNAL_ERROR;
 
-    if (context->tree) {
+    if (context->stripes[stripe].status == ReadDataStatus_Error)
+        checksum_error = true;
+    else if (context->tree) {
         struct btrfs_header* th = (struct btrfs_header*)buf;
 
         if (th->bytenr != context->address || !check_tree_checksum(Vcb, th)) {
@@ -272,7 +344,7 @@ static NTSTATUS read_data_dup(device_extension* Vcb, uint8_t* buf, uint64_t addr
             log_device_error(Vcb, devices[stripe], BTRFS_DEV_STAT_GENERATION_ERRS);
         }
     } else if (context->csum) {
-        Status = check_csum(Vcb, buf, (ULONG)context->stripes[stripe].Irp->IoStatus.Information / context->sector_size, context->csum);
+        Status = check_csum(Vcb, buf, context->buflen >> Vcb->sector_shift, context->csum);
 
         if (Status == STATUS_CRC_ERROR) {
             checksum_error = true;
@@ -287,7 +359,7 @@ static NTSTATUS read_data_dup(device_extension* Vcb, uint8_t* buf, uint64_t addr
         return STATUS_SUCCESS;
 
     if (ci->num_stripes == 1)
-        return STATUS_CRC_ERROR;
+        return unrecovered_status(context);
 
     if (context->tree) {
         struct btrfs_header* t2;
@@ -335,14 +407,15 @@ static NTSTATUS read_data_dup(device_extension* Vcb, uint8_t* buf, uint64_t addr
         if (!recovered) {
             ERR("unrecoverable checksum error at %I64x\n", addr);
             ExFreePool(t2);
-            return STATUS_CRC_ERROR;
+            return unrecovered_status(context);
         }
 
         ExFreePool(t2);
     } else {
-        ULONG sectors = (ULONG)context->stripes[stripe].Irp->IoStatus.Information >> Vcb->sector_shift;
+        ULONG sectors = context->buflen >> Vcb->sector_shift;
         uint8_t* sector;
         void* ptr = context->csum;
+        bool rewrite = !Vcb->readonly && !devices[stripe]->readonly;
 
         sector = ExAllocatePoolWithTag(NonPagedPool, Vcb->superblock.sectorsize, ALLOC_TAG);
         if (!sector) {
@@ -351,7 +424,7 @@ static NTSTATUS read_data_dup(device_extension* Vcb, uint8_t* buf, uint64_t addr
         }
 
         for (ULONG i = 0; i < sectors; i++) {
-            if (!check_sector_csum(Vcb, buf + (i << Vcb->sector_shift), ptr)) {
+            if (sector_bad(Vcb, context, buf, i, ptr)) {
                 bool recovered = false;
 
                 for (j = 0; j < ci->num_stripes; j++) {
@@ -363,18 +436,19 @@ static NTSTATUS read_data_dup(device_extension* Vcb, uint8_t* buf, uint64_t addr
                             WARN("sync_read_phys returned %08lx\n", Status);
                             log_device_error(Vcb, devices[j], BTRFS_DEV_STAT_READ_ERRS);
                         } else {
-                            if (check_sector_csum(Vcb, sector, ptr)) {
+                            if (!ptr || check_sector_csum(Vcb, sector, ptr)) {
                                 RtlCopyMemory(buf + (i << Vcb->sector_shift), sector, Vcb->superblock.sectorsize);
                                 ERR("recovering from checksum error at %I64x, device %I64x\n", addr + ((uint64_t)i << Vcb->sector_shift), devices[stripe]->devitem.devid);
                                 recovered = true;
 
-                                if (!Vcb->readonly && !devices[stripe]->readonly) { // write good data over bad
+                                if (rewrite) { // write good data over bad
                                     Status = write_data_phys(devices[stripe]->devobj, devices[stripe]->fileobj,
                                                              ci->stripe[stripe].offset + context->stripes[stripe].stripestart + ((uint64_t)i << Vcb->sector_shift),
                                                              sector, Vcb->superblock.sectorsize);
                                     if (!NT_SUCCESS(Status)) {
                                         WARN("write_data_phys returned %08lx\n", Status);
                                         log_device_error(Vcb, devices[stripe], BTRFS_DEV_STAT_WRITE_ERRS);
+                                        rewrite = false;
                                     }
                                 }
 
@@ -386,13 +460,19 @@ static NTSTATUS read_data_dup(device_extension* Vcb, uint8_t* buf, uint64_t addr
                 }
 
                 if (!recovered) {
-                    ERR("unrecoverable checksum error at %I64x\n", addr + ((uint64_t)i << Vcb->sector_shift));
-                    ExFreePool(sector);
-                    return STATUS_CRC_ERROR;
+                    if (!reread_sector(Vcb, context, ci, devices, stripe, context->stripes[stripe].stripestart + ((uint64_t)i << Vcb->sector_shift),
+                                       sector, ptr)) {
+                        ERR("unrecoverable error at %I64x\n", addr + ((uint64_t)i << Vcb->sector_shift));
+                        ExFreePool(sector);
+                        return unrecovered_status(context);
+                    }
+
+                    RtlCopyMemory(buf + (i << Vcb->sector_shift), sector, Vcb->superblock.sectorsize);
                 }
             }
 
-            ptr = (uint8_t*)ptr + Vcb->csum_size;
+            if (ptr)
+                ptr = (uint8_t*)ptr + Vcb->csum_size;
         }
 
         ExFreePool(sector);
@@ -403,13 +483,8 @@ static NTSTATUS read_data_dup(device_extension* Vcb, uint8_t* buf, uint64_t addr
 
 static NTSTATUS read_data_raid0(device_extension* Vcb, uint8_t* buf, uint64_t addr, uint32_t length, read_data_context* context,
                                 struct btrfs_chunk* ci, device** devices, uint64_t generation, uint64_t offset) {
-    for (uint16_t i = 0; i < ci->num_stripes; i++) {
-        if (context->stripes[i].status == ReadDataStatus_Error) {
-            WARN("stripe %u returned error %08lx\n", i, context->stripes[i].iosb.Status);
-            log_device_error(Vcb, devices[i], BTRFS_DEV_STAT_READ_ERRS);
-            return context->stripes[i].iosb.Status;
-        }
-    }
+    if (!NT_SUCCESS(context->Status))
+        return context->Status;
 
     if (context->tree) { // shouldn't happen, as trees shouldn't cross stripe boundaries
         struct btrfs_header* th = (struct btrfs_header*)buf;
@@ -478,11 +553,7 @@ static NTSTATUS read_data_raid10(device_extension* Vcb, uint8_t* buf, uint64_t a
     bool checksum_error = false;
 
     for (uint16_t j = 0; j < ci->num_stripes; j++) {
-        if (context->stripes[j].status == ReadDataStatus_Error) {
-            WARN("stripe %u returned error %08lx\n", j, context->stripes[j].iosb.Status);
-            log_device_error(Vcb, devices[j], BTRFS_DEV_STAT_READ_ERRS);
-            return context->stripes[j].iosb.Status;
-        } else if (context->stripes[j].status == ReadDataStatus_Success)
+        if (context->stripes[j].status == ReadDataStatus_Success || context->stripes[j].status == ReadDataStatus_Error)
             stripe = j;
     }
 
@@ -510,7 +581,8 @@ static NTSTATUS read_data_raid10(device_extension* Vcb, uint8_t* buf, uint64_t a
             ERR("check_csum returned %08lx\n", Status);
             return Status;
         }
-    }
+    } else if (context->unread)
+        checksum_error = true;
 
     if (!checksum_error)
         return STATUS_SUCCESS;
@@ -532,14 +604,14 @@ static NTSTATUS read_data_raid10(device_extension* Vcb, uint8_t* buf, uint64_t a
         stripe *= ci->sub_stripes;
 
         for (uint16_t j = 0; j < ci->sub_stripes; j++) {
-            if (context->stripes[stripe + j].status == ReadDataStatus_Success) {
+            if (context->stripes[stripe + j].status == ReadDataStatus_Success || context->stripes[stripe + j].status == ReadDataStatus_Error) {
                 badsubstripe = j;
                 break;
             }
         }
 
         for (uint16_t j = 0; j < ci->sub_stripes; j++) {
-            if (context->stripes[stripe + j].status != ReadDataStatus_Success && devices[stripe + j] && devices[stripe + j]->devobj) {
+            if (j != badsubstripe && devices[stripe + j] && devices[stripe + j]->devobj) {
                 Status = sync_read_phys(devices[stripe + j]->devobj, devices[stripe + j]->fileobj, ci->stripe[stripe + j].offset + off,
                                         Vcb->superblock.nodesize, (uint8_t*)t2, false);
                 if (!NT_SUCCESS(Status)) {
@@ -574,7 +646,7 @@ static NTSTATUS read_data_raid10(device_extension* Vcb, uint8_t* buf, uint64_t a
         if (!recovered) {
             ERR("unrecoverable checksum error at %I64x\n", addr);
             ExFreePool(t2);
-            return STATUS_CRC_ERROR;
+            return unrecovered_status(context);
         }
 
         ExFreePool(t2);
@@ -582,6 +654,7 @@ static NTSTATUS read_data_raid10(device_extension* Vcb, uint8_t* buf, uint64_t a
         ULONG sectors = length >> Vcb->sector_shift;
         uint8_t* sector;
         void* ptr = context->csum;
+        bool rewrite = !Vcb->readonly; // until a write fails: that disk may be past repair
 
         sector = ExAllocatePoolWithTag(NonPagedPool, Vcb->superblock.sectorsize, ALLOC_TAG);
         if (!sector) {
@@ -590,7 +663,7 @@ static NTSTATUS read_data_raid10(device_extension* Vcb, uint8_t* buf, uint64_t a
         }
 
         for (ULONG i = 0; i < sectors; i++) {
-            if (!check_sector_csum(Vcb, buf + (i << Vcb->sector_shift), ptr)) {
+            if (sector_bad(Vcb, context, buf, i, ptr)) {
                 uint64_t off;
                 uint16_t stripe2, badsubstripe = 0;
                 bool recovered = false;
@@ -601,33 +674,35 @@ static NTSTATUS read_data_raid10(device_extension* Vcb, uint8_t* buf, uint64_t a
                 stripe2 *= ci->sub_stripes;
 
                 for (uint16_t j = 0; j < ci->sub_stripes; j++) {
-                    if (context->stripes[stripe2 + j].status == ReadDataStatus_Success) {
+                    if (context->stripes[stripe2 + j].status == ReadDataStatus_Success || context->stripes[stripe2 + j].status == ReadDataStatus_Error) {
                         badsubstripe = j;
                         break;
                     }
                 }
 
-                log_device_error(Vcb, devices[stripe2 + badsubstripe], BTRFS_DEV_STAT_CORRUPTION_ERRS);
+                if (!sector_unread(context, i))
+                    log_device_error(Vcb, devices[stripe2 + badsubstripe], BTRFS_DEV_STAT_CORRUPTION_ERRS);
 
                 for (uint16_t j = 0; j < ci->sub_stripes; j++) {
-                    if (context->stripes[stripe2 + j].status != ReadDataStatus_Success && devices[stripe2 + j] && devices[stripe2 + j]->devobj) {
+                    if (j != badsubstripe && devices[stripe2 + j] && devices[stripe2 + j]->devobj) {
                         Status = sync_read_phys(devices[stripe2 + j]->devobj, devices[stripe2 + j]->fileobj, ci->stripe[stripe2 + j].offset + off,
                                                 Vcb->superblock.sectorsize, sector, false);
                         if (!NT_SUCCESS(Status)) {
                             WARN("sync_read_phys returned %08lx\n", Status);
                             log_device_error(Vcb, devices[stripe2 + j], BTRFS_DEV_STAT_READ_ERRS);
                         } else {
-                            if (check_sector_csum(Vcb, sector, ptr)) {
+                            if (!ptr || check_sector_csum(Vcb, sector, ptr)) {
                                 RtlCopyMemory(buf + (i << Vcb->sector_shift), sector, Vcb->superblock.sectorsize);
                                 ERR("recovering from checksum error at %I64x, device %I64x\n", addr + ((uint64_t)i << Vcb->sector_shift), devices[stripe2 + j]->devitem.devid);
                                 recovered = true;
 
-                                if (!Vcb->readonly && !devices[stripe2 + badsubstripe]->readonly && devices[stripe2 + badsubstripe]->devobj) { // write good data over bad
+                                if (rewrite && !devices[stripe2 + badsubstripe]->readonly && devices[stripe2 + badsubstripe]->devobj) { // write good data over bad
                                     Status = write_data_phys(devices[stripe2 + badsubstripe]->devobj, devices[stripe2 + badsubstripe]->fileobj,
                                                              ci->stripe[stripe2 + badsubstripe].offset + off, sector, Vcb->superblock.sectorsize);
                                     if (!NT_SUCCESS(Status)) {
                                         WARN("write_data_phys returned %08lx\n", Status);
-                                        log_device_error(Vcb, devices[stripe2 + badsubstripe], BTRFS_DEV_STAT_READ_ERRS);
+                                        log_device_error(Vcb, devices[stripe2 + badsubstripe], BTRFS_DEV_STAT_WRITE_ERRS);
+                                        rewrite = false;
                                     }
                                 }
 
@@ -639,13 +714,18 @@ static NTSTATUS read_data_raid10(device_extension* Vcb, uint8_t* buf, uint64_t a
                 }
 
                 if (!recovered) {
-                    ERR("unrecoverable checksum error at %I64x\n", addr + ((uint64_t)i << Vcb->sector_shift));
-                    ExFreePool(sector);
-                    return STATUS_CRC_ERROR;
+                    if (!reread_sector(Vcb, context, ci, devices, stripe2 + badsubstripe, off, sector, ptr)) {
+                        ERR("unrecoverable error at %I64x\n", addr + ((uint64_t)i << Vcb->sector_shift));
+                        ExFreePool(sector);
+                        return unrecovered_status(context);
+                    }
+
+                    RtlCopyMemory(buf + (i << Vcb->sector_shift), sector, Vcb->superblock.sectorsize);
                 }
             }
 
-            ptr = (uint8_t*)ptr + Vcb->csum_size;
+            if (ptr)
+                ptr = (uint8_t*)ptr + Vcb->csum_size;
         }
 
         ExFreePool(sector);
@@ -662,11 +742,7 @@ static NTSTATUS read_data_raid5(device_extension* Vcb, uint8_t* buf, uint64_t ad
     bool no_success = true;
 
     for (j = 0; j < ci->num_stripes; j++) {
-        if (context->stripes[j].status == ReadDataStatus_Error) {
-            WARN("stripe %u returned error %08lx\n", j, context->stripes[j].iosb.Status);
-            log_device_error(Vcb, devices[j], BTRFS_DEV_STAT_READ_ERRS);
-            return context->stripes[j].iosb.Status;
-        } else if (context->stripes[j].status == ReadDataStatus_Success) {
+        if (context->stripes[j].status == ReadDataStatus_Success) {
             stripe = j;
             no_success = false;
         }
@@ -703,8 +779,12 @@ static NTSTATUS read_data_raid5(device_extension* Vcb, uint8_t* buf, uint64_t ad
                     uint64_t start = max(runstart, addr);
                     uint64_t end = min(runend, addr + length);
 
-                    if (end > start)
+                    if (end > start) {
                         RtlCopyMemory(buf + start - addr, &ps->data[start - ps->address], (ULONG)(end - start));
+
+                        if (context->unread)
+                            RtlClearBits(&context->unread_bmp, (ULONG)((start - addr) >> Vcb->sector_shift), (ULONG)((end - start) >> Vcb->sector_shift));
+                    }
 
                     runlength = RtlFindNextForwardRunClear(&ps->bmp, index + runlength, &index);
                 }
@@ -740,7 +820,7 @@ static NTSTATUS read_data_raid5(device_extension* Vcb, uint8_t* buf, uint64_t ad
             ERR("check_csum returned %08lx\n", Status);
             return Status;
         }
-    } else if (degraded)
+    } else if (context->unread)
         checksum_error = true;
 
     if (!checksum_error)
@@ -819,7 +899,7 @@ static NTSTATUS read_data_raid5(device_extension* Vcb, uint8_t* buf, uint64_t ad
         if (!recovered) {
             ERR("unrecoverable checksum error at %I64x\n", addr);
             ExFreePool(t2);
-            return STATUS_CRC_ERROR;
+            return unrecovered_status(context);
         }
 
         ExFreePool(t2);
@@ -827,6 +907,7 @@ static NTSTATUS read_data_raid5(device_extension* Vcb, uint8_t* buf, uint64_t ad
         ULONG sectors = length >> Vcb->sector_shift;
         uint8_t* sector;
         void* ptr = context->csum;
+        bool rewrite = !Vcb->readonly; // until a write fails: that disk may be past repair
 
         sector = ExAllocatePoolWithTag(NonPagedPool, Vcb->superblock.sectorsize * 2, ALLOC_TAG);
         if (!sector) {
@@ -845,10 +926,10 @@ static NTSTATUS read_data_raid5(device_extension* Vcb, uint8_t* buf, uint64_t ad
 
             stripe = (parity + stripe + 1) % ci->num_stripes;
 
-            if (!devices[stripe] || !devices[stripe]->devobj || (ptr && !check_sector_csum(Vcb, buf + (i << Vcb->sector_shift), ptr))) {
+            if (sector_bad(Vcb, context, buf, i, ptr)) {
                 bool recovered = false, first = true, failed = false;
 
-                if (devices[stripe] && devices[stripe]->devobj)
+                if (!sector_unread(context, i) && devices[stripe] && devices[stripe]->devobj)
                     log_device_error(Vcb, devices[stripe], BTRFS_DEV_STAT_READ_ERRS);
 
                 for (j = 0; j < ci->num_stripes; j++) {
@@ -892,21 +973,26 @@ static NTSTATUS read_data_raid5(device_extension* Vcb, uint8_t* buf, uint64_t ad
 
                         recovered = true;
 
-                        if (!Vcb->readonly && devices[stripe] && !devices[stripe]->readonly && devices[stripe]->devobj) { // write good data over bad
+                        if (rewrite && devices[stripe] && !devices[stripe]->readonly && devices[stripe]->devobj) { // write good data over bad
                             Status = write_data_phys(devices[stripe]->devobj, devices[stripe]->fileobj, ci->stripe[stripe].offset + off,
                                                      sector, Vcb->superblock.sectorsize);
                             if (!NT_SUCCESS(Status)) {
                                 WARN("write_data_phys returned %08lx\n", Status);
                                 log_device_error(Vcb, devices[stripe], BTRFS_DEV_STAT_WRITE_ERRS);
+                                rewrite = false;
                             }
                         }
                     }
                 }
 
                 if (!recovered) {
-                    ERR("unrecoverable checksum error at %I64x\n", addr + ((uint64_t)i << Vcb->sector_shift));
-                    ExFreePool(sector);
-                    return STATUS_CRC_ERROR;
+                    if (!reread_sector(Vcb, context, ci, devices, stripe, off, sector, ptr)) {
+                        ERR("unrecoverable error at %I64x\n", addr + ((uint64_t)i << Vcb->sector_shift));
+                        ExFreePool(sector);
+                        return unrecovered_status(context);
+                    }
+
+                    RtlCopyMemory(buf + (i << Vcb->sector_shift), sector, Vcb->superblock.sectorsize);
                 }
             }
 
@@ -1006,13 +1092,7 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
     bool no_success = true;
 
     for (j = 0; j < ci->num_stripes; j++) {
-        if (context->stripes[j].status == ReadDataStatus_Error) {
-            WARN("stripe %u returned error %08lx\n", j, context->stripes[j].iosb.Status);
-
-            if (devices[j])
-                log_device_error(Vcb, devices[j], BTRFS_DEV_STAT_READ_ERRS);
-            return context->stripes[j].iosb.Status;
-        } else if (context->stripes[j].status == ReadDataStatus_Success) {
+        if (context->stripes[j].status == ReadDataStatus_Success) {
             stripe = j;
             no_success = false;
         }
@@ -1049,8 +1129,12 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
                     uint64_t start = max(runstart, addr);
                     uint64_t end = min(runend, addr + length);
 
-                    if (end > start)
+                    if (end > start) {
                         RtlCopyMemory(buf + start - addr, &ps->data[start - ps->address], (ULONG)(end - start));
+
+                        if (context->unread)
+                            RtlClearBits(&context->unread_bmp, (ULONG)((start - addr) >> Vcb->sector_shift), (ULONG)((end - start) >> Vcb->sector_shift));
+                    }
 
                     runlength = RtlFindNextForwardRunClear(&ps->bmp, index + runlength, &index);
                 }
@@ -1086,7 +1170,7 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
             ERR("check_csum returned %08lx\n", Status);
             return Status;
         }
-    } else if (degraded)
+    } else if (context->unread)
         checksum_error = true;
 
     if (!checksum_error)
@@ -1184,7 +1268,7 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
                                             Vcb->superblock.nodesize, sector + ((ci->num_stripes - 1) * Vcb->superblock.nodesize), false);
                     if (!NT_SUCCESS(Status)) {
                         ERR("sync_read_phys returned %08lx\n", Status);
-                        log_device_error(Vcb, devices[j], BTRFS_DEV_STAT_READ_ERRS);
+                        log_device_error(Vcb, devices[parity2], BTRFS_DEV_STAT_READ_ERRS);
                     } else
                         read_q = true;
                 }
@@ -1270,7 +1354,7 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
         if (!recovered) {
             ERR("unrecoverable checksum error at %I64x\n", addr);
             ExFreePool(sector);
-            return STATUS_CRC_ERROR;
+            return unrecovered_status(context);
         }
 
         ExFreePool(sector);
@@ -1278,6 +1362,7 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
         ULONG sectors = length >> Vcb->sector_shift;
         uint8_t* sector;
         void* ptr = context->csum;
+        bool rewrite = !Vcb->readonly; // until a write fails: that disk may be past repair
 
         sector = ExAllocatePoolWithTag(NonPagedPool, (ci->num_stripes + 2) << Vcb->sector_shift, ALLOC_TAG);
         if (!sector) {
@@ -1297,12 +1382,12 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
 
             physstripe = (parity2 + stripe + 1) % ci->num_stripes;
 
-            if (!devices[physstripe] || !devices[physstripe]->devobj || (context->csum && !check_sector_csum(Vcb, buf + (i << Vcb->sector_shift), ptr))) {
+            if (sector_bad(Vcb, context, buf, i, ptr)) {
                 uint16_t error_stripe = 0;
                 bool recovered = false, failed = false;
                 ULONG num_errors = 0;
 
-                if (devices[physstripe] && devices[physstripe]->devobj)
+                if (!sector_unread(context, i) && devices[physstripe] && devices[physstripe]->devobj)
                     log_device_error(Vcb, devices[physstripe], BTRFS_DEV_STAT_READ_ERRS);
 
                 j = (parity2 + 1) % ci->num_stripes;
@@ -1355,12 +1440,13 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
 
                             recovered = true;
 
-                            if (!Vcb->readonly && devices[physstripe] && devices[physstripe]->devobj && !devices[physstripe]->readonly) { // write good data over bad
+                            if (rewrite && devices[physstripe] && devices[physstripe]->devobj && !devices[physstripe]->readonly) { // write good data over bad
                                 Status = write_data_phys(devices[physstripe]->devobj, devices[physstripe]->fileobj, ci->stripe[physstripe].offset + off,
                                                          sector + ((unsigned int)stripe << Vcb->sector_shift), Vcb->superblock.sectorsize);
                                 if (!NT_SUCCESS(Status)) {
                                     WARN("write_data_phys returned %08lx\n", Status);
                                     log_device_error(Vcb, devices[physstripe], BTRFS_DEV_STAT_WRITE_ERRS);
+                                    rewrite = false;
                                 }
                             }
                         }
@@ -1383,10 +1469,7 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
                             if (num_errors == 1) {
                                 raid6_recover2(sector, ci->num_stripes, Vcb->superblock.sectorsize, stripe, error_stripe, sector + ((unsigned int)ci->num_stripes << Vcb->sector_shift));
 
-                                if (!devices[physstripe] || !devices[physstripe]->devobj)
-                                    recovered = true;
-                                else
-                                    recovered = check_sector_csum(Vcb, sector + ((unsigned int)ci->num_stripes << Vcb->sector_shift), ptr);
+                                recovered = !ptr || check_sector_csum(Vcb, sector + ((unsigned int)ci->num_stripes << Vcb->sector_shift), ptr);
                             } else {
                                 for (j = 0; j < ci->num_stripes - 1; j++) {
                                     if (j != stripe) {
@@ -1411,12 +1494,13 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
 
                             RtlCopyMemory(buf + (i << Vcb->sector_shift), sector + ((unsigned int)ci->num_stripes << Vcb->sector_shift), Vcb->superblock.sectorsize);
 
-                            if (!Vcb->readonly && devices[physstripe] && devices[physstripe]->devobj && !devices[physstripe]->readonly) { // write good data over bad
+                            if (rewrite && devices[physstripe] && devices[physstripe]->devobj && !devices[physstripe]->readonly) { // write good data over bad
                                 Status = write_data_phys(devices[physstripe]->devobj, devices[physstripe]->fileobj, ci->stripe[physstripe].offset + off,
                                                          sector + ((unsigned int)ci->num_stripes << Vcb->sector_shift), Vcb->superblock.sectorsize);
                                 if (!NT_SUCCESS(Status)) {
                                     WARN("write_data_phys returned %08lx\n", Status);
                                     log_device_error(Vcb, devices[physstripe], BTRFS_DEV_STAT_WRITE_ERRS);
+                                    rewrite = false;
                                 }
                             }
 
@@ -1450,12 +1534,13 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
                                 }
                             }
 
-                            if (!Vcb->readonly && devices[error_stripe_phys] && devices[error_stripe_phys]->devobj && !devices[error_stripe_phys]->readonly) { // write good data over bad
+                            if (rewrite && devices[error_stripe_phys] && devices[error_stripe_phys]->devobj && !devices[error_stripe_phys]->readonly) { // write good data over bad
                                 Status = write_data_phys(devices[error_stripe_phys]->devobj, devices[error_stripe_phys]->fileobj, ci->stripe[error_stripe_phys].offset + off,
                                                          sector + ((unsigned int)error_stripe << Vcb->sector_shift), Vcb->superblock.sectorsize);
                                 if (!NT_SUCCESS(Status)) {
                                     WARN("write_data_phys returned %08lx\n", Status);
                                     log_device_error(Vcb, devices[error_stripe_phys], BTRFS_DEV_STAT_WRITE_ERRS);
+                                    rewrite = false;
                                 }
                             }
                         }
@@ -1463,9 +1548,13 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
                 }
 
                 if (!recovered) {
-                    ERR("unrecoverable checksum error at %I64x\n", addr + ((uint64_t)i << Vcb->sector_shift));
-                    ExFreePool(sector);
-                    return STATUS_CRC_ERROR;
+                    if (!reread_sector(Vcb, context, ci, devices, physstripe, off, sector, ptr)) {
+                        ERR("unrecoverable error at %I64x\n", addr + ((uint64_t)i << Vcb->sector_shift));
+                        ExFreePool(sector);
+                        return unrecovered_status(context);
+                    }
+
+                    RtlCopyMemory(buf + (i << Vcb->sector_shift), sector, Vcb->superblock.sectorsize);
                 }
             }
 
@@ -2624,82 +2713,68 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         }
     }
 
+    // Any other error is what the other copies, or the parity, are for.
+
+    for (i = 0; i < ci->num_stripes; i++) {
+        if (context.stripes[i].status == ReadDataStatus_Error) {
+            WARN("stripe %u returned error %08lx\n", i, context.stripes[i].iosb.Status);
+            log_device_error(Vcb, devices[i], BTRFS_DEV_STAT_READ_ERRS);
+            context.Status = context.stripes[i].iosb.Status;
+        }
+    }
+
+    if (!is_tree && (missing_devices > 0 || !NT_SUCCESS(context.Status))) {
+        Status = find_unread_sectors(Vcb, addr - offset, length, &context, ci, devices);
+        if (!NT_SUCCESS(Status))
+            goto exit;
+    }
+
     if (type == BTRFS_BLOCK_GROUP_RAID0) {
         Status = read_data_raid0(Vcb, file_read ? context.va : buf, addr, length, &context, ci, devices, generation, offset);
         if (!NT_SUCCESS(Status)) {
             ERR("read_data_raid0 returned %08lx\n", Status);
-
-            if (file_read)
-                ExFreePool(context.va);
-
             goto exit;
         }
 
-        if (file_read) {
+        if (file_read)
             RtlCopyMemory(buf, context.va, length);
-            ExFreePool(context.va);
-        }
     } else if (type == BTRFS_BLOCK_GROUP_RAID10) {
         Status = read_data_raid10(Vcb, file_read ? context.va : buf, addr, length, &context, ci, devices, generation, offset);
 
         if (!NT_SUCCESS(Status)) {
             ERR("read_data_raid10 returned %08lx\n", Status);
-
-            if (file_read)
-                ExFreePool(context.va);
-
             goto exit;
         }
 
-        if (file_read) {
+        if (file_read)
             RtlCopyMemory(buf, context.va, length);
-            ExFreePool(context.va);
-        }
     } else if (type == BTRFS_BLOCK_GROUP_DUP) {
         Status = read_data_dup(Vcb, file_read ? context.va : buf, addr, &context, ci, devices, generation);
         if (!NT_SUCCESS(Status)) {
             ERR("read_data_dup returned %08lx\n", Status);
-
-            if (file_read)
-                ExFreePool(context.va);
-
             goto exit;
         }
 
-        if (file_read) {
+        if (file_read)
             RtlCopyMemory(buf, context.va, length);
-            ExFreePool(context.va);
-        }
     } else if (type == BTRFS_BLOCK_GROUP_RAID5) {
         Status = read_data_raid5(Vcb, file_read ? context.va : buf, addr, length, &context, ci, devices, offset, generation, c, missing_devices > 0 ? true : false);
         if (!NT_SUCCESS(Status)) {
             ERR("read_data_raid5 returned %08lx\n", Status);
-
-            if (file_read)
-                ExFreePool(context.va);
-
             goto exit;
         }
 
-        if (file_read) {
+        if (file_read)
             RtlCopyMemory(buf, context.va, length);
-            ExFreePool(context.va);
-        }
     } else if (type == BTRFS_BLOCK_GROUP_RAID6) {
         Status = read_data_raid6(Vcb, file_read ? context.va : buf, addr, length, &context, ci, devices, offset, generation, c, missing_devices > 0 ? true : false);
         if (!NT_SUCCESS(Status)) {
             ERR("read_data_raid6 returned %08lx\n", Status);
-
-            if (file_read)
-                ExFreePool(context.va);
-
             goto exit;
         }
 
-        if (file_read) {
+        if (file_read)
             RtlCopyMemory(buf, context.va, length);
-            ExFreePool(context.va);
-        }
     }
 
 exit:
@@ -2723,6 +2798,12 @@ exit:
         if (context.stripes[i].Irp)
             IoFreeIrp(context.stripes[i].Irp);
     }
+
+    if (file_read && context.va)
+        ExFreePool(context.va);
+
+    if (context.unread)
+        ExFreePool(context.unread);
 
     ExFreePool(context.stripes);
 
