@@ -57,7 +57,7 @@ static NTSTATUS get_file_ids(PFILE_OBJECT FileObject, void* data, ULONG length) 
 
     fcb = FileObject->FsContext;
 
-    if (!fcb)
+    if (!fcb || fcb == fcb->Vcb->volume_fcb)
         return STATUS_INVALID_PARAMETER;
 
     bgfi = data;
@@ -1177,7 +1177,7 @@ static NTSTATUS get_inode_info(PFILE_OBJECT FileObject, void* data, ULONG length
 
     fcb = FileObject->FsContext;
 
-    if (!fcb)
+    if (!fcb || fcb == fcb->Vcb->volume_fcb)
         return STATUS_INVALID_PARAMETER;
 
     ccb = FileObject->FsContext2;
@@ -1334,7 +1334,7 @@ static NTSTATUS set_inode_info(PFILE_OBJECT FileObject, void* data, ULONG length
 
     fcb = FileObject->FsContext;
 
-    if (!fcb)
+    if (!fcb || fcb == fcb->Vcb->volume_fcb)
         return STATUS_INVALID_PARAMETER;
 
     ccb = FileObject->FsContext2;
@@ -2354,6 +2354,9 @@ static NTSTATUS get_object_id(PFILE_OBJECT FileObject, FILE_OBJECTID_BUFFER* buf
         ERR("FCB was NULL\n");
         return STATUS_INVALID_PARAMETER;
     }
+
+    if (fcb == fcb->Vcb->volume_fcb)
+        return STATUS_INVALID_PARAMETER;
 
     ExAcquireResourceSharedLite(fcb->Header.Resource, true);
 
