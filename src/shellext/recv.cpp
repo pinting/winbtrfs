@@ -348,6 +348,13 @@ void BtrfsRecv::cmd_mkfile(btrfs_cmd_header* cmd, uint8_t* data) {
     memcpy(bmn->name, nameu.c_str(), bmn->namelen);
 
     Status = NtFsControlFile(dir, nullptr, nullptr, nullptr, &iosb, FSCTL_BTRFS_MKNOD, bmn, (ULONG)bmnsize, nullptr, 0);
+
+    // Another file can have the number: the parent may have been received by Linux, which doesn't keep them.
+    if (Status == STATUS_OBJECT_NAME_COLLISION) {
+        bmn->inode = 0;
+        Status = NtFsControlFile(dir, nullptr, nullptr, nullptr, &iosb, FSCTL_BTRFS_MKNOD, bmn, (ULONG)bmnsize, nullptr, 0);
+    }
+
     if (!NT_SUCCESS(Status)) {
         free(bmn);
         throw string_error(IDS_RECV_MKNOD_FAILED, Status, format_ntstatus(Status).c_str());
