@@ -4012,8 +4012,8 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
         hl->parent = fileref->parent->fcb->inode;
         hl->index = fileref->dc->index;
 
-        hl->name.Length = hl->name.MaximumLength = fnus.Length;
-        hl->name.Buffer = ExAllocatePoolWithTag(PagedPool, fnus.Length, ALLOC_TAG);
+        hl->name.Length = hl->name.MaximumLength = fileref->dc->name.Length;
+        hl->name.Buffer = ExAllocatePoolWithTag(PagedPool, hl->name.MaximumLength, ALLOC_TAG);
 
         if (!hl->name.Buffer) {
             ERR("out of memory\n");
@@ -4022,7 +4022,7 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
             goto end;
         }
 
-        RtlCopyMemory(hl->name.Buffer, fnus.Buffer, fnus.Length);
+        RtlCopyMemory(hl->name.Buffer, fileref->dc->name.Buffer, fileref->dc->name.Length);
 
         hl->utf8.Length = hl->utf8.MaximumLength = fileref->dc->utf8.Length;
         hl->utf8.Buffer = ExAllocatePoolWithTag(PagedPool, hl->utf8.MaximumLength, ALLOC_TAG);
