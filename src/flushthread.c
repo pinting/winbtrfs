@@ -3145,6 +3145,7 @@ static NTSTATUS split_tree_at(device_extension* Vcb, tree* t, tree_data* newfirs
     nt->has_address = false;
     nt->Vcb = Vcb;
     nt->parent = t->parent;
+    nt->paritem = NULL; // until it has one: free_tree looks at it if memory runs out before that
 
 #ifdef DEBUG_PARANOID
     if (nt->parent && nt->parent->header.level <= nt->header.level) int3;
