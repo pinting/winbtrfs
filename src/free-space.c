@@ -2374,6 +2374,16 @@ static NTSTATUS update_chunk_cache_tree(device_extension* Vcb, chunk* c, PIRP Ir
         return Status;
     }
 
+    // A new chunk has no items yet: what was found then is the last one of the chunk before it.
+    while (tp.item->key.objectid < c->offset) {
+        traverse_ptr next_tp;
+
+        if (!find_next_item(Vcb, &tp, &next_tp, false, Irp))
+            goto after_tree_walk;
+
+        tp = next_tp;
+    }
+
     while (!IsListEmpty(&space_list) && tp.item->key.objectid < c->offset + c->chunk_item->length) {
         traverse_ptr next_tp;
 
