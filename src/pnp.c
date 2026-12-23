@@ -583,6 +583,75 @@ static NTSTATUS pnp_device_usage_notification(PDEVICE_OBJECT DeviceObject, PIRP 
     return IoCallDriver(Vcb->Vpb->RealDevice, Irp);
 }
 
+/* Which device is a file of ours on? Windows asks this for a program that wants to hear of the device's removal
+ * (RegisterDeviceNotification with a handle, as Explorer does for each folder it shows). A volume mounted on our own
+ * volume device would name that device's PDO, which isn't part of any disk: the program never heard that the disk
+ * was to be removed, kept its handles, and "Safely remove" was refused for them. So it's the device that the
+ * volume is stored on; of several, the first.
+ * Returns false if there's no such answer. */
+static bool query_target_device(device_extension* Vcb, PIRP Irp) {
+    PIO_STACK_LOCATION IrpSp;
+    PFILE_OBJECT fileobj = NULL;
+    PDEVICE_OBJECT devobj;
+    PIRP Irp2;
+    KEVENT event;
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS Status;
+
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+
+    if (!Vcb->removing) {
+        for (LIST_ENTRY* le = Vcb->devices.Flink; le != &Vcb->devices; le = le->Flink) {
+            device* dev = CONTAINING_RECORD(le, device, list_entry);
+
+            if (dev->devobj && dev->fileobj) {
+                fileobj = dev->fileobj;
+                ObReferenceObject(fileobj);
+                break;
+            }
+        }
+    }
+
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    if (!fileobj)
+        return false;
+
+    devobj = IoGetRelatedDeviceObject(fileobj);
+
+    KeInitializeEvent(&event, NotificationEvent, false);
+
+    Irp2 = IoBuildSynchronousFsdRequest(IRP_MJ_PNP, devobj, NULL, 0, NULL, &event, &iosb);
+    if (!Irp2) {
+        ObDereferenceObject(fileobj);
+        return false;
+    }
+
+    Irp2->IoStatus.Status = STATUS_NOT_SUPPORTED;
+    Irp2->IoStatus.Information = 0;
+
+    IrpSp = IoGetNextIrpStackLocation(Irp2);
+    IrpSp->MinorFunction = IRP_MN_QUERY_DEVICE_RELATIONS;
+    IrpSp->Parameters.QueryDeviceRelations.Type = TargetDeviceRelation;
+    IrpSp->FileObject = fileobj;
+
+    Status = IoCallDriver(devobj, Irp2);
+
+    if (Status == STATUS_PENDING) {
+        KeWaitForSingleObject(&event, Executive, KernelMode, false, NULL);
+        Status = iosb.Status;
+    }
+
+    ObDereferenceObject(fileobj);
+
+    if (!NT_SUCCESS(Status) || iosb.Information == 0)
+        return false;
+
+    Irp->IoStatus.Information = iosb.Information; // the list, and its reference to the PDO, are the caller's
+
+    return true;
+}
+
 _Dispatch_type_(IRP_MJ_PNP)
 _Function_class_(DRIVER_DISPATCH)
 NTSTATUS __stdcall drv_pnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
@@ -656,6 +725,13 @@ NTSTATUS __stdcall drv_pnp(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             goto exit;
 
         default:
+            // (without a file, it isn't a program that asks: the volume device itself is right for that)
+            if (IrpSp->MinorFunction == IRP_MN_QUERY_DEVICE_RELATIONS && IrpSp->Parameters.QueryDeviceRelations.Type == TargetDeviceRelation &&
+                IrpSp->FileObject && Vcb->vde && query_target_device(Vcb, Irp)) {
+                Status = STATUS_SUCCESS;
+                break;
+            }
+
             TRACE("passing minor function 0x%x on\n", IrpSp->MinorFunction);
 
             IoSkipCurrentIrpStackLocation(Irp);
