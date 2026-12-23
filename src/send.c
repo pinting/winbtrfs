@@ -3300,19 +3300,6 @@ static void __stdcall send_thread(void* ctx) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
 
-    InterlockedIncrement(&context->root->send_ops);
-
-    if (context->parent)
-        InterlockedIncrement(&context->parent->send_ops);
-
-    if (context->clones) {
-        ULONG i;
-
-        for (i = 0; i < context->num_clones; i++) {
-            InterlockedIncrement(&context->clones[i]->send_ops);
-        }
-    }
-
     ExAcquireResourceExclusiveLite(&context->Vcb->tree_lock, true);
 
     flush_subvol_fcbs(context->root);
@@ -4051,6 +4038,16 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
 
     InterlockedIncrement(&Vcb->running_sends);
 
+    // From here on, the subvolumes can't be deleted or made writable.
+    InterlockedIncrement(&context->root->send_ops);
+
+    if (context->parent)
+        InterlockedIncrement(&context->parent->send_ops);
+
+    for (ULONG i = 0; i < num_clones; i++) {
+        InterlockedIncrement(&clones[i]->send_ops);
+    }
+
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
 
     Status = PsCreateSystemThread(&send->thread, 0, &oa, NULL, NULL, send_thread, context);
@@ -4058,6 +4055,15 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
         ERR("PsCreateSystemThread returned %08lx\n", Status);
         ccb->send = NULL;
         InterlockedDecrement(&Vcb->running_sends);
+        InterlockedDecrement(&context->root->send_ops);
+
+        if (context->parent)
+            InterlockedDecrement(&context->parent->send_ops);
+
+        for (ULONG i = 0; i < num_clones; i++) {
+            InterlockedDecrement(&clones[i]->send_ops);
+        }
+
         ExFreePool(send);
         ExFreePool(context->data);
         ExFreePool(context);
