@@ -21,6 +21,7 @@
 typedef struct send_dir {
     LIST_ENTRY list_entry;
     uint64_t inode;
+    uint64_t gen;
     bool dummy;
     struct btrfs_timespec atime;
     struct btrfs_timespec mtime;
@@ -34,6 +35,7 @@ typedef struct send_dir {
 typedef struct {
     LIST_ENTRY list_entry;
     uint64_t inode;
+    uint64_t gen;
     bool dir;
     send_dir* sd;
     char tmpname[64];
@@ -115,7 +117,7 @@ typedef struct {
 #define MAX_SEND_WRITE 0xc000 // 48 KB
 #define SEND_BUFFER_LENGTH 0x100000 // 1 MB
 
-static NTSTATUS find_send_dir(send_context* context, uint64_t dir, uint64_t generation, send_dir** psd, bool* added_dummy);
+static NTSTATUS find_send_dir(send_context* context, uint64_t dir, bool tree2, send_dir** psd, bool* added_dummy);
 static NTSTATUS wait_for_flush(send_context* context);
 
 static void send_command(send_context* context, uint16_t cmd) {
@@ -237,13 +239,13 @@ static void add_orphan(send_context* context, orphan* o) {
     InsertTailList(&context->orphans, &o->list_entry);
 }
 
-static orphan* find_orphan(send_context* context, uint64_t inode) {
+static orphan* find_orphan(send_context* context, uint64_t inode, uint64_t gen) {
     LIST_ENTRY* le = context->orphans.Flink;
 
     while (le != &context->orphans) {
         orphan* o = CONTAINING_RECORD(le, orphan, list_entry);
 
-        if (o->inode == inode)
+        if (o->inode == inode && o->gen == gen)
             return o;
         else if (o->inode > inode)
             break;
@@ -322,7 +324,7 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
         context->lastinode.gen = ii2->generation;
         context->lastinode.mode = ii2->mode;
         context->lastinode.flags = ii2->flags;
-        context->lastinode.o = find_orphan(context, tp2->item->key.objectid);
+        context->lastinode.o = find_orphan(context, tp2->item->key.objectid, ii2->generation);
         context->lastinode.sd = NULL;
 
         return STATUS_SUCCESS;
@@ -374,10 +376,10 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
 
         context->lastinode.new = false;
 
-        context->lastinode.o = find_orphan(context, tp->item->key.objectid);
+        context->lastinode.o = find_orphan(context, tp->item->key.objectid, ii->generation);
 
         if (S_ISDIR(ii->mode) && tp->item->key.objectid != BTRFS_FIRST_FREE_OBJECTID) {
-            Status = find_send_dir(context, tp->item->key.objectid, ii->generation, &context->lastinode.sd, NULL);
+            Status = find_send_dir(context, tp->item->key.objectid, false, &context->lastinode.sd, NULL);
             if (!NT_SUCCESS(Status)) {
                 ERR("find_send_dir returned %08lx\n", Status);
                 return Status;
@@ -404,23 +406,15 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
 
         // skip creating orphan directory if we've already done so
         if (S_ISDIR(ii->mode)) {
-            LIST_ENTRY* le;
+            orphan* o2 = find_orphan(context, tp->item->key.objectid, ii->generation);
 
-            le = context->orphans.Flink;
-            while (le != &context->orphans) {
-                orphan* o2 = CONTAINING_RECORD(le, orphan, list_entry);
-
-                if (o2->inode == tp->item->key.objectid) {
-                    context->lastinode.o = o2;
-                    o2->sd->atime = ii->atime;
-                    o2->sd->mtime = ii->mtime;
-                    o2->sd->ctime = ii->ctime;
-                    o2->sd->dummy = false;
-                    return STATUS_SUCCESS;
-                } else if (o2->inode > tp->item->key.objectid)
-                    break;
-
-                le = le->Flink;
+            if (o2) {
+                context->lastinode.o = o2;
+                o2->sd->atime = ii->atime;
+                o2->sd->mtime = ii->mtime;
+                o2->sd->ctime = ii->ctime;
+                o2->sd->dummy = false;
+                return STATUS_SUCCESS;
             }
         }
 
@@ -471,7 +465,7 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
         send_command_finish(context, pos);
 
         if (S_ISDIR(ii->mode)) {
-            Status = find_send_dir(context, tp->item->key.objectid, ii->generation, &sd, NULL);
+            Status = find_send_dir(context, tp->item->key.objectid, false, &sd, NULL);
             if (!NT_SUCCESS(Status)) {
                 ERR("find_send_dir returned %08lx\n", Status);
                 return Status;
@@ -493,6 +487,7 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
         }
 
         o->inode = tp->item->key.objectid;
+        o->gen = ii->generation;
         o->dir = (S_ISDIR(ii->mode) && ii->size > 0) ? true : false;
         strcpy(o->tmpname, name);
         o->sd = sd;
@@ -512,7 +507,7 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS send_add_dir(send_context* context, uint64_t inode, send_dir* parent, char* name, uint16_t namelen, bool dummy, LIST_ENTRY* lastentry, send_dir** psd) {
+static NTSTATUS send_add_dir(send_context* context, uint64_t inode, uint64_t gen, send_dir* parent, char* name, uint16_t namelen, bool dummy, LIST_ENTRY* lastentry, send_dir** psd) {
     LIST_ENTRY* le;
     send_dir* sd = ExAllocatePoolWithTag(PagedPool, sizeof(send_dir), ALLOC_TAG);
 
@@ -522,6 +517,7 @@ static NTSTATUS send_add_dir(send_context* context, uint64_t inode, send_dir* pa
     }
 
     sd->inode = inode;
+    sd->gen = gen;
     sd->dummy = dummy;
     sd->parent = parent;
 
@@ -705,10 +701,61 @@ static void send_utimes_command_dir(send_context* context, send_dir* sd, struct 
     send_command_finish(context, pos);
 }
 
-static NTSTATUS find_send_dir(send_context* context, uint64_t dir, uint64_t generation, send_dir** psd, bool* added_dummy) {
+// Returns 0 if there's no such inode.
+static NTSTATUS get_inode_gen(send_context* context, root* r, uint64_t inode, uint64_t* gen) {
+    NTSTATUS Status;
+    struct btrfs_key searchkey;
+    traverse_ptr tp;
+
+    searchkey.objectid = inode;
+    searchkey.type = BTRFS_INODE_ITEM_KEY;
+    searchkey.offset = 0;
+
+    Status = find_item(context->Vcb, r, &tp, &searchkey, false, NULL);
+    if (!NT_SUCCESS(Status)) {
+        ERR("find_item returned %08lx\n", Status);
+        return Status;
+    }
+
+    if (!keycmp(tp.item->key, searchkey) && tp.item->size >= sizeof(struct btrfs_inode_item))
+        *gen = ((struct btrfs_inode_item*)tp.item->data)->generation;
+    else
+        *gen = 0;
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS find_send_dir(send_context* context, uint64_t dir, bool tree2, send_dir** psd, bool* added_dummy) {
     NTSTATUS Status;
     LIST_ENTRY* le;
     char name[64];
+    uint64_t gen, parent_gen = 0;
+    bool in_parent = false;
+
+    // The number may have been used again for another directory, so the generation tells which one is meant.
+    if (dir != BTRFS_FIRST_FREE_OBJECTID && context->parent) {
+        Status = get_inode_gen(context, context->parent, dir, &parent_gen);
+        if (!NT_SUCCESS(Status)) {
+            ERR("get_inode_gen returned %08lx\n", Status);
+            return Status;
+        }
+
+        in_parent = parent_gen != 0;
+    }
+
+    if (dir == BTRFS_FIRST_FREE_OBJECTID)
+        gen = 0; // the root directories correspond, whatever their generations are
+    else if (tree2)
+        gen = parent_gen;
+    else {
+        Status = get_inode_gen(context, context->root, dir, &gen);
+        if (!NT_SUCCESS(Status)) {
+            ERR("get_inode_gen returned %08lx\n", Status);
+            return Status;
+        }
+
+        in_parent = in_parent && gen == parent_gen;
+    }
 
     le = context->dirs.Flink;
     while (le != &context->dirs) {
@@ -716,7 +763,7 @@ static NTSTATUS find_send_dir(send_context* context, uint64_t dir, uint64_t gene
 
         if (sd2->inode > dir)
             break;
-        else if (sd2->inode == dir) {
+        else if (sd2->inode == dir && sd2->gen == gen) {
             *psd = sd2;
 
             if (added_dummy)
@@ -729,7 +776,7 @@ static NTSTATUS find_send_dir(send_context* context, uint64_t dir, uint64_t gene
     }
 
     if (dir == BTRFS_FIRST_FREE_OBJECTID) {
-        Status = send_add_dir(context, dir, NULL, NULL, 0, false, le, psd);
+        Status = send_add_dir(context, dir, gen, NULL, NULL, 0, false, le, psd);
         if (!NT_SUCCESS(Status)) {
             ERR("send_add_dir returned %08lx\n", Status);
             return Status;
@@ -741,7 +788,7 @@ static NTSTATUS find_send_dir(send_context* context, uint64_t dir, uint64_t gene
         return STATUS_SUCCESS;
     }
 
-    if (context->parent) {
+    if (in_parent) {
         struct btrfs_key searchkey;
         traverse_ptr tp;
 
@@ -767,14 +814,14 @@ static NTSTATUS find_send_dir(send_context* context, uint64_t dir, uint64_t gene
             if (tp.item->key.offset == BTRFS_FIRST_FREE_OBJECTID)
                 parent = context->root_dir;
             else {
-                Status = find_send_dir(context, tp.item->key.offset, generation, &parent, NULL);
+                Status = find_send_dir(context, tp.item->key.offset, true, &parent, NULL);
                 if (!NT_SUCCESS(Status)) {
                     ERR("find_send_dir returned %08lx\n", Status);
                     return Status;
                 }
             }
 
-            Status = send_add_dir(context, dir, parent, (char*)&ir[1], ir->name_len, true, NULL, psd);
+            Status = send_add_dir(context, dir, gen, parent, (char*)&ir[1], ir->name_len, true, NULL, psd);
             if (!NT_SUCCESS(Status)) {
                 ERR("send_add_dir returned %08lx\n", Status);
                 return Status;
@@ -787,13 +834,13 @@ static NTSTATUS find_send_dir(send_context* context, uint64_t dir, uint64_t gene
         }
     }
 
-    Status = get_orphan_name(context, dir, generation, name);
+    Status = get_orphan_name(context, dir, gen, name);
     if (!NT_SUCCESS(Status)) {
         ERR("get_orphan_name returned %08lx\n", Status);
         return Status;
     }
 
-    Status = send_add_dir(context, dir, NULL, name, (uint16_t)strlen(name), true, le, psd);
+    Status = send_add_dir(context, dir, gen, NULL, name, (uint16_t)strlen(name), true, le, psd);
     if (!NT_SUCCESS(Status)) {
         ERR("send_add_dir returned %08lx\n", Status);
         return Status;
@@ -826,7 +873,7 @@ static NTSTATUS send_inode_ref(send_context* context, traverse_ptr* tp, bool tre
     if (dir != BTRFS_FIRST_FREE_OBJECTID) {
         bool added_dummy;
 
-        Status = find_send_dir(context, dir, context->root->root_item.ctransid, &sd, &added_dummy);
+        Status = find_send_dir(context, dir, tree2, &sd, &added_dummy);
         if (!NT_SUCCESS(Status)) {
             ERR("find_send_dir returned %08lx\n", Status);
             return Status;
@@ -834,22 +881,7 @@ static NTSTATUS send_inode_ref(send_context* context, traverse_ptr* tp, bool tre
 
         // directory has higher inode number than file, so might need to be created
         if (added_dummy) {
-            bool found = false;
-
-            le = context->orphans.Flink;
-            while (le != &context->orphans) {
-                o2 = CONTAINING_RECORD(le, orphan, list_entry);
-
-                if (o2->inode == dir) {
-                    found = true;
-                    break;
-                } else if (o2->inode > dir)
-                    break;
-
-                le = le->Flink;
-            }
-
-            if (!found) {
+            if (!find_orphan(context, dir, sd->gen)) {
                 ULONG pos = context->datalen;
 
                 send_command(context, BTRFS_SEND_C_MKDIR);
@@ -867,6 +899,7 @@ static NTSTATUS send_inode_ref(send_context* context, traverse_ptr* tp, bool tre
                 }
 
                 o2->inode = dir;
+                o2->gen = sd->gen;
                 o2->dir = true;
                 memcpy(o2->tmpname, sd->name, sd->namelen);
                 o2->tmpname[sd->namelen] = 0;
@@ -932,10 +965,9 @@ static NTSTATUS send_inode_extref(send_context* context, traverse_ptr* tp, bool 
         }
 
         if (ier->parent_objectid != BTRFS_FIRST_FREE_OBJECTID) {
-            LIST_ENTRY* le;
             bool added_dummy;
 
-            Status = find_send_dir(context, ier->parent_objectid, context->root->root_item.ctransid, &sd, &added_dummy);
+            Status = find_send_dir(context, ier->parent_objectid, tree2, &sd, &added_dummy);
             if (!NT_SUCCESS(Status)) {
                 ERR("find_send_dir returned %08lx\n", Status);
                 return Status;
@@ -943,22 +975,7 @@ static NTSTATUS send_inode_extref(send_context* context, traverse_ptr* tp, bool 
 
             // directory has higher inode number than file, so might need to be created
             if (added_dummy) {
-                bool found = false;
-
-                le = context->orphans.Flink;
-                while (le != &context->orphans) {
-                    o2 = CONTAINING_RECORD(le, orphan, list_entry);
-
-                    if (o2->inode == ier->parent_objectid) {
-                        found = true;
-                        break;
-                    } else if (o2->inode > ier->parent_objectid)
-                        break;
-
-                    le = le->Flink;
-                }
-
-                if (!found) {
+                if (!find_orphan(context, ier->parent_objectid, sd->gen)) {
                     ULONG pos = context->datalen;
 
                     send_command(context, BTRFS_SEND_C_MKDIR);
@@ -975,6 +992,7 @@ static NTSTATUS send_inode_extref(send_context* context, traverse_ptr* tp, bool 
                     }
 
                     o2->inode = ier->parent_objectid;
+                    o2->gen = sd->gen;
                     o2->dir = true;
                     memcpy(o2->tmpname, sd->name, sd->namelen);
                     o2->tmpname[sd->namelen] = 0;
@@ -1175,6 +1193,19 @@ static NTSTATUS look_for_collision(send_context* context, send_dir* sd, char* na
     struct btrfs_dir_item* di;
     uint16_t len;
 
+    if (sd != context->root_dir) {
+        uint64_t gen;
+
+        Status = get_inode_gen(context, context->parent, sd->inode, &gen);
+        if (!NT_SUCCESS(Status)) {
+            ERR("get_inode_gen returned %08lx\n", Status);
+            return Status;
+        }
+
+        if (gen != sd->gen) // a new directory
+            return STATUS_SUCCESS;
+    }
+
     searchkey.objectid = sd->inode;
     searchkey.type = BTRFS_DIR_ITEM_KEY;
     searchkey.offset = calc_crc32c(0xfffffffe, (uint8_t*)name, namelen);
@@ -1210,13 +1241,20 @@ static NTSTATUS look_for_collision(send_context* context, send_dir* sd, char* na
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS make_file_orphan(send_context* context, uint64_t inode, bool dir, uint64_t generation, ref* r) {
+// Moves something that the parent subvolume has out of the way.
+static NTSTATUS make_file_orphan(send_context* context, uint64_t inode, bool dir, ref* r) {
     NTSTATUS Status;
     ULONG pos = context->datalen;
     send_dir* sd = NULL;
     orphan* o;
-    LIST_ENTRY* le;
     char name[64];
+    uint64_t gen;
+
+    Status = get_inode_gen(context, context->parent, inode, &gen);
+    if (!NT_SUCCESS(Status)) {
+        ERR("get_inode_gen returned %08lx\n", Status);
+        return Status;
+    }
 
     if (!dir) {
         deleted_child* dc;
@@ -1232,32 +1270,24 @@ static NTSTATUS make_file_orphan(send_context* context, uint64_t inode, bool dir
         InsertTailList(&r->sd->deleted_children, &dc->list_entry);
     }
 
-    le = context->orphans.Flink;
-    while (le != &context->orphans) {
-        orphan* o2 = CONTAINING_RECORD(le, orphan, list_entry);
+    if (find_orphan(context, inode, gen)) { // another of its names, then
+        send_command(context, BTRFS_SEND_C_UNLINK);
 
-        if (o2->inode == inode) {
-            send_command(context, BTRFS_SEND_C_UNLINK);
+        send_add_tlv_path(context, BTRFS_SEND_A_PATH, r->sd, r->name, r->namelen);
 
-            send_add_tlv_path(context, BTRFS_SEND_A_PATH, r->sd, r->name, r->namelen);
+        send_command_finish(context, pos);
 
-            send_command_finish(context, pos);
-
-            return STATUS_SUCCESS;
-        } else if (o2->inode > inode)
-            break;
-
-        le = le->Flink;
+        return STATUS_SUCCESS;
     }
 
-    Status = get_orphan_name(context, inode, generation, name);
+    Status = get_orphan_name(context, inode, gen, name);
     if (!NT_SUCCESS(Status)) {
         ERR("get_orphan_name returned %08lx\n", Status);
         return Status;
     }
 
     if (dir) {
-        Status = find_send_dir(context, inode, generation, &sd, NULL);
+        Status = find_send_dir(context, inode, true, &sd, NULL);
         if (!NT_SUCCESS(Status)) {
             ERR("find_send_dir returned %08lx\n", Status);
             return Status;
@@ -1301,6 +1331,7 @@ static NTSTATUS make_file_orphan(send_context* context, uint64_t inode, bool dir
     }
 
     o->inode = inode;
+    o->gen = gen;
     o->dir = true;
     strcpy(o->tmpname, name);
     o->sd = sd;
@@ -1351,7 +1382,7 @@ static NTSTATUS flush_refs(send_context* context) {
             }
 
             if (!context->lastinode.sd) {
-                Status = find_send_dir(context, context->lastinode.inode, context->lastinode.gen, &context->lastinode.sd, false);
+                Status = find_send_dir(context, context->lastinode.inode, true, &context->lastinode.sd, NULL);
                 if (!NT_SUCCESS(Status)) {
                     ERR("find_send_dir returned %08lx\n", Status);
                     return Status;
@@ -1367,7 +1398,7 @@ static NTSTATUS flush_refs(send_context* context) {
             context->lastinode.sd = context->lastinode.o->sd;
         }
 
-        if (r && or) {
+        if (r && context->parent) {
             uint64_t inode;
             bool dir;
 
@@ -1378,13 +1409,15 @@ static NTSTATUS flush_refs(send_context* context) {
             }
 
             if (Status == STATUS_OBJECT_NAME_COLLISION && inode > context->lastinode.inode) {
-                Status = make_file_orphan(context, inode, dir, context->parent->root_item.ctransid, r);
+                Status = make_file_orphan(context, inode, dir, r);
                 if (!NT_SUCCESS(Status)) {
                     ERR("make_file_orphan returned %08lx\n", Status);
                     return Status;
                 }
             }
+        }
 
+        if (r && or) {
             if (context->lastinode.o) {
                 Status = found_path(context, r->sd, r->name, r->namelen);
                 if (!NT_SUCCESS(Status)) {
@@ -1597,7 +1630,7 @@ static NTSTATUS flush_refs(send_context* context) {
                 }
 
                 if (Status == STATUS_OBJECT_NAME_COLLISION && inode > context->lastinode.inode) {
-                    Status = make_file_orphan(context, inode, dir, context->lastinode.gen, r);
+                    Status = make_file_orphan(context, inode, dir, r);
                     if (!NT_SUCCESS(Status)) {
                         ERR("make_file_orphan returned %08lx\n", Status);
                         return Status;
@@ -3139,7 +3172,7 @@ static NTSTATUS load_root_dir(send_context* context) {
         return STATUS_INTERNAL_ERROR;
     }
 
-    Status = find_send_dir(context, BTRFS_FIRST_FREE_OBJECTID, 0, &context->root_dir, NULL);
+    Status = find_send_dir(context, BTRFS_FIRST_FREE_OBJECTID, false, &context->root_dir, NULL);
     if (!NT_SUCCESS(Status)) {
         ERR("find_send_dir returned %08lx\n", Status);
         return Status;
@@ -3300,7 +3333,7 @@ static void __stdcall send_thread(void* ctx) {
                         }
 
                         no_next = true;
-                    } else if (context->tp.item->size > sizeof(uint64_t) && context->tp2.item->size > sizeof(uint64_t) && *(uint64_t*)context->tp.item->data != *(uint64_t*)context->tp2.item->data) {
+                    } else if (context->tp.item->key.objectid != BTRFS_FIRST_FREE_OBJECTID && context->tp.item->size > sizeof(uint64_t) && context->tp2.item->size > sizeof(uint64_t) && *(uint64_t*)context->tp.item->data != *(uint64_t*)context->tp2.item->data) {
                         uint64_t inode = context->tp.item->key.objectid;
 
                         Status = send_inode(context, NULL, &context->tp2);
