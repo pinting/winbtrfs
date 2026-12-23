@@ -786,23 +786,7 @@ static NTSTATUS write_superblocks(HANDLE h, btrfs_dev* dev, btrfs_root* chunk_ro
     memcpy(&sb->dev_item, &dev->dev_item, sizeof(struct btrfs_dev_item));
 
     if (label->Length > 0) {
-        ULONG utf8len;
-
-        for (unsigned int i = 0; i < label->Length / sizeof(WCHAR); i++) {
-            if (label->Buffer[i] == '/' || label->Buffer[i] == '\\') {
-                free(sb);
-                return STATUS_INVALID_VOLUME_LABEL;
-            }
-        }
-
-        utf8len = WideCharToMultiByte(CP_UTF8, 0, label->Buffer, label->Length / sizeof(WCHAR), NULL, 0, NULL, NULL);
-
-        if (utf8len == 0 || utf8len > BTRFS_LABEL_SIZE) {
-            free(sb);
-            return STATUS_INVALID_VOLUME_LABEL;
-        }
-
-        if (WideCharToMultiByte(CP_UTF8, 0, label->Buffer, label->Length / sizeof(WCHAR), sb->label, utf8len, NULL, NULL) == 0) {
+        if (WideCharToMultiByte(CP_UTF8, 0, label->Buffer, label->Length / sizeof(WCHAR), sb->label, BTRFS_LABEL_SIZE, NULL, NULL) == 0) {
             free(sb);
             return STATUS_INVALID_VOLUME_LABEL;
         }
@@ -1305,6 +1289,73 @@ static void do_full_trim(HANDLE h) {
     NtDeviceIoControlFile(h, NULL, NULL, NULL, &iosb, IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, &dmdsa, sizeof(DEVICE_MANAGE_DATA_SET_ATTRIBUTES), NULL, 0);
 }
 
+static NTSTATUS open_volume(PUNICODE_STRING name, HANDLE* h) {
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK iosb;
+
+    InitializeObjectAttributes(&attr, name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+
+    return NtOpenFile(h, FILE_GENERIC_READ | FILE_GENERIC_WRITE, &attr, &iosb,
+                      FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_ALERT);
+}
+
+static NTSTATUS try_lock(HANDLE h) {
+    IO_STATUS_BLOCK iosb;
+
+    return NtFsControlFile(h, NULL, NULL, NULL, &iosb, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0);
+}
+
+/* As long as programs have files open on the volume, it can't be locked, and without the lock it can't be written to.
+ * Many of them, such as virus scanners, are done in a moment; from the others it's taken away, as its contents are to go
+ * anyway. It's mounted anew then, and has to be opened anew. If this fails, *h is NULL or not locked. */
+static NTSTATUS lock_volume(PUNICODE_STRING name, HANDLE* h) {
+    NTSTATUS Status = STATUS_UNSUCCESSFUL;
+    IO_STATUS_BLOCK iosb;
+
+    for (unsigned int i = 0; i < 20; i++) {
+        Status = try_lock(*h);
+        if (NT_SUCCESS(Status))
+            return Status;
+
+        Sleep(100);
+    }
+
+    for (unsigned int i = 0; i < 20; i++) {
+        NtFsControlFile(*h, NULL, NULL, NULL, &iosb, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0);
+        NtClose(*h);
+
+        Status = open_volume(name, h);
+        if (!NT_SUCCESS(Status)) {
+            *h = NULL;
+            return Status;
+        }
+
+        Status = try_lock(*h);
+        if (NT_SUCCESS(Status))
+            return Status;
+
+        Sleep(100);
+    }
+
+    return Status;
+}
+
+static bool is_label_valid(PUNICODE_STRING label) {
+    int utf8len;
+
+    if (label->Length == 0)
+        return true;
+
+    for (unsigned int i = 0; i < label->Length / sizeof(WCHAR); i++) {
+        if (label->Buffer[i] == '/' || label->Buffer[i] == '\\')
+            return false;
+    }
+
+    utf8len = WideCharToMultiByte(CP_UTF8, 0, label->Buffer, label->Length / sizeof(WCHAR), NULL, 0, NULL, NULL);
+
+    return utf8len > 0 && utf8len < BTRFS_LABEL_SIZE; // (it ends with a zero)
+}
+
 static bool is_power_of_two(ULONG i) {
     return ((i != 0) && !(i & (i - 1)));
 }
@@ -1341,7 +1392,7 @@ static NTSTATUS NTAPI FormatEx2(PUNICODE_STRING DriveRoot, FMIFS_MEDIA_FLAG Medi
     HANDLE token;
     TOKEN_PRIVILEGES tp;
     LUID luid;
-    uint64_t incompat_flags, compat_ro_flags;
+    uint64_t incompat_flags, compat_ro_flags, size;
     UNICODE_STRING empty_label;
 
     static WCHAR btrfs[] = L"\\Btrfs";
@@ -1373,11 +1424,7 @@ static NTSTATUS NTAPI FormatEx2(PUNICODE_STRING DriveRoot, FMIFS_MEDIA_FLAG Medi
         def_csum_type != BTRFS_CSUM_TYPE_BLAKE2)
         return STATUS_INVALID_PARAMETER;
 
-    InitializeObjectAttributes(&attr, DriveRoot, OBJ_CASE_INSENSITIVE, NULL, NULL);
-
-    Status = NtOpenFile(&h, FILE_GENERIC_READ | FILE_GENERIC_WRITE, &attr, &iosb,
-                        FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_ALERT);
-
+    Status = open_volume(DriveRoot, &h);
     if (!NT_SUCCESS(Status))
         return Status;
 
@@ -1421,16 +1468,42 @@ static NTSTATUS NTAPI FormatEx2(PUNICODE_STRING DriveRoot, FMIFS_MEDIA_FLAG Medi
         node_size = def_node_size;
     }
 
+    if (!Label) {
+        empty_label.Buffer = NULL;
+        empty_label.Length = empty_label.MaximumLength = 0;
+        Label = &empty_label;
+    }
+
+    // What can be wrong is found out before anything on the volume is touched.
+
+    if (!is_label_valid(Label)) {
+        NtClose(h);
+        return STATUS_INVALID_VOLUME_LABEL;
+    }
+
+    size = gli.Length.QuadPart & ~(uint64_t)(sector_size - 1);
+
+    if (size / 10 < 10 * (uint64_t)node_size + 0x20000) { // a chunk gets a tenth, and has to hold all trees
+        NtClose(h);
+        return STATUS_DISK_FULL;
+    }
+
     if (Callback) {
         ULONG pc = 0;
         Callback(PROGRESS, 0, (PVOID)&pc);
     }
 
-    NtFsControlFile(h, NULL, NULL, NULL, &iosb, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0);
-
     if (is_mounted_multi_device(h, sector_size)) {
         Status = STATUS_ACCESS_DENIED;
         goto end;
+    }
+
+    Status = lock_volume(DriveRoot, &h);
+    if (!NT_SUCCESS(Status)) {
+        if (h)
+            NtClose(h);
+
+        return Status;
     }
 
     do_full_trim(h);
@@ -1440,13 +1513,7 @@ static NTSTATUS NTAPI FormatEx2(PUNICODE_STRING DriveRoot, FMIFS_MEDIA_FLAG Medi
 
     compat_ro_flags = def_compat_ro_flags;
 
-    if (!Label) {
-        empty_label.Buffer = NULL;
-        empty_label.Length = empty_label.MaximumLength = 0;
-        Label = &empty_label;
-    }
-
-    Status = write_btrfs(h, gli.Length.QuadPart, Label, sector_size, node_size, incompat_flags,
+    Status = write_btrfs(h, size, Label, sector_size, node_size, incompat_flags,
                          compat_ro_flags);
 
     NtFsControlFile(h, NULL, NULL, NULL, &iosb, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0);
