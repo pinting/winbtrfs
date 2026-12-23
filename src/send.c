@@ -2261,7 +2261,7 @@ static NTSTATUS flush_extents(send_context* context, traverse_ptr* tp1, traverse
             uint64_t off, offset;
 
             for (off = se->data.offset; off < se->data.offset + se->data.num_bytes; off += MAX_SEND_WRITE) {
-                uint16_t length = (uint16_t)min(min(se->data.offset + se->data.num_bytes - off, MAX_SEND_WRITE), context->lastinode.size - se->offset - off);
+                uint16_t length = (uint16_t)min(min(se->data.offset + se->data.num_bytes - off, MAX_SEND_WRITE), context->lastinode.size - (se->offset + off - se->data.offset));
 
                 if (context->datalen > SEND_BUFFER_LENGTH) {
                     Status = wait_for_flush(context, tp1, tp2);
@@ -2285,7 +2285,7 @@ static NTSTATUS flush_extents(send_context* context, traverse_ptr* tp1, traverse
 
                 send_add_tlv(context, BTRFS_SEND_A_PATH, context->lastinode.path, context->lastinode.path ? (uint16_t)strlen(context->lastinode.path) : 0);
 
-                offset = se->offset + off;
+                offset = se->offset + off - se->data.offset;
                 send_add_tlv(context, BTRFS_SEND_A_FILE_OFFSET, &offset, sizeof(uint64_t));
 
                 send_add_tlv(context, BTRFS_SEND_A_DATA, NULL, length);
@@ -2379,10 +2379,10 @@ static NTSTATUS flush_extents(send_context* context, traverse_ptr* tp1, traverse
 
                 send_add_tlv(context, BTRFS_SEND_A_PATH, context->lastinode.path, context->lastinode.path ? (uint16_t)strlen(context->lastinode.path) : 0);
 
-                offset = se->offset + off;
+                offset = se->offset + off - se->data.offset;
                 send_add_tlv(context, BTRFS_SEND_A_FILE_OFFSET, &offset, sizeof(uint64_t));
 
-                length = (uint16_t)min(context->lastinode.size - se->offset - off, length);
+                length = (uint16_t)min(context->lastinode.size - offset, length);
                 send_add_tlv(context, BTRFS_SEND_A_DATA, buf + skip_start, length);
 
                 send_command_finish(context, pos);
@@ -2516,10 +2516,10 @@ static NTSTATUS flush_extents(send_context* context, traverse_ptr* tp1, traverse
 
                 send_add_tlv(context, BTRFS_SEND_A_PATH, context->lastinode.path, context->lastinode.path ? (uint16_t)strlen(context->lastinode.path) : 0);
 
-                offset = se->offset + off;
+                offset = se->offset + off - se->data.offset;
                 send_add_tlv(context, BTRFS_SEND_A_FILE_OFFSET, &offset, sizeof(uint64_t));
 
-                length = (uint16_t)min(context->lastinode.size - se->offset - off, length);
+                length = (uint16_t)min(context->lastinode.size - offset, length);
                 send_add_tlv(context, BTRFS_SEND_A_DATA, &buf[off], length);
 
                 send_command_finish(context, pos);
