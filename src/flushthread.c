@@ -7839,6 +7839,43 @@ static void note_committed_roots(device_extension* Vcb) {
     }
 }
 
+/* Only an empty subvolume can be deleted, so drop_root doesn't look for data. But files that were deleted while they were
+ * open or mapped still have theirs, and it goes now. (check_for_orphans has seen to those of before a crash.) */
+static NTSTATUS free_dropped_orphans(device_extension* Vcb, PIRP Irp) {
+    for (LIST_ENTRY* le = Vcb->drop_roots.Flink; le != &Vcb->drop_roots; le = le->Flink) {
+        root* r = CONTAINING_RECORD(le, root, list_entry);
+
+        for (LIST_ENTRY* le2 = r->fcbs.Flink; le2 != &r->fcbs; le2 = le2->Flink) {
+            fcb* fcb = CONTAINING_RECORD(le2, struct _fcb, list_entry);
+            NTSTATUS Status = STATUS_SUCCESS;
+            uint64_t end;
+
+            if (fcb->ads || fcb->deleted || fcb->type == BTRFS_FT_DIR)
+                continue;
+
+            ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+            end = fcb_extents_end(fcb);
+            if (end > 0)
+                Status = excise_extents(Vcb, fcb, 0, end, Irp, NULL);
+
+            if (NT_SUCCESS(Status)) {
+                fcb->deleted = true;
+                mark_fcb_dirty(fcb);
+            }
+
+            ExReleaseResourceLite(fcb->Header.Resource);
+
+            if (!NT_SUCCESS(Status)) {
+                ERR("excise_extents returned %08lx\n", Status);
+                return Status;
+            }
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
     NTSTATUS Status;
     LIST_ENTRY *le, batchlist;
@@ -7871,6 +7908,12 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
     Status = check_for_orphans(Vcb, Irp);
     if (!NT_SUCCESS(Status)) {
         ERR("check_for_orphans returned %08lx\n", Status);
+        return Status;
+    }
+
+    Status = free_dropped_orphans(Vcb, Irp);
+    if (!NT_SUCCESS(Status)) {
+        ERR("free_dropped_orphans returned %08lx\n", Status);
         return Status;
     }
 
