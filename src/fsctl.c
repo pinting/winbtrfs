@@ -4316,7 +4316,6 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
 
     fcb->atts_changed = false;
 
-    InterlockedIncrement(&parfcb->refcount);
     fcb->subvol = parfcb->subvol;
 
     SeCaptureSubjectContext(&subjcont);

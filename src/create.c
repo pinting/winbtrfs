@@ -219,7 +219,7 @@ NTSTATUS find_file_in_dir(PUNICODE_STRING filename, fcb* fcb, root** subvol, uin
 
     Status = check_file_name_valid(filename, false, false);
     if (!NT_SUCCESS(Status))
-        return Status;
+        goto end;
 
     hash = calc_crc32c(0xffffffff, (uint8_t*)fnus.Buffer, fnus.Length);
 
@@ -2287,9 +2287,6 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
     ANSI_STRING utf8as;
     LIST_ENTRY* lastle = NULL;
     file_ref* existing_fileref = NULL;
-#ifdef DEBUG_FCB_REFCOUNTS
-    LONG rc;
-#endif
 
     if (parfileref->fcb == Vcb->dummy_fcb)
         return STATUS_ACCESS_DENIED;
@@ -2437,12 +2434,6 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
     fcb->atts = IrpSp->Parameters.Create.FileAttributes & ~FILE_ATTRIBUTE_NORMAL;
     fcb->atts_changed = fcb->atts != defda;
 
-#ifdef DEBUG_FCB_REFCOUNTS
-    rc = InterlockedIncrement(&parfileref->fcb->refcount);
-    WARN("fcb %p: refcount now %i\n", parfileref->fcb, rc);
-#else
-    InterlockedIncrement(&parfileref->fcb->refcount);
-#endif
     fcb->subvol = parfileref->fcb->subvol;
     fcb->inode = inode;
     fcb->type = type;
@@ -2753,9 +2744,6 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
     dir_child* dc;
     dir_child* existing_dc = NULL;
     ACCESS_MASK granted_access;
-#ifdef DEBUG_FCB_REFCOUNTS
-    LONG rc;
-#endif
 
     TRACE("fpus = %.*S\n", (int)(fpus->Length / sizeof(WCHAR)), fpus->Buffer);
     TRACE("stream = %.*S\n", (int)(stream->Length / sizeof(WCHAR)), stream->Buffer);
@@ -2884,12 +2872,6 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
     fcb->Header.FileSize.QuadPart = 0;
     fcb->Header.ValidDataLength.QuadPart = 0;
 
-#ifdef DEBUG_FCB_REFCOUNTS
-    rc = InterlockedIncrement(&parfileref->fcb->refcount);
-    WARN("fcb %p: refcount now %i\n", parfileref->fcb, rc);
-#else
-    InterlockedIncrement(&parfileref->fcb->refcount);
-#endif
     fcb->subvol = parfileref->fcb->subvol;
     fcb->inode = parfileref->fcb->inode;
     fcb->hash = parfileref->fcb->hash;
