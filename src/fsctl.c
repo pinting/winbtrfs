@@ -4386,13 +4386,15 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
                 ExReleaseResourceLite(&Vcb->fileref_lock);
 
                 WARN("inode collision\n");
-                Status = STATUS_INVALID_PARAMETER;
+                reap_fcb(fcb);
+                Status = STATUS_OBJECT_NAME_COLLISION;
                 goto end;
             } else if (Status != STATUS_NOT_FOUND) {
                 ERR("check_inode_used returned %08lx\n", Status);
 
                 release_fcb_lock(Vcb);
                 ExReleaseResourceLite(&Vcb->fileref_lock);
+                reap_fcb(fcb);
                 goto end;
             }
 
@@ -5015,9 +5017,9 @@ static NTSTATUS get_subvol_path(device_extension* Vcb, uint64_t id, WCHAR* out, 
 
 static NTSTATUS find_subvol(device_extension* Vcb, void* in, ULONG inlen, void* out, ULONG outlen, PIRP Irp) {
     btrfs_find_subvol* bfs;
-    NTSTATUS Status;
-    traverse_ptr tp;
-    struct btrfs_key searchkey;
+    NTSTATUS Status = STATUS_NOT_FOUND;
+    LIST_ENTRY* le;
+    root* found = NULL;
 
     if (!in || inlen < sizeof(btrfs_find_subvol))
         return STATUS_INVALID_PARAMETER;
@@ -5032,106 +5034,31 @@ static NTSTATUS find_subvol(device_extension* Vcb, void* in, ULONG inlen, void* 
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
-    if (!Vcb->uuid_root) {
-        ERR("couldn't find uuid root\n");
-        Status = STATUS_NOT_FOUND;
-        goto end;
-    }
+    // The UUID tree and the root tree on the disk don't have what has changed since the last commit, such as the subvolume
+    // of the stream received just before this one; the roots in memory do.
+    le = Vcb->roots.Flink;
+    while (le != &Vcb->roots) {
+        root* r = CONTAINING_RECORD(le, root, list_entry);
 
-    RtlCopyMemory(&searchkey.objectid, &bfs->uuid[0], sizeof(uint64_t));
-    searchkey.type = BTRFS_UUID_KEY_SUBVOL;
-    RtlCopyMemory(&searchkey.offset, &bfs->uuid[sizeof(uint64_t)], sizeof(uint64_t));
-
-    Status = find_item(Vcb, Vcb->uuid_root, &tp, &searchkey, false, Irp);
-
-    if (!NT_SUCCESS(Status)) {
-        ERR("find_item returned %08lx\n", Status);
-        goto end;
-    }
-
-    if (!keycmp(searchkey, tp.item->key) && tp.item->size >= sizeof(uint64_t)) {
-        uint64_t* id = (uint64_t*)tp.item->data;
-
-        if (bfs->ctransid != 0) {
-            struct btrfs_key searchkey2;
-            traverse_ptr tp2;
-
-            searchkey2.objectid = *id;
-            searchkey2.type = BTRFS_ROOT_ITEM_KEY;
-            searchkey2.offset = 0xffffffffffffffff;
-
-            Status = find_item(Vcb, Vcb->root_root, &tp2, &searchkey2, false, Irp);
-            if (!NT_SUCCESS(Status)) {
-                ERR("find_item returned %08lx\n", Status);
-                goto end;
-            }
-
-            if (tp2.item->key.objectid == searchkey2.objectid && tp2.item->key.type == searchkey2.type &&
-                tp2.item->size >= offsetof(struct btrfs_root_item, otransid)) {
-                struct btrfs_root_item* ri = (struct btrfs_root_item*)tp2.item->data;
-
-                if (ri->ctransid == bfs->ctransid) {
-                    TRACE("found subvol %I64x\n", *id);
-                    Status = get_subvol_path(Vcb, *id, out, outlen, Irp);
-                    goto end;
-                }
-            }
-        } else {
-            TRACE("found subvol %I64x\n", *id);
-            Status = get_subvol_path(Vcb, *id, out, outlen, Irp);
-            goto end;
+        if (RtlCompareMemory(r->root_item.uuid, bfs->uuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE &&
+            (bfs->ctransid == 0 || r->root_item.ctransid == bfs->ctransid)) {
+            found = r;
+            break;
         }
+
+        // A received subvolume is known by the transaction of the one that was sent: its own ctransid is another number.
+        if (!found && r->root_item.rtransid != 0 && RtlCompareMemory(r->root_item.received_uuid, bfs->uuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE &&
+            (bfs->ctransid == 0 || r->root_item.stransid == bfs->ctransid))
+            found = r;
+
+        le = le->Flink;
     }
 
-    searchkey.type = BTRFS_UUID_KEY_RECEIVED_SUBVOL;
-
-    Status = find_item(Vcb, Vcb->uuid_root, &tp, &searchkey, false, Irp);
-
-    if (!NT_SUCCESS(Status)) {
-        ERR("find_item returned %08lx\n", Status);
-        goto end;
+    if (found) {
+        TRACE("found subvol %I64x\n", found->id);
+        Status = get_subvol_path(Vcb, found->id, out, outlen, Irp);
     }
 
-    if (!keycmp(searchkey, tp.item->key) && tp.item->size >= sizeof(uint64_t)) {
-        uint64_t* ids = (uint64_t*)tp.item->data;
-        ULONG i;
-
-        for (i = 0; i < tp.item->size / sizeof(uint64_t); i++) {
-            if (bfs->ctransid != 0) {
-                struct btrfs_key searchkey2;
-                traverse_ptr tp2;
-
-                searchkey2.objectid = ids[i];
-                searchkey2.type = BTRFS_ROOT_ITEM_KEY;
-                searchkey2.offset = 0xffffffffffffffff;
-
-                Status = find_item(Vcb, Vcb->root_root, &tp2, &searchkey2, false, Irp);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("find_item returned %08lx\n", Status);
-                    goto end;
-                }
-
-                if (tp2.item->key.objectid == searchkey2.objectid && tp2.item->key.type == searchkey2.type &&
-                    tp2.item->size >= offsetof(struct btrfs_root_item, otransid)) {
-                    struct btrfs_root_item* ri = (struct btrfs_root_item*)tp2.item->data;
-
-                    if (ri->ctransid == bfs->ctransid) {
-                        TRACE("found subvol %I64x\n", ids[i]);
-                        Status = get_subvol_path(Vcb, ids[i], out, outlen, Irp);
-                        goto end;
-                    }
-                }
-            } else {
-                TRACE("found subvol %I64x\n", ids[i]);
-                Status = get_subvol_path(Vcb, ids[i], out, outlen, Irp);
-                goto end;
-            }
-        }
-    }
-
-    Status = STATUS_NOT_FOUND;
-
-end:
     ExReleaseResourceLite(&Vcb->tree_lock);
 
     return Status;
