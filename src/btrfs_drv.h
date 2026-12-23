@@ -956,8 +956,6 @@ enum write_data_status {
     WriteDataStatus_Pending,
     WriteDataStatus_Success,
     WriteDataStatus_Error,
-    WriteDataStatus_Cancelling,
-    WriteDataStatus_Cancelled,
     WriteDataStatus_Ignore
 };
 

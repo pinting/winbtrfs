@@ -2839,7 +2839,6 @@ NTSTATUS write_data_complete(device_extension* Vcb, uint64_t address, void* data
                 Status = stripe->iosb.Status;
 
                 log_device_error(Vcb, stripe->device, BTRFS_DEV_STAT_WRITE_ERRS);
-                break;
             }
 
             le = le->Flink;
@@ -2859,39 +2858,13 @@ _Function_class_(IO_COMPLETION_ROUTINE)
 static NTSTATUS __stdcall write_data_completion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID conptr) {
     write_data_stripe* stripe = conptr;
     write_data_context* context = (write_data_context*)stripe->context;
-    LIST_ENTRY* le;
 
     UNUSED(DeviceObject);
 
-    // FIXME - we need a lock here
-
-    if (stripe->status == WriteDataStatus_Cancelling) {
-        stripe->status = WriteDataStatus_Cancelled;
-        goto end;
-    }
-
+    // The other stripes go on if this one failed: a mirror's good copy has to be written all the same.
     stripe->iosb = Irp->IoStatus;
+    stripe->status = NT_SUCCESS(Irp->IoStatus.Status) ? WriteDataStatus_Success : WriteDataStatus_Error;
 
-    if (NT_SUCCESS(Irp->IoStatus.Status)) {
-        stripe->status = WriteDataStatus_Success;
-    } else {
-        le = context->stripes.Flink;
-
-        stripe->status = WriteDataStatus_Error;
-
-        while (le != &context->stripes) {
-            write_data_stripe* s2 = CONTAINING_RECORD(le, write_data_stripe, list_entry);
-
-            if (s2->status == WriteDataStatus_Pending) {
-                s2->status = WriteDataStatus_Cancelling;
-                IoCancelIrp(s2->Irp);
-            }
-
-            le = le->Flink;
-        }
-    }
-
-end:
     if (InterlockedDecrement(&context->stripes_left) == 0)
         KeSetEvent(&context->Event, 0, false);
 
