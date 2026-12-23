@@ -988,6 +988,7 @@ static NTSTATUS write_compressed_batch(fcb* fcb, uint8_t type, uint64_t start_da
             ERR("add_calc_job_comp returned %08lx\n", Status);
 
             for (unsigned int j = 0; j < i; j++) {
+                calc_thread_main(fcb->Vcb, parts[j].cj); // no thread may have taken it
                 KeWaitForSingleObject(&parts[j].cj->event, Executive, KernelMode, false, NULL);
                 ExFreePool(parts[j].cj);
             }

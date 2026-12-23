@@ -3380,6 +3380,8 @@ nextitem:
         RtlCopyMemory(ccj->data, (uint8_t*)ccj->decomp + ccj->offset, ccj->length);
         ExFreePool(ccj->decomp);
 
+        ExFreePool(ccj->cj);
+
         ExFreePool(ccj);
     }
 
@@ -3387,6 +3389,23 @@ nextitem:
         *pbr = bytes_read;
 
 exit:
+    // before the buffers they read from go
+    while (!IsListEmpty(&calc_jobs)) {
+        comp_calc_job* ccj = CONTAINING_RECORD(RemoveHeadList(&calc_jobs), comp_calc_job, list_entry);
+
+        // no thread may have taken it
+        calc_thread_main(fcb->Vcb, ccj->cj);
+
+        KeWaitForSingleObject(&ccj->cj->event, Executive, KernelMode, false, NULL);
+
+        if (ccj->decomp)
+            ExFreePool(ccj->decomp);
+
+        ExFreePool(ccj->cj);
+
+        ExFreePool(ccj);
+    }
+
     while (!IsListEmpty(&read_parts)) {
         read_part* rp = CONTAINING_RECORD(RemoveHeadList(&read_parts), read_part, list_entry);
 
@@ -3397,19 +3416,6 @@ exit:
             ExFreePool(rp->csum);
 
         ExFreePool(rp);
-    }
-
-    while (!IsListEmpty(&calc_jobs)) {
-        comp_calc_job* ccj = CONTAINING_RECORD(RemoveHeadList(&calc_jobs), comp_calc_job, list_entry);
-
-        KeWaitForSingleObject(&ccj->cj->event, Executive, KernelMode, false, NULL);
-
-        if (ccj->decomp)
-            ExFreePool(ccj->decomp);
-
-        ExFreePool(ccj->cj);
-
-        ExFreePool(ccj);
     }
 
     return Status;
