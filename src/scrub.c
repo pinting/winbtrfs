@@ -1787,7 +1787,7 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
     for (ULONG i = 0; i < sectors_per_stripe; i++) {
         ULONG num_errors = 0, bad_off = 0;
         uint64_t bad_stripe = 0;
-        bool alloc = false, unknown = false;
+        bool alloc = false, unknown = false, bad_node = false;
 
         stripe = (parity + 1) % c->chunk_item->num_stripes;
         off = (ULONG)((bit_start + num - stripe_start) * sectors_per_stripe * (c->chunk_item->num_stripes - 1)) + i;
@@ -1803,6 +1803,9 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
                     bad_stripe = stripe;
                     bad_off = off;
                     num_errors++;
+
+                    if (RtlCheckBit(&context->is_tree, off))
+                        bad_node = true;
                 }
             }
 
@@ -1851,8 +1854,6 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
 
                     context->stripes[bad_stripe].rewrite = true;
 
-                    RtlClearBits(&context->stripes[bad_stripe].error, i + 1, (Vcb->superblock.nodesize >> Vcb->sector_shift) - 1);
-
                     log_error(Vcb, addr, c->devices[bad_stripe]->devitem.devid, true, true, false);
                 } else
                     log_error(Vcb, addr, c->devices[bad_stripe]->devitem.devid, true, false, false);
@@ -1892,6 +1893,10 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
                 stripe = (stripe + 1) % c->chunk_item->num_stripes;
             }
         }
+
+        // A tree node has been dealt with as a whole, repaired or not, and so has its parity.
+        if (bad_node)
+            i += (Vcb->superblock.nodesize >> Vcb->sector_shift) - 1;
     }
 }
 
@@ -2012,7 +2017,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
         ULONG num_errors = 0;
         uint64_t bad_stripe1 = 0, bad_stripe2 = 0;
         ULONG bad_off1 = 0, bad_off2 = 0;
-        bool alloc = false, unknown = false;
+        bool alloc = false, unknown = false, bad_node = false;
 
         stripe = (parity1 + 2) % c->chunk_item->num_stripes;
         off = (ULONG)((bit_start + num - stripe_start) * sectors_per_stripe * (c->chunk_item->num_stripes - 2)) + i;
@@ -2033,6 +2038,9 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                         bad_off2 = off;
                     }
                     num_errors++;
+
+                    if (RtlCheckBit(&context->is_tree, off))
+                        bad_node = true;
                 }
             }
 
@@ -2201,8 +2209,6 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
 
                     context->stripes[bad_stripe1].rewrite = true;
 
-                    RtlClearBits(&context->stripes[bad_stripe1].error, i + 1, (Vcb->superblock.nodesize >> Vcb->sector_shift) - 1);
-
                     log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, true, true, false);
                 } else
                     log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, true, false, false);
@@ -2368,8 +2374,6 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
 
                     context->stripes[bad_stripe1].rewrite = true;
 
-                    RtlClearBits(&context->stripes[bad_stripe1].error, i + 1, (Vcb->superblock.nodesize >> Vcb->sector_shift) - 1);
-
                     log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, true, true, false);
                 } else
                     log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, true, false, false);
@@ -2395,8 +2399,6 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                                   &context->parity_scratch2[i << Vcb->sector_shift], Vcb->superblock.nodesize);
 
                     context->stripes[bad_stripe2].rewrite = true;
-
-                    RtlClearBits(&context->stripes[bad_stripe2].error, i + 1, (Vcb->superblock.nodesize >> Vcb->sector_shift) - 1);
 
                     log_error(Vcb, addr, c->devices[bad_stripe2]->devitem.devid, true, true, false);
                 } else
@@ -2429,6 +2431,10 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                 stripe = (stripe + 1) % c->chunk_item->num_stripes;
             }
         }
+
+        // A tree node has been dealt with as a whole, repaired or not, and so has its parity.
+        if (bad_node)
+            i += (Vcb->superblock.nodesize >> Vcb->sector_shift) - 1;
     }
 
     return STATUS_SUCCESS;
