@@ -2844,12 +2844,11 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
         if (fcb->Vcb && fcb != fcb->Vcb->volume_fcb)
             uninitialize_cache_map = true;
 
-        if (locked)
-            ExReleaseResourceLite(fcb->Header.Resource);
-
-        ExReleaseResourceLite(&fcb->Vcb->tree_lock);
-
-        if (flush_and_purge_cache) {
+        // Nobody else has the file open, also by another name, and with its lock nobody can: whatever someone wrote
+        // between the flush and the purge would be lost. CcPurgeCacheSection also notes at its end that nothing is
+        // mapped. With a view that someone had got meanwhile, every later purge failed, and CcSetFileSizes, which
+        // tries until it works, never returned.
+        if (flush_and_purge_cache && fcb->share_access.OpenCount == 0) {
             IO_STATUS_BLOCK iosb;
 
             CcFlushCache(FileObject->SectionObjectPointer, NULL, 0, &iosb);
@@ -2857,16 +2856,18 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
             if (!NT_SUCCESS(iosb.Status))
                 ERR("CcFlushCache returned %08lx\n", iosb.Status);
 
-            if (!ExIsResourceAcquiredSharedLite(fcb->Header.PagingIoResource)) {
-                ExAcquireResourceExclusiveLite(fcb->Header.PagingIoResource, true);
-                ExReleaseResourceLite(fcb->Header.PagingIoResource);
-            }
-
+            ExAcquireResourceExclusiveLite(fcb->Header.PagingIoResource, true);
             CcPurgeCacheSection(FileObject->SectionObjectPointer, NULL, 0, false);
+            ExReleaseResourceLite(fcb->Header.PagingIoResource);
 
             TRACE("flushed cache on close (FileObject = %p, fcb = %p, AllocationSize = %I64x, FileSize = %I64x, ValidDataLength = %I64x)\n",
                   FileObject, fcb, fcb->Header.AllocationSize.QuadPart, fcb->Header.FileSize.QuadPart, fcb->Header.ValidDataLength.QuadPart);
         }
+
+        if (locked)
+            ExReleaseResourceLite(fcb->Header.Resource);
+
+        ExReleaseResourceLite(&fcb->Vcb->tree_lock);
 
         /* In rare instances CcUninitializeCacheMap can block - we need to make
            sure we're not holding tree_lock if it does. */
