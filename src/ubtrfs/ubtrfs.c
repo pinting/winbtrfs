@@ -66,6 +66,8 @@ NTSTATUS NTAPI NtWriteFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcR
 
 NTSTATUS NTAPI NtReadFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID Buffer,
                           ULONG Length, PLARGE_INTEGER ByteOffset, PULONG Key);
+
+BOOLEAN NTAPI SystemFunction036(PVOID RandomBuffer, ULONG RandomBufferLength); // RtlGenRandom, of advapi32
 #ifdef __cplusplus
 }
 #endif
@@ -674,19 +676,23 @@ static NTSTATUS write_roots(HANDLE h, LIST_ENTRY* roots, uint32_t node_size,
     return STATUS_SUCCESS;
 }
 
-static void get_uuid(uint8_t* uuid) {
-    uint8_t i;
+// Random UUIDs (version 4). It's by them that file systems and their devices are told apart.
+static bool get_uuids(uint8_t* uuids, unsigned int num) {
+    if (!SystemFunction036(uuids, num * BTRFS_UUID_SIZE))
+        return false;
 
-    for (i = 0; i < BTRFS_UUID_SIZE; i += 2) {
-        ULONG r = rand();
+    for (unsigned int i = 0; i < num; i++) {
+        uint8_t* uuid = &uuids[i * BTRFS_UUID_SIZE];
 
-        uuid[i] = (r & 0xff00) >> 8;
-        uuid[i + 1] = r & 0xff;
+        uuid[6] = (uuid[6] & 0xf) | 0x40;
+        uuid[8] = (uuid[8] & 0x3f) | 0x80;
     }
+
+    return true;
 }
 
 static void init_device(btrfs_dev* dev, uint64_t id, uint64_t size, uint8_t* fsuuid,
-                        uint32_t sector_size) {
+                        uint8_t* devuuid, uint32_t sector_size) {
     dev->dev_item.devid = id;
     dev->dev_item.total_bytes = size;
     dev->dev_item.bytes_used = 0;
@@ -699,7 +705,7 @@ static void init_device(btrfs_dev* dev, uint64_t id, uint64_t size, uint8_t* fsu
     dev->dev_item.dev_group = 0;
     dev->dev_item.seek_speed = 0;
     dev->dev_item.bandwidth = 0;
-    get_uuid(dev->dev_item.uuid);
+    memcpy(dev->dev_item.uuid, devuuid, BTRFS_UUID_SIZE);
     memcpy(dev->dev_item.fsid, fsuuid, BTRFS_UUID_SIZE);
 
     dev->last_alloc = 0x100000; // skip first megabyte
@@ -1049,13 +1055,12 @@ static NTSTATUS write_btrfs(HANDLE h, uint64_t size, PUNICODE_STRING label, uint
                *block_group_root, *free_space_root;
     btrfs_chunk *sys_chunk, *metadata_chunk;
     btrfs_dev dev;
-    uint8_t fsuuid[BTRFS_UUID_SIZE], chunkuuid[BTRFS_UUID_SIZE];
+    uint8_t uuids[3][BTRFS_UUID_SIZE], *fsuuid = uuids[0], *chunkuuid = uuids[1], *devuuid = uuids[2];
     bool ssd;
     uint64_t metadata_flags;
 
-    srand((unsigned int)time(0));
-    get_uuid(fsuuid);
-    get_uuid(chunkuuid);
+    if (!get_uuids(uuids[0], 3))
+        return STATUS_UNSUCCESSFUL;
 
     InitializeListHead(&roots);
     InitializeListHead(&chunks);
@@ -1078,7 +1083,7 @@ static NTSTATUS write_btrfs(HANDLE h, uint64_t size, PUNICODE_STRING label, uint
     else
         block_group_root = NULL;
 
-    init_device(&dev, 1, size, fsuuid, sector_size);
+    init_device(&dev, 1, size, fsuuid, devuuid, sector_size);
 
     ssd = is_ssd(h);
 
