@@ -2271,34 +2271,7 @@ void uninit(_In_ device_extension* Vcb) {
 
     stop_balance_and_scrub(Vcb);
 
-    if (Vcb->running_sends != 0) {
-        bool send_cancelled = false;
-
-        ExAcquireResourceExclusiveLite(&Vcb->send_load_lock, true);
-
-        le = Vcb->send_ops.Flink;
-        while (le != &Vcb->send_ops) {
-            send_info* send = CONTAINING_RECORD(le, send_info, list_entry);
-
-            if (!send->cancelling) {
-                send->cancelling = true;
-                send_cancelled = true;
-                send->ccb = NULL;
-                KeSetEvent(&send->cleared_event, 0, false);
-            }
-
-            le = le->Flink;
-        }
-
-        ExReleaseResourceLite(&Vcb->send_load_lock);
-
-        if (send_cancelled) {
-            while (Vcb->running_sends != 0) {
-                ExAcquireResourceExclusiveLite(&Vcb->send_load_lock, true);
-                ExReleaseResourceLite(&Vcb->send_load_lock);
-            }
-        }
-    }
+    cancel_sends(Vcb);
 
     Status = registry_mark_volume_unmounted(Vcb->superblock.fsid);
     if (!NT_SUCCESS(Status) && Status != STATUS_TOO_LATE)

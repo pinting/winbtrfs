@@ -2812,20 +2812,22 @@ static void update_volumes(device_extension* Vcb) {
     ExReleaseResourceLite(&pdode->child_lock);
 }
 
-/* Takes tree_lock exclusively, with no balance or scrub running. They'd go on for as long as somebody has a file open,
- * and once the volume has been dismounted, its device can be mounted again, or formatted: both would write to it. The
- * caller has to set Vcb->removing before it releases the lock, or another one could start. */
+/* Takes tree_lock exclusively, with no balance, scrub or send running. They'd go on for as long as somebody has a file
+ * open, and once the volume has been dismounted, its device can be mounted again, or formatted: both would write to it,
+ * and a send would read what has been written there since. The caller has to set Vcb->removing before it releases the
+ * lock, or another one could start. */
 _Acquires_exclusive_lock_(Vcb->tree_lock)
 static void lock_tree_for_dismount(device_extension* Vcb) {
     while (true) {
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
-        if (!Vcb->balance.thread && !Vcb->scrub.thread)
+        if (!Vcb->balance.thread && !Vcb->scrub.thread && Vcb->running_sends == 0)
             return;
 
         ExReleaseResourceLite(&Vcb->tree_lock);
 
         stop_balance_and_scrub(Vcb);
+        cancel_sends(Vcb);
     }
 }
 

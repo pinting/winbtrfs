@@ -3305,6 +3305,12 @@ static void __stdcall send_thread(void* ctx) {
 
     ExAcquireResourceExclusiveLite(&context->Vcb->tree_lock, true);
 
+    if (context->Vcb->removing) { // dismounted since send_subvol looked
+        ExReleaseResourceLite(&context->Vcb->tree_lock);
+        Status = STATUS_VOLUME_DISMOUNTED;
+        goto end;
+    }
+
     flush_subvol_fcbs(context->root);
 
     if (context->parent)
@@ -3788,23 +3794,22 @@ end:
     ExFreePool(context->send);
     ExFreePool(context->data);
 
-    InterlockedDecrement(&context->Vcb->running_sends);
     InterlockedDecrement(&context->root->send_ops);
 
     if (context->parent)
         InterlockedDecrement(&context->parent->send_ops);
 
+    for (ULONG i = 0; i < context->num_clones; i++) {
+        InterlockedDecrement(&context->clones[i]->send_ops);
+    }
+
+    // The volume may go once there are none and the lock is free.
+    InterlockedDecrement(&context->Vcb->running_sends);
+
     ExReleaseResourceLite(&context->Vcb->send_load_lock);
 
-    if (context->clones) {
-        ULONG i;
-
-        for (i = 0; i < context->num_clones; i++) {
-            InterlockedDecrement(&context->clones[i]->send_ops);
-        }
-
+    if (context->clones)
         ExFreePool(context->clones);
-    }
 
     ExFreePool(context);
 
@@ -3828,6 +3833,9 @@ static NTSTATUS hold_subvol(device_extension* Vcb, fcb* fcb) {
         if (CONTAINING_RECORD(le, root, list_entry) == r)
             Status = STATUS_FILE_DELETED;
     }
+
+    if (Vcb->removing)
+        Status = STATUS_VOLUME_DISMOUNTED;
 
     if (NT_SUCCESS(Status) && !Vcb->readonly && !(r->root_item.flags & BTRFS_ROOT_SUBVOL_RDONLY))
         Status = STATUS_INVALID_PARAMETER;
@@ -4110,6 +4118,7 @@ end:
 }
 
 NTSTATUS read_send_buffer(device_extension* Vcb, PFILE_OBJECT FileObject, void* data, ULONG datalen, ULONG_PTR* retlen, KPROCESSOR_MODE processor_mode) {
+    NTSTATUS Status;
     ccb* ccb;
     send_context* context;
 
@@ -4125,6 +4134,13 @@ NTSTATUS read_send_buffer(device_extension* Vcb, PFILE_OBJECT FileObject, void* 
     if (!ccb->send) {
         ExReleaseResourceLite(&Vcb->send_load_lock);
         return !NT_SUCCESS(ccb->send_status) ? ccb->send_status : STATUS_END_OF_FILE;
+    }
+
+    // The thread is ending, and won't give us any more: it would wait for this lock, and we for its data.
+    if (ccb->send->cancelling) {
+        Status = !NT_SUCCESS(ccb->send_status) ? ccb->send_status : STATUS_CANCELLED;
+        ExReleaseResourceLite(&Vcb->send_load_lock);
+        return Status;
     }
 
     context = (send_context*)ccb->send->context;
@@ -4155,4 +4171,35 @@ NTSTATUS read_send_buffer(device_extension* Vcb, PFILE_OBJECT FileObject, void* 
     }
 
     return STATUS_SUCCESS;
+}
+
+/* Ends all sends, and waits for them. Whoever reads one gets an error then: what has been read is only a part. Not with
+ * tree_lock held: the threads need it, and somebody who's waiting for their data has send_load_lock. */
+void cancel_sends(device_extension* Vcb) {
+    while (Vcb->running_sends != 0) {
+        LARGE_INTEGER delay;
+
+        ExAcquireResourceExclusiveLite(&Vcb->send_load_lock, true);
+
+        for (LIST_ENTRY* le = Vcb->send_ops.Flink; le != &Vcb->send_ops; le = le->Flink) {
+            send_info* send = CONTAINING_RECORD(le, send_info, list_entry);
+
+            if (!send->cancelling) {
+                if (send->ccb)
+                    send->ccb->send_status = STATUS_VOLUME_DISMOUNTED;
+
+                send->cancelling = true;
+                KeSetEvent(&send->cleared_event, 0, false);
+            }
+        }
+
+        ExReleaseResourceLite(&Vcb->send_load_lock);
+
+        delay.QuadPart = -10000; // 1 ms
+        KeDelayExecutionThread(KernelMode, false, &delay);
+    }
+
+    // the last one may still have it
+    ExAcquireResourceExclusiveLite(&Vcb->send_load_lock, true);
+    ExReleaseResourceLite(&Vcb->send_load_lock);
 }
