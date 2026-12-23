@@ -1908,7 +1908,6 @@ static NTSTATUS wait_for_flush(send_context* context) {
 
     ExReleaseResourceLite(&context->Vcb->tree_lock);
 
-    KeClearEvent(&context->send->cleared_event);
     KeSetEvent(&context->buffer_event, 0, true);
     KeWaitForSingleObject(&context->send->cleared_event, Executive, KernelMode, false, NULL);
 
@@ -3721,7 +3720,6 @@ static void __stdcall send_thread(void* ctx) {
 
     ExReleaseResourceLite(&context->Vcb->tree_lock);
 
-    KeClearEvent(&context->send->cleared_event);
     KeSetEvent(&context->buffer_event, 0, true);
     KeWaitForSingleObject(&context->send->cleared_event, Executive, KernelMode, false, NULL);
 
@@ -4049,7 +4047,8 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
         goto end;
     }
 
-    KeInitializeEvent(&send->cleared_event, NotificationEvent, false);
+    // The wait resets it, and nothing else does: whoever cancels may set it at any time, also before the thread waits.
+    KeInitializeEvent(&send->cleared_event, SynchronizationEvent, false);
 
     send->context = context;
     context->send = send;
