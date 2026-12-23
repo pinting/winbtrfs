@@ -3276,28 +3276,28 @@ nextitem:
                 if (rp->compression == BTRFS_COMPRESS_LZO) {
                     ULONG inoff = sizeof(uint32_t);
 
-                    inlen -= sizeof(uint32_t);
-
                     // If reading a few sectors in, skip to the interesting bit
                     while (off2 > LZO_PAGE_SIZE) {
                         uint32_t partlen;
 
-                        if (inlen < sizeof(uint32_t))
+                        if (inoff > inlen || inlen - inoff < sizeof(uint32_t))
                             break;
 
                         partlen = *(uint32_t*)(buf2 + inoff);
 
-                        if (partlen < inlen) {
-                            off2 -= LZO_PAGE_SIZE;
-                            inoff += partlen + sizeof(uint32_t);
-                            inlen -= partlen + sizeof(uint32_t);
-
-                            if (LZO_PAGE_SIZE - (inoff % LZO_PAGE_SIZE) < sizeof(uint32_t))
-                                inoff = ((inoff / LZO_PAGE_SIZE) + 1) * LZO_PAGE_SIZE;
-                        } else
+                        if (partlen > inlen - inoff - sizeof(uint32_t))
                             break;
+
+                        off2 -= LZO_PAGE_SIZE;
+                        inoff += partlen + sizeof(uint32_t);
+
+                        if (LZO_PAGE_SIZE - (inoff % LZO_PAGE_SIZE) < sizeof(uint32_t))
+                            inoff = ((inoff / LZO_PAGE_SIZE) + 1) * LZO_PAGE_SIZE;
                     }
 
+                    // lzo_decompress refuses what's cut off
+                    inoff = min(inoff, inlen);
+                    inlen -= inoff;
                     buf2 = &buf2[inoff];
                     inpageoff = inoff % LZO_PAGE_SIZE;
                 }

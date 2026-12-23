@@ -2462,7 +2462,7 @@ static NTSTATUS flush_extents(send_context* context, traverse_ptr* tp1, traverse
                     return Status;
                 }
             } else if (se->data.compression == BTRFS_COMPRESS_LZO) {
-                Status = lzo_decompress(&compbuf[sizeof(uint32_t)], (uint32_t)se->data.disk_num_bytes, buf, (uint32_t)se->data.ram_bytes, sizeof(uint32_t));
+                Status = lzo_decompress(&compbuf[sizeof(uint32_t)], (uint32_t)(se->data.disk_num_bytes - sizeof(uint32_t)), buf, (uint32_t)se->data.ram_bytes, sizeof(uint32_t));
                 if (!NT_SUCCESS(Status)) {
                     ERR("lzo_decompress returned %08lx\n", Status);
                     ExFreePool(compbuf);
