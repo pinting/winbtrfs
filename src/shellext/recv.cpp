@@ -44,6 +44,45 @@ static bool is_stream(const string& name) {
         name != EA_DOSATTRIB && name != EA_EA && name != EA_REPARSE && name != EA_CASE_SENSITIVE;
 }
 
+// The path without a slash at its end, and in the form that Windows takes as it is: longer than MAX_PATH, and with names
+// that it would change or see a device in ("name.", "aux.c"). Only backslashes separate names in it.
+static wstring long_path(const wstring& path) {
+    wstring ret = path;
+
+    if (path.substr(0, 2) != L"\\\\") {
+        ULONG len = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+
+        if (len == 0)
+            throw last_error(GetLastError());
+
+        vector<WCHAR> full(len);
+
+        len = GetFullPathNameW(path.c_str(), len, full.data(), nullptr);
+        if (len == 0 || len >= full.size())
+            throw last_error(GetLastError());
+
+        ret = L"\\\\?\\" + wstring(full.data(), len);
+    }
+
+    while (!ret.empty() && ret.back() == L'\\') {
+        ret.pop_back();
+    }
+
+    return ret;
+}
+
+// a path in the stream, relative to the subvolume
+static wstring stream_path(const char* path, ULONG len) {
+    auto ret = utf8_to_utf16(string(path, len));
+
+    for (auto& c : ret) {
+        if (c == L'/')
+            c = L'\\';
+    }
+
+    return ret;
+}
+
 bool BtrfsRecv::find_tlv(uint8_t* data, ULONG datalen, uint16_t type, void** value, ULONG* len) {
     size_t off = 0;
 
@@ -114,7 +153,7 @@ void BtrfsRecv::cmd_subvol(btrfs_cmd_header* cmd, uint8_t* data, const win_handl
     if (!NT_SUCCESS(Status))
         throw string_error(IDS_RECV_CREATE_SUBVOL_FAILED, Status, format_ntstatus(Status).c_str());
 
-    subvolpath = dirpath;
+    subvolpath = long_path(dirpath);
     subvolpath += L"\\";
     subvolpath += nameu;
 
@@ -166,7 +205,8 @@ void BtrfsRecv::cmd_snapshot(btrfs_cmd_header* cmd, uint8_t* data, const win_han
     IO_STATUS_BLOCK iosb;
     wstring parpath;
     btrfs_find_subvol bfs;
-    WCHAR parpathw[MAX_PATH], volpathw[MAX_PATH];
+    vector<WCHAR> parpathw(0x7fff);
+    WCHAR volpathw[MAX_PATH];
     size_t bcslen;
 
     {
@@ -212,7 +252,7 @@ void BtrfsRecv::cmd_snapshot(btrfs_cmd_header* cmd, uint8_t* data, const win_han
     bfs.ctransid = *parent_transid;
 
     Status = NtFsControlFile(parent, nullptr, nullptr, nullptr, &iosb, FSCTL_BTRFS_FIND_SUBVOL, &bfs, sizeof(btrfs_find_subvol),
-                             parpathw, sizeof(parpathw));
+                             parpathw.data(), (ULONG)(parpathw.size() * sizeof(WCHAR)));
     if (Status == STATUS_NOT_FOUND)
         throw string_error(IDS_RECV_CANT_FIND_PARENT_SUBVOL);
     else if (!NT_SUCCESS(Status))
@@ -221,11 +261,8 @@ void BtrfsRecv::cmd_snapshot(btrfs_cmd_header* cmd, uint8_t* data, const win_han
     if (!GetVolumePathNameW(dirpath.c_str(), volpathw, (sizeof(volpathw) / sizeof(WCHAR)) - 1))
         throw string_error(IDS_RECV_GETVOLUMEPATHNAME_FAILED, GetLastError(), format_message(GetLastError()).c_str());
 
-    parpath = volpathw;
-    if (parpath.substr(parpath.length() - 1) == L"\\")
-        parpath = parpath.substr(0, parpath.length() - 1);
-
-    parpath += parpathw;
+    parpath = long_path(volpathw);
+    parpath += parpathw.data();
 
     {
         win_handle subvol = CreateFileW(parpath.c_str(), FILE_TRAVERSE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -247,7 +284,7 @@ void BtrfsRecv::cmd_snapshot(btrfs_cmd_header* cmd, uint8_t* data, const win_han
             throw string_error(IDS_RECV_CREATE_SNAPSHOT_FAILED, Status, format_ntstatus(Status).c_str());
     }
 
-    subvolpath = dirpath;
+    subvolpath = long_path(dirpath);
     subvolpath += L"\\";
     subvolpath += nameu;
 
@@ -446,7 +483,7 @@ void BtrfsRecv::cmd_rename(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!find_tlv(data, cmd->len, BTRFS_SEND_A_PATH, (void**)&path, &path_len))
             throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"path");
 
-        pathu = utf8_to_utf16(string(path, path_len));
+        pathu = stream_path(path, path_len);
     }
 
     {
@@ -456,7 +493,7 @@ void BtrfsRecv::cmd_rename(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!find_tlv(data, cmd->len, BTRFS_SEND_A_PATH_TO, (void**)&path_to, &path_to_len))
             throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"path_to");
 
-        path_tou = utf8_to_utf16(string(path_to, path_to_len));
+        path_tou = stream_path(path_to, path_to_len);
     }
 
     if (!MoveFileW((subvolpath + pathu).c_str(), (subvolpath + path_tou).c_str()))
@@ -473,7 +510,7 @@ void BtrfsRecv::cmd_link(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!find_tlv(data, cmd->len, BTRFS_SEND_A_PATH, (void**)&path, &path_len))
             throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"path");
 
-        pathu = utf8_to_utf16(string(path, path_len));
+        pathu = stream_path(path, path_len);
     }
 
     {
@@ -483,7 +520,7 @@ void BtrfsRecv::cmd_link(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!find_tlv(data, cmd->len, BTRFS_SEND_A_PATH_LINK, (void**)&path_link, &path_link_len))
             throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"path_link");
 
-        path_linku = utf8_to_utf16(string(path_link, path_link_len));
+        path_linku = stream_path(path_link, path_link_len);
     }
 
     if (!CreateHardLinkW((subvolpath + pathu).c_str(), (subvolpath + path_linku).c_str(), nullptr))
@@ -501,7 +538,7 @@ void BtrfsRecv::cmd_unlink(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!find_tlv(data, cmd->len, BTRFS_SEND_A_PATH, (void**)&path, &pathlen))
             throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"path");
 
-        pathu = utf8_to_utf16(string(path, pathlen));
+        pathu = stream_path(path, pathlen);
     }
 
     att = GetFileAttributesW((subvolpath + pathu).c_str());
@@ -528,7 +565,7 @@ void BtrfsRecv::cmd_rmdir(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!find_tlv(data, cmd->len, BTRFS_SEND_A_PATH, (void**)&path, &pathlen))
             throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"path");
 
-        pathu = utf8_to_utf16(string(path, pathlen));
+        pathu = stream_path(path, pathlen);
     }
 
     att = GetFileAttributesW((subvolpath + pathu).c_str());
@@ -557,7 +594,7 @@ void BtrfsRecv::cmd_setxattr(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!find_tlv(data, cmd->len, BTRFS_SEND_A_PATH, (void**)&path, &pathlen))
             throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"path");
 
-        pathu = utf8_to_utf16(string(path, pathlen));
+        pathu = stream_path(path, pathlen);
     }
 
     {
@@ -650,7 +687,7 @@ void BtrfsRecv::cmd_removexattr(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!find_tlv(data, cmd->len, BTRFS_SEND_A_PATH, (void**)&path, &pathlen))
             throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"path");
 
-        pathu = utf8_to_utf16(string(path, pathlen));
+        pathu = stream_path(path, pathlen);
     }
 
     {
@@ -738,7 +775,7 @@ void BtrfsRecv::cmd_write(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!find_tlv(data, cmd->len, BTRFS_SEND_A_PATH, (void**)&path, &pathlen))
             throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"path");
 
-        pathu = utf8_to_utf16(string(path, pathlen));
+        pathu = stream_path(path, pathlen);
     }
 
     if (!find_tlv(data, cmd->len, BTRFS_SEND_A_FILE_OFFSET, (void**)&offset, &offsetlen))
@@ -804,7 +841,6 @@ void BtrfsRecv::cmd_clone(btrfs_cmd_header* cmd, uint8_t* data) {
     btrfs_find_subvol bfs;
     NTSTATUS Status;
     IO_STATUS_BLOCK iosb;
-    WCHAR cloneparw[MAX_PATH];
     DUPLICATE_EXTENTS_DATA ded;
     FILE_FS_SIZE_INFORMATION ffsi;
     uint64_t sectorsize;
@@ -831,7 +867,7 @@ void BtrfsRecv::cmd_clone(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!find_tlv(data, cmd->len, BTRFS_SEND_A_PATH, (void**)&path, &pathlen))
             throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"path");
 
-        pathu = utf8_to_utf16(string(path, pathlen));
+        pathu = stream_path(path, pathlen);
     }
 
     if (!find_tlv(data, cmd->len, BTRFS_SEND_A_CLONE_UUID, (void**)&cloneuuid, &cloneuuidlen))
@@ -853,7 +889,7 @@ void BtrfsRecv::cmd_clone(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!find_tlv(data, cmd->len, BTRFS_SEND_A_CLONE_PATH, (void**)&clonepath, &clonepathlen))
             throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"clone_path");
 
-        clonepathu = utf8_to_utf16(string(clonepath, clonepathlen));
+        clonepathu = stream_path(clonepath, clonepathlen);
     }
 
     if (!find_tlv(data, cmd->len, BTRFS_SEND_A_CLONE_OFFSET, (void**)&cloneoffset, &cloneoffsetlen))
@@ -871,13 +907,14 @@ void BtrfsRecv::cmd_clone(btrfs_cmd_header* cmd, uint8_t* data) {
     }
 
     if (!found) {
+        vector<WCHAR> cloneparw(0x7fff);
         WCHAR volpathw[MAX_PATH];
 
         memcpy(bfs.uuid, cloneuuid, BTRFS_UUID_SIZE);
         bfs.ctransid = *clonetransid;
 
         Status = NtFsControlFile(dir, nullptr, nullptr, nullptr, &iosb, FSCTL_BTRFS_FIND_SUBVOL, &bfs, sizeof(btrfs_find_subvol),
-                                 cloneparw, sizeof(cloneparw));
+                                 cloneparw.data(), (ULONG)(cloneparw.size() * sizeof(WCHAR)));
         if (Status == STATUS_NOT_FOUND)
             throw string_error(IDS_RECV_CANT_FIND_CLONE_SUBVOL);
         else if (!NT_SUCCESS(Status))
@@ -886,11 +923,8 @@ void BtrfsRecv::cmd_clone(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!GetVolumePathNameW(dirpath.c_str(), volpathw, (sizeof(volpathw) / sizeof(WCHAR)) - 1))
             throw string_error(IDS_RECV_GETVOLUMEPATHNAME_FAILED, GetLastError(), format_message(GetLastError()).c_str());
 
-        clonepar = volpathw;
-        if (clonepar.substr(clonepar.length() - 1) == L"\\")
-            clonepar = clonepar.substr(0, clonepar.length() - 1);
-
-        clonepar += cloneparw;
+        clonepar = long_path(volpathw);
+        clonepar += cloneparw.data();
         clonepar += L"\\";
 
         add_cache_entry(cloneuuid, *clonetransid, clonepar);
@@ -969,7 +1003,7 @@ void BtrfsRecv::cmd_truncate(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!find_tlv(data, cmd->len, BTRFS_SEND_A_PATH, (void**)&path, &pathlen))
             throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"path");
 
-        pathu = utf8_to_utf16(string(path, pathlen));
+        pathu = stream_path(path, pathlen);
     }
 
     if (!find_tlv(data, cmd->len, BTRFS_SEND_A_SIZE, (void**)&size, &sizelen))
@@ -1025,7 +1059,7 @@ void BtrfsRecv::cmd_chmod(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!find_tlv(data, cmd->len, BTRFS_SEND_A_PATH, (void**)&path, &pathlen))
             throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"path");
 
-        pathu = utf8_to_utf16(string(path, pathlen));
+        pathu = stream_path(path, pathlen);
     }
 
     if (!find_tlv(data, cmd->len, BTRFS_SEND_A_MODE, (void**)&mode, &modelen))
@@ -1064,7 +1098,7 @@ void BtrfsRecv::cmd_chown(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!find_tlv(data, cmd->len, BTRFS_SEND_A_PATH, (void**)&path, &pathlen))
             throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"path");
 
-        pathu = utf8_to_utf16(string(path, pathlen));
+        pathu = stream_path(path, pathlen);
     }
 
     h = CreateFileW((subvolpath + pathu).c_str(), FILE_WRITE_ATTRIBUTES | WRITE_OWNER | WRITE_DAC, 0, nullptr, OPEN_EXISTING,
@@ -1120,7 +1154,7 @@ void BtrfsRecv::cmd_utimes(btrfs_cmd_header* cmd, uint8_t* data) {
         if (!find_tlv(data, cmd->len, BTRFS_SEND_A_PATH, (void**)&path, &pathlen))
             throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"path");
 
-        pathu = utf8_to_utf16(string(path, pathlen));
+        pathu = stream_path(path, pathlen);
     }
 
     h = CreateFileW((subvolpath + pathu).c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING,
