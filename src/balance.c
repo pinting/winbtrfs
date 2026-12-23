@@ -2738,6 +2738,44 @@ static NTSTATUS remove_superblocks(device* dev) {
     return STATUS_SUCCESS;
 }
 
+// The next commit takes the chunks that have been emptied out of Vcb->chunks and the trees.
+static NTSTATUS commit_emptied_chunks(_Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb) {
+    NTSTATUS Status;
+
+    Vcb->need_write = true;
+
+    Status = do_write(Vcb, NULL);
+    if (!NT_SUCCESS(Status))
+        ERR("do_write returned %08lx\n", Status);
+
+    free_trees(Vcb);
+
+    return Status;
+}
+
+// Whether a chunk has a stripe on dev that goes beyond this address
+static bool chunks_on_device(device_extension* Vcb, device* dev, uint64_t beyond) {
+    bool found = false;
+
+    ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
+
+    for (LIST_ENTRY* le = Vcb->chunks.Flink; le != &Vcb->chunks && !found; le = le->Flink) {
+        chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
+        uint64_t stripe_len = c->chunk_item->length / get_chunk_size_factor(c);
+
+        for (uint16_t i = 0; i < c->chunk_item->num_stripes; i++) {
+            if (c->chunk_item->stripe[i].devid == dev->devitem.devid && c->chunk_item->stripe[i].offset + stripe_len > beyond) {
+                found = true;
+                break;
+            }
+        }
+    }
+
+    ExReleaseResourceLite(&Vcb->chunk_lock);
+
+    return found;
+}
+
 static NTSTATUS finish_removing_device(_Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb, device* dev) {
     struct btrfs_key searchkey;
     traverse_ptr tp;
@@ -2745,18 +2783,15 @@ static NTSTATUS finish_removing_device(_Requires_exclusive_lock_held_(_Curr_->tr
     LIST_ENTRY* le;
     volume_device_extension* vde;
 
-    if (Vcb->need_write) {
-        Status = do_write(Vcb, NULL);
-
-        if (!NT_SUCCESS(Status))
-            ERR("do_write returned %08lx\n", Status);
-    } else
-        Status = STATUS_SUCCESS;
-
-    free_trees(Vcb);
-
+    Status = commit_emptied_chunks(Vcb);
     if (!NT_SUCCESS(Status))
         return Status;
+
+    // The device is about to be erased.
+    if (chunks_on_device(Vcb, dev, 0)) {
+        ERR("device %I64x still has chunks on it\n", dev->devitem.devid);
+        return STATUS_DISK_FULL;
+    }
 
     // remove entry in chunk tree
 
@@ -3637,33 +3672,13 @@ end:
                 }
             } else {
                 uint64_t old_size;
-                bool failed = false;
 
-                ExAcquireResourceSharedLite(&Vcb->chunk_lock, true);
+                Status = commit_emptied_chunks(Vcb);
+                if (NT_SUCCESS(Status) && chunks_on_device(Vcb, dev, Vcb->balance.opts[0].drange_start))
+                    Status = STATUS_DISK_FULL;
 
-                for (LIST_ENTRY* le = Vcb->chunks.Flink; le != &Vcb->chunks; le = le->Flink) {
-                    chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
-
-                    uint16_t factor = get_chunk_size_factor(c);
-
-                    for (uint16_t i = 0; i < c->chunk_item->num_stripes; i++) {
-                        if (c->chunk_item->stripe[i].devid != dev->devitem.devid)
-                            continue;
-
-                        if (c->chunk_item->stripe[i].offset + (c->chunk_item->length / factor) > Vcb->balance.opts[0].drange_start) {
-                            failed = true;
-                            break;
-                        }
-                    }
-
-                    if (failed)
-                        break;
-                }
-
-                ExReleaseResourceLite(&Vcb->chunk_lock);
-
-                if (failed) {
-                    Vcb->balance.status = STATUS_DISK_FULL;
+                if (!NT_SUCCESS(Status)) {
+                    Vcb->balance.status = Status;
 
                     Status = regenerate_space_list(Vcb, dev);
                     if (!NT_SUCCESS(Status))
@@ -3701,7 +3716,9 @@ end:
             Status = remove_balance_item(Vcb);
             if (!NT_SUCCESS(Status)) {
                 ERR("remove_balance_item returned %08lx\n", Status);
-                goto end;
+
+                if (NT_SUCCESS(Vcb->balance.status))
+                    Vcb->balance.status = Status;
             }
         }
 
