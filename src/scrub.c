@@ -1290,7 +1290,7 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
                                         uint64_t addr = offset + pos;
 
                                         for (k = 0; k < sub_stripes; k++) {
-                                            if (c->devices[j + j]->devobj) {
+                                            if (c->devices[j + k]->devobj) {
                                                 log_error(Vcb, addr, c->devices[j + k]->devitem.devid, false, false, false);
                                                 log_device_error(Vcb, c->devices[j + k], BTRFS_DEV_STAT_CORRUPTION_ERRS);
                                             }
@@ -1310,11 +1310,10 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
 
                                         if (RtlCompareMemory((uint8_t*)context->stripes[j + k].bad_csums + (so * Vcb->csum_size / Vcb->superblock.nodesize), th, Vcb->csum_size) != Vcb->csum_size || th->bytenr != addr) {
                                             ULONG m;
-
-                                            recovered = false;
+                                            bool node_recovered = false;
 
                                             for (m = 0; m < sub_stripes; m++) {
-                                                if (m != k) {
+                                                if (m != k && c->devices[j + m]->devobj) {
                                                     struct btrfs_header* th2 = (struct btrfs_header*)&context->stripes[j + m].buf[so];
 
                                                     if (RtlCompareMemory((uint8_t*)context->stripes[j + m].bad_csums + (so * Vcb->csum_size / Vcb->superblock.nodesize), th2, Vcb->csum_size) == Vcb->csum_size && th2->bytenr == addr) {
@@ -1322,14 +1321,14 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
 
                                                         RtlCopyMemory(th, th2, Vcb->superblock.nodesize);
 
-                                                        recovered = true;
+                                                        recovered = node_recovered = true;
                                                         break;
                                                     } else
                                                         log_device_error(Vcb, c->devices[j + m], BTRFS_DEV_STAT_CORRUPTION_ERRS);
                                                 }
                                             }
 
-                                            if (!recovered)
+                                            if (!node_recovered)
                                                 log_error(Vcb, addr, c->devices[j + k]->devitem.devid, true, false, false);
                                         }
                                     }
