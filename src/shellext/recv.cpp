@@ -799,7 +799,10 @@ void BtrfsRecv::cmd_clone(btrfs_cmd_header* cmd, uint8_t* data) {
     IO_STATUS_BLOCK iosb;
     WCHAR cloneparw[MAX_PATH];
     DUPLICATE_EXTENTS_DATA ded;
+    FILE_FS_SIZE_INFORMATION ffsi;
+    uint64_t sectorsize;
     LARGE_INTEGER filesize;
+    DWORD att;
     bool found = false;
 
     if (!find_tlv(data, cmd->len, BTRFS_SEND_A_FILE_OFFSET, (void**)&offset, &offsetlen))
@@ -892,6 +895,15 @@ void BtrfsRecv::cmd_clone(btrfs_cmd_header* cmd, uint8_t* data) {
         if (src == INVALID_HANDLE_VALUE)
             throw string_error(IDS_RECV_CANT_OPEN_FILE, funcname, (clonepar + clonepathu).c_str(), GetLastError(), format_message(GetLastError()).c_str());
 
+        att = GetFileAttributesW((subvolpath + pathu).c_str());
+        if (att == INVALID_FILE_ATTRIBUTES)
+            throw string_error(IDS_RECV_GETFILEATTRIBUTES_FAILED, GetLastError(), format_message(GetLastError()).c_str());
+
+        if (att & FILE_ATTRIBUTE_READONLY) {
+            if (!SetFileAttributesW((subvolpath + pathu).c_str(), att & ~FILE_ATTRIBUTE_READONLY))
+                throw string_error(IDS_RECV_SETFILEATTRIBUTES_FAILED, GetLastError(), format_message(GetLastError()).c_str());
+        }
+
         win_handle dest = CreateFileW((subvolpath + pathu).c_str(), FILE_WRITE_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                       nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_OPEN_REPARSE_POINT | FILE_FLAG_POSIX_SEMANTICS, nullptr);
         if (dest == INVALID_HANDLE_VALUE)
@@ -912,15 +924,27 @@ void BtrfsRecv::cmd_clone(btrfs_cmd_header* cmd, uint8_t* data) {
                 throw string_error(IDS_RECV_SETENDOFFILE_FAILED, GetLastError(), format_message(GetLastError()).c_str());
         }
 
+        // The last sector of a file is cloned whole: that's the only clone whose length needn't be a multiple of a sector.
+        Status = NtQueryVolumeInformationFile(dest, &iosb, &ffsi, sizeof(ffsi), FileFsSizeInformation);
+        if (!NT_SUCCESS(Status))
+            throw ntstatus_error(Status);
+
+        sectorsize = (uint64_t)ffsi.SectorsPerAllocationUnit * ffsi.BytesPerSector;
+
         ded.FileHandle = src;
         ded.SourceFileOffset.QuadPart = *cloneoffset;
         ded.TargetFileOffset.QuadPart = *offset;
-        ded.ByteCount.QuadPart = *clonelen;
+        ded.ByteCount.QuadPart = (*clonelen + sectorsize - 1) / sectorsize * sectorsize;
 
         Status = NtFsControlFile(dest, nullptr, nullptr, nullptr, &iosb, FSCTL_DUPLICATE_EXTENTS_TO_FILE, &ded, sizeof(DUPLICATE_EXTENTS_DATA),
                                  nullptr, 0);
         if (!NT_SUCCESS(Status))
             throw string_error(IDS_RECV_DUPLICATE_EXTENTS_FAILED, Status, format_ntstatus(Status).c_str());
+    }
+
+    if (att & FILE_ATTRIBUTE_READONLY) {
+        if (!SetFileAttributesW((subvolpath + pathu).c_str(), att))
+            throw string_error(IDS_RECV_SETFILEATTRIBUTES_FAILED, GetLastError(), format_message(GetLastError()).c_str());
     }
 }
 
