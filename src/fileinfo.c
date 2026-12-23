@@ -6007,7 +6007,6 @@ NTSTATUS __stdcall drv_query_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     if (IrpSp->Parameters.QueryEa.EaList) {
         FILE_FULL_EA_INFORMATION *ea, *out;
         FILE_GET_EA_INFORMATION* in;
-        uint8_t padding = retlen % 4 > 0 ? (4 - (retlen % 4)) : 0;
 
         in = IrpSp->Parameters.QueryEa.EaList;
         out = NULL;
@@ -6015,6 +6014,8 @@ NTSTATUS __stdcall drv_query_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         do {
             bool found = false;
             STRING s;
+            uint8_t padding = retlen % 4 > 0 ? (4 - (retlen % 4)) : 0;
+            ULONG entry_len;
 
             s.Length = s.MaximumLength = in->EaNameLength;
             s.Buffer = in->EaName;
@@ -6036,7 +6037,10 @@ NTSTATUS __stdcall drv_query_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
                 ea = (FILE_FULL_EA_INFORMATION*)(((uint8_t*)ea) + ea->NextEntryOffset);
             } while (true);
 
-            if (offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + ea->EaNameLength + 1 + ea->EaValueLength > IrpSp->Parameters.QueryEa.Length - retlen - padding) {
+            // a name that isn't there is given back with an empty value
+            entry_len = (ULONG)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + in->EaNameLength + 1 + (found ? ea->EaValueLength : 0);
+
+            if (retlen + padding + entry_len > IrpSp->Parameters.QueryEa.Length) {
                 Status = STATUS_BUFFER_OVERFLOW;
                 retlen = 0;
                 goto end2;
@@ -6065,7 +6069,7 @@ NTSTATUS __stdcall drv_query_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
                 out->EaName[in->EaNameLength] = 0;
             }
 
-            retlen += (ULONG)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + out->EaNameLength + 1 + out->EaValueLength;
+            retlen += entry_len;
 
             if (IrpSp->Flags & SL_RETURN_SINGLE_ENTRY)
                 break;
@@ -6111,7 +6115,7 @@ NTSTATUS __stdcall drv_query_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         do {
             uint8_t padding = retlen % 4 > 0 ? (4 - (retlen % 4)) : 0;
 
-            if (offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + ea->EaNameLength + 1 + ea->EaValueLength > IrpSp->Parameters.QueryEa.Length - retlen - padding) {
+            if (retlen + padding + offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + ea->EaNameLength + 1 + ea->EaValueLength > IrpSp->Parameters.QueryEa.Length) {
                 Status = retlen == 0 ? STATUS_BUFFER_TOO_SMALL : STATUS_BUFFER_OVERFLOW;
                 goto end2;
             }
