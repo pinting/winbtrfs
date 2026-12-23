@@ -701,7 +701,10 @@ static void send_utimes_command_dir(send_context* context, send_dir* sd, struct 
     send_command_finish(context, pos);
 }
 
-// Returns 0 if there's no such inode.
+// No inode's generation. (0 can be one: mkfs.btrfs --rootdir gives it to everything it copies.)
+#define NO_GENERATION UINT64_MAX
+
+// Returns NO_GENERATION if there's no such inode.
 static NTSTATUS get_inode_gen(send_context* context, root* r, uint64_t inode, uint64_t* gen) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
@@ -720,7 +723,7 @@ static NTSTATUS get_inode_gen(send_context* context, root* r, uint64_t inode, ui
     if (!keycmp(tp.item->key, searchkey) && tp.item->size >= sizeof(struct btrfs_inode_item))
         *gen = ((struct btrfs_inode_item*)tp.item->data)->generation;
     else
-        *gen = 0;
+        *gen = NO_GENERATION;
 
     return STATUS_SUCCESS;
 }
@@ -729,7 +732,7 @@ static NTSTATUS find_send_dir(send_context* context, uint64_t dir, bool tree2, s
     NTSTATUS Status;
     LIST_ENTRY* le;
     char name[64];
-    uint64_t gen, parent_gen = 0;
+    uint64_t gen, parent_gen = NO_GENERATION;
     bool in_parent = false;
 
     // The number may have been used again for another directory, so the generation tells which one is meant.
@@ -740,7 +743,7 @@ static NTSTATUS find_send_dir(send_context* context, uint64_t dir, bool tree2, s
             return Status;
         }
 
-        in_parent = parent_gen != 0;
+        in_parent = parent_gen != NO_GENERATION;
     }
 
     if (dir == BTRFS_FIRST_FREE_OBJECTID)
