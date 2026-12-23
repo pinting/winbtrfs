@@ -285,6 +285,9 @@ typedef struct _fcb {
     PKTHREAD lazy_writer_thread;
     LIST_ENTRY reserved; // ranges of cached data that space has been reserved for, see reserve_data_space
     uint64_t grown_from; // from here on, SetEndOfFile made the file longer, see alloc_grown_part (UINT64_MAX: nowhere)
+    struct {
+        uint64_t length, start, end;
+    } unwritten; // cached data on a disk for quick removal, see limit_unwritten (protected by Header.FastMutex)
     ULONG atts;
     SHARE_ACCESS share_access;
     bool csum_loaded;
@@ -1385,6 +1388,7 @@ NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_wr
 NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void* buf, ULONG* length, bool paging_io, bool no_cache,
                      bool wait, bool deferred_write, bool write_irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,2,4,5,11)));
 void note_write_time(fcb* fcb, ccb* ccb) __attribute__((nonnull(1)));
+void limit_unwritten(PFILE_OBJECT FileObject, uint64_t start, uint64_t end) __attribute__((nonnull(1)));
 NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,4)));
 NTSTATUS reserve_data_space(fcb* fcb, uint64_t start, uint64_t end, bool may_recalc) __attribute__((nonnull(1)));
 bool commit_to_make_room(device_extension* Vcb, fcb* fcb, PIRP Irp) __attribute__((nonnull(1,2)));

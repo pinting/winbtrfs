@@ -5387,6 +5387,58 @@ void note_write_time(fcb* fcb, ccb* ccb) {
     fcb->inode_item_changed = true;
 }
 
+#define MAX_UNWRITTEN 0x1000000 // 16 MB
+
+// Called after a cached write, without locks. The cache manager limits the unwritten data of all files together. While a
+// big file is copied to a slow disk, the limit is reached all the time, and whoever else writes to the volume waits until
+// the copy has ended: on a USB stick, creating a small file took over a minute. NTFS avoids that on disks with the "quick
+// removal" policy, as USB sticks have by default, by caching next to nothing. Here, the one who writes a file there waits
+// each time for the last 16 MB of it to be written out. (The rest is written when the file is closed.)
+void limit_unwritten(PFILE_OBJECT FileObject, uint64_t start, uint64_t end) {
+    fcb* fcb = FileObject->FsContext;
+    IO_STATUS_BLOCK iosb;
+    LARGE_INTEGER offset;
+    ULONG length = 0;
+
+    if (!fcb->Vcb->quick_removal || fcb->ads || fcb->deleted || start >= end || FileObject->Flags & FO_WRITE_THROUGH)
+        return;
+
+    ExAcquireFastMutex(fcb->Header.FastMutex);
+
+    if (fcb->unwritten.length == 0) {
+        fcb->unwritten.start = start;
+        fcb->unwritten.end = end;
+    } else {
+        fcb->unwritten.start = min(fcb->unwritten.start, start);
+        fcb->unwritten.end = max(fcb->unwritten.end, end);
+    }
+
+    fcb->unwritten.length += end - start;
+
+    if (fcb->unwritten.length < MAX_UNWRITTEN) {
+        ExReleaseFastMutex(fcb->Header.FastMutex);
+        return;
+    }
+
+    offset.QuadPart = fcb->unwritten.start;
+
+    if (fcb->unwritten.end - fcb->unwritten.start <= 0x7fffffff)
+        length = (ULONG)(fcb->unwritten.end - fcb->unwritten.start);
+
+    fcb->unwritten.length = 0;
+
+    ExReleaseFastMutex(fcb->Header.FastMutex);
+
+    if (!FileObject->SectionObjectPointer->DataSectionObject)
+        return;
+
+    CcFlushCache(FileObject->SectionObjectPointer, length != 0 ? &offset : NULL, length, &iosb);
+
+    // the data is still in the cache, and whoever flushes or closes the file will hear of it
+    if (!NT_SUCCESS(iosb.Status))
+        WARN("CcFlushCache returned %08lx\n", iosb.Status);
+}
+
 // Whether a paging write's data came through the cache only: then space was reserved for all of it (see
 // reserve_data_space), and note_write_time was called. Data from a mapped view has neither.
 static bool written_through_cache(fcb* fcb, uint64_t start, uint64_t end) {
@@ -5996,6 +6048,9 @@ end:
 
     if (paging_lock)
         ExReleaseResourceLite(fcb->Header.PagingIoResource);
+
+    if (NT_SUCCESS(Status) && !no_cache && !paging_io && write_irp && IoGetTopLevelIrp() == Irp)
+        limit_unwritten(FileObject, offset.QuadPart, offset.QuadPart + *length);
 
     return Status;
 }

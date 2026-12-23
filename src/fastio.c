@@ -426,6 +426,9 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
 
     ExReleaseResourceLite(&fcb->Vcb->tree_lock);
 
+    if (ret && !IoGetTopLevelIrp())
+        limit_unwritten(FileObject, FileOffset->QuadPart, FileOffset->QuadPart + Length);
+
     FsRtlExitFileSystem();
 
     return ret;
