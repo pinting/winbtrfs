@@ -1967,6 +1967,7 @@ static bool try_clone_edr(send_context* context, send_ext* se, struct btrfs_exte
     root* r = NULL;
     struct btrfs_key searchkey;
     traverse_ptr tp;
+    uint64_t source_size; // Linux refuses to clone beyond the source's end
 
     if (context->parent && edr->root == context->parent->id)
         r = context->parent;
@@ -1986,8 +1987,21 @@ static bool try_clone_edr(send_context* context, send_ext* se, struct btrfs_exte
         return false;
 
     searchkey.objectid = edr->objectid;
-    searchkey.type = BTRFS_EXTENT_DATA_KEY;
+    searchkey.type = BTRFS_INODE_ITEM_KEY;
     searchkey.offset = 0;
+
+    Status = find_item(context->Vcb, r, &tp, &searchkey, false, NULL);
+    if (!NT_SUCCESS(Status)) {
+        ERR("find_item returned %08lx\n", Status);
+        return false;
+    }
+
+    if (keycmp(tp.item->key, searchkey) || tp.item->size < sizeof(struct btrfs_inode_item))
+        return false;
+
+    source_size = ((struct btrfs_inode_item*)tp.item->data)->size;
+
+    searchkey.type = BTRFS_EXTENT_DATA_KEY;
 
     Status = find_item(context->Vcb, r, &tp, &searchkey, false, NULL);
     if (!NT_SUCCESS(Status)) {
@@ -2009,11 +2023,11 @@ static bool try_clone_edr(send_context* context, send_ext* se, struct btrfs_exte
                         ERR("(%I64x,%x,%I64x) has size %u, not %Iu as expected\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset,
                             tp.item->size, sizeof(struct btrfs_file_extent_item));
                     else {
-                        if (ed->disk_bytenr == se->data.disk_bytenr && ed->disk_num_bytes == se->data.disk_num_bytes && se->data.offset <= ed->offset && se->data.offset + se->data.num_bytes >= ed->offset + ed->num_bytes) {
-                            uint64_t clone_offset = tp.item->key.offset + ed->offset - se->data.offset;
-                            uint64_t clone_len = min(context->lastinode.size - se->offset, ed->num_bytes);
+                        if (ed->disk_bytenr == se->data.disk_bytenr && ed->disk_num_bytes == se->data.disk_num_bytes && ed->offset <= se->data.offset && ed->offset + ed->num_bytes >= se->data.offset + se->data.num_bytes) {
+                            uint64_t clone_offset = tp.item->key.offset + se->data.offset - ed->offset;
+                            uint64_t clone_len = min(context->lastinode.size - se->offset, se->data.num_bytes);
 
-                            if ((clone_offset & (context->Vcb->superblock.sectorsize - 1)) == 0 && (clone_len & (context->Vcb->superblock.sectorsize - 1)) == 0) {
+                            if (clone_offset + clone_len <= source_size && (clone_offset & (context->Vcb->superblock.sectorsize - 1)) == 0 && (clone_len & (context->Vcb->superblock.sectorsize - 1)) == 0) {
                                 ULONG pos = context->datalen;
 
                                 send_command(context, BTRFS_SEND_C_CLONE);
