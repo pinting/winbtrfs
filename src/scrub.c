@@ -1679,6 +1679,7 @@ typedef struct {
     RTL_BITMAP alloc;
     RTL_BITMAP has_csum;
     RTL_BITMAP is_tree;
+    RTL_BITMAP unknown; // data whose checksums couldn't be loaded
     void* csum;
     uint8_t* parity_scratch;
     uint8_t* parity_scratch2;
@@ -1786,7 +1787,7 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
     for (ULONG i = 0; i < sectors_per_stripe; i++) {
         ULONG num_errors = 0, bad_off = 0;
         uint64_t bad_stripe = 0;
-        bool alloc = false;
+        bool alloc = false, unknown = false;
 
         stripe = (parity + 1) % c->chunk_item->num_stripes;
         off = (ULONG)((bit_start + num - stripe_start) * sectors_per_stripe * (c->chunk_item->num_stripes - 1)) + i;
@@ -1794,6 +1795,9 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
         while (stripe != parity) {
             if (RtlCheckBit(&context->alloc, off)) {
                 alloc = true;
+
+                if (RtlCheckBit(&context->unknown, off) && !RtlCheckBit(&context->has_csum, off))
+                    unknown = true;
 
                 if (RtlCheckBit(&context->stripes[stripe].error, i)) {
                     bad_stripe = stripe;
@@ -1810,6 +1814,9 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
             continue;
 
         if (num_errors == 0 && !RtlCheckBit(&context->stripes[parity].error, i)) // everything fine
+            continue;
+
+        if (num_errors == 0 && unknown)
             continue;
 
         if (num_errors == 0 && RtlCheckBit(&context->stripes[parity].error, i)) { // parity error
@@ -2005,7 +2012,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
         ULONG num_errors = 0;
         uint64_t bad_stripe1 = 0, bad_stripe2 = 0;
         ULONG bad_off1 = 0, bad_off2 = 0;
-        bool alloc = false;
+        bool alloc = false, unknown = false;
 
         stripe = (parity1 + 2) % c->chunk_item->num_stripes;
         off = (ULONG)((bit_start + num - stripe_start) * sectors_per_stripe * (c->chunk_item->num_stripes - 2)) + i;
@@ -2013,6 +2020,9 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
         while (stripe != parity1) {
             if (RtlCheckBit(&context->alloc, off)) {
                 alloc = true;
+
+                if (RtlCheckBit(&context->unknown, off) && !RtlCheckBit(&context->has_csum, off))
+                    unknown = true;
 
                 if (!c->devices[stripe]->devobj || RtlCheckBit(&context->stripes[stripe].error, i)) {
                     if (num_errors == 0) {
@@ -2034,6 +2044,9 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
             continue;
 
         if (num_errors == 0 && !RtlCheckBit(&context->stripes[parity1].error, i) && !RtlCheckBit(&context->stripes[parity2].error, i)) // everything fine
+            continue;
+
+        if (num_errors == 0 && unknown)
             continue;
 
         if (num_errors == 0) { // parity error
@@ -2428,7 +2441,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
     bool b;
     uint64_t run_start, run_end, full_stripe_len, stripe;
     uint32_t max_read, num_sectors;
-    ULONG arrlen, *allocarr, *csumarr = NULL, *treearr, num_parity_stripes = c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6 ? 2 : 1;
+    ULONG arrlen, *allocarr, *csumarr = NULL, *treearr, *unknownarr, num_parity_stripes = c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6 ? 2 : 1;
     scrub_context_raid56 context;
     uint16_t i;
 
@@ -2464,6 +2477,17 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    unknownarr = ExAllocatePoolWithTag(PagedPool, arrlen, ALLOC_TAG);
+    if (!unknownarr) {
+        ERR("out of memory\n");
+        ExFreePool(allocarr);
+        ExFreePool(treearr);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlInitializeBitMap(&context.unknown, unknownarr, num_sectors);
+    RtlClearAllBits(&context.unknown);
+
     RtlInitializeBitMap(&context.alloc, allocarr, num_sectors);
     RtlClearAllBits(&context.alloc);
 
@@ -2475,6 +2499,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
         ERR("out of memory\n");
         ExFreePool(allocarr);
         ExFreePool(treearr);
+        ExFreePool(unknownarr);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -2484,6 +2509,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
             ERR("out of memory\n");
             ExFreePool(allocarr);
             ExFreePool(treearr);
+            ExFreePool(unknownarr);
             ExFreePool(context.parity_scratch);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -2496,6 +2522,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
             ERR("out of memory\n");
             ExFreePool(allocarr);
             ExFreePool(treearr);
+            ExFreePool(unknownarr);
             ExFreePool(context.parity_scratch);
             ExFreePool(csumarr);
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -2508,6 +2535,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
             ERR("out of memory\n");
             ExFreePool(allocarr);
             ExFreePool(treearr);
+            ExFreePool(unknownarr);
             ExFreePool(context.parity_scratch);
 
             if (c->chunk_item->type & BTRFS_BLOCK_GROUP_DATA) {
@@ -2560,34 +2588,44 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
                     searchkey.type = BTRFS_EXTENT_CSUM_KEY;
                     searchkey.offset = extent_start;
 
-                    Status = find_item(Vcb, Vcb->checksum_root, &tp2, &searchkey, false, NULL);
-                    if (!NT_SUCCESS(Status) && Status != STATUS_NOT_FOUND) {
-                        ERR("find_item returned %08lx\n", Status);
-                        goto end;
-                    }
+                    Vcb->tree_load_failed = false; // (whoever else reads a tree meanwhile may set it: that does no harm)
 
-                    do {
+                    Status = find_item(Vcb, Vcb->checksum_root, &tp2, &searchkey, false, NULL);
+                    b2 = NT_SUCCESS(Status);
+
+                    while (b2) {
                         traverse_ptr next_tp2;
 
-                        if (tp2.item->key.offset >= extent_end)
-                            break;
-
-                        if (tp2.item->key.offset >= extent_start) {
+                        if (tp2.item->key.type == BTRFS_EXTENT_CSUM_KEY) {
+                            // An item covers neighbouring extents too, so it can begin before this one.
                             uint64_t csum_start = max(extent_start, tp2.item->key.offset);
-                            uint64_t csum_end = min(extent_end, tp2.item->key.offset + (((uint64_t)tp2.item->size << Vcb->sector_shift) / Vcb->csum_size));
+                            uint64_t csum_end = min(extent_end, tp2.item->key.offset + ((uint64_t)(tp2.item->size / Vcb->csum_size) << Vcb->sector_shift));
 
-                            RtlSetBits(&context.has_csum, (ULONG)((csum_start - run_start) >> Vcb->sector_shift), (ULONG)((csum_end - csum_start) >> Vcb->sector_shift));
+                            if (tp2.item->key.offset >= extent_end)
+                                break;
 
-                            RtlCopyMemory((uint8_t*)context.csum + (((csum_start - run_start) * Vcb->csum_size) >> Vcb->sector_shift),
-                                          tp2.item->data + (((csum_start - tp2.item->key.offset) * Vcb->csum_size) >> Vcb->sector_shift),
-                                          (ULONG)(((csum_end - csum_start) * Vcb->csum_size) >> Vcb->sector_shift));
+                            if (csum_end > csum_start) {
+                                RtlSetBits(&context.has_csum, (ULONG)((csum_start - run_start) >> Vcb->sector_shift), (ULONG)((csum_end - csum_start) >> Vcb->sector_shift));
+
+                                RtlCopyMemory((uint8_t*)context.csum + (((csum_start - run_start) * Vcb->csum_size) >> Vcb->sector_shift),
+                                              tp2.item->data + (((csum_start - tp2.item->key.offset) * Vcb->csum_size) >> Vcb->sector_shift),
+                                              (ULONG)(((csum_end - csum_start) * Vcb->csum_size) >> Vcb->sector_shift));
+                            }
                         }
 
                         b2 = find_next_item(Vcb, &tp2, &next_tp2, false, NULL);
 
                         if (b2)
                             tp2 = next_tp2;
-                    } while (b2);
+                    }
+
+                    // It isn't known then whether the data or its parity is right.
+                    if ((!NT_SUCCESS(Status) && Status != STATUS_NOT_FOUND) || Vcb->tree_load_failed) {
+                        ERR("couldn't load all checksums of the extent at %I64x\n", tp.item->key.objectid);
+                        RtlSetBits(&context.unknown, (ULONG)((extent_start - run_start) >> Vcb->sector_shift), (ULONG)((extent_end - extent_start) >> Vcb->sector_shift));
+                    }
+
+                    Status = STATUS_SUCCESS;
                 }
             }
         }
@@ -2823,6 +2861,7 @@ end2:
 
 end:
     ExFreePool(treearr);
+    ExFreePool(unknownarr);
     ExFreePool(allocarr);
     ExFreePool(context.parity_scratch);
 
