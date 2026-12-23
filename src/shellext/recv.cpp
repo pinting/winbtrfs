@@ -35,7 +35,14 @@ static const string_view EA_NTACL = "security.NTACL";
 static const string_view EA_DOSATTRIB = "user.DOSATTRIB";
 static const string_view EA_REPARSE = "user.reparse";
 static const string_view EA_EA = "user.EA";
+static const string_view EA_CASE_SENSITIVE = "user.casesensitive";
 static const string_view XATTR_USER = "user.";
+
+// Windows sees user.* xattrs as streams, but for those that WinBtrfs keeps something of its own in.
+static bool is_stream(const string& name) {
+    return name.length() > XATTR_USER.length() && name.substr(0, XATTR_USER.length()) == XATTR_USER &&
+        name != EA_DOSATTRIB && name != EA_EA && name != EA_REPARSE && name != EA_CASE_SENSITIVE;
+}
 
 bool BtrfsRecv::find_tlv(uint8_t* data, ULONG datalen, uint16_t type, void** value, ULONG* len) {
     size_t off = 0;
@@ -328,7 +335,7 @@ void BtrfsRecv::cmd_mkfile(btrfs_cmd_header* cmd, uint8_t* data) {
     if (cmd->cmd == BTRFS_SEND_C_MKDIR)
         bmn->type = BTRFS_FT_DIR;
     else if (cmd->cmd == BTRFS_SEND_C_MKNOD)
-        bmn->type = *mode & S_IFCHR ? BTRFS_FT_CHRDEV : BTRFS_FT_BLKDEV;
+        bmn->type = (*mode & S_IFMT) == S_IFCHR ? BTRFS_FT_CHRDEV : BTRFS_FT_BLKDEV;
     else if (cmd->cmd == BTRFS_SEND_C_MKFIFO)
         bmn->type = BTRFS_FT_FIFO;
     else if (cmd->cmd == BTRFS_SEND_C_MKSOCK)
@@ -559,8 +566,7 @@ void BtrfsRecv::cmd_setxattr(btrfs_cmd_header* cmd, uint8_t* data) {
     if (!find_tlv(data, cmd->len, BTRFS_SEND_A_XATTR_DATA, (void**)&xattrdata, &xattrdatalen))
         throw string_error(IDS_RECV_MISSING_PARAM, funcname, L"xattr_data");
 
-    if (xattrname.length() > XATTR_USER.length() && xattrname.substr(0, XATTR_USER.length()) == XATTR_USER &&
-        xattrname != EA_DOSATTRIB && xattrname != EA_EA && xattrname != EA_REPARSE) {
+    if (is_stream(xattrname)) {
         ULONG att;
 
         auto streamname = utf8_to_utf16(xattrname);
@@ -650,7 +656,7 @@ void BtrfsRecv::cmd_removexattr(btrfs_cmd_header* cmd, uint8_t* data) {
         xattrname = string(xattrnamebuf, xattrnamelen);
     }
 
-    if (xattrname.length() > XATTR_USER.length() && xattrname.substr(0, XATTR_USER.length()) == XATTR_USER && xattrname != EA_DOSATTRIB && xattrname != EA_EA) { // deleting stream
+    if (is_stream(xattrname)) { // deleting stream
         ULONG att;
 
         auto streamname = utf8_to_utf16(xattrname);
@@ -997,7 +1003,8 @@ void BtrfsRecv::cmd_chmod(btrfs_cmd_header* cmd, uint8_t* data) {
     if (modelen < sizeof(uint32_t))
         throw string_error(IDS_RECV_SHORT_PARAM, funcname, L"mode", modelen, sizeof(uint32_t));
 
-    h = CreateFileW((subvolpath + pathu).c_str(), WRITE_DAC, 0, nullptr, OPEN_EXISTING,
+    // (the setuid bit takes WRITE_OWNER)
+    h = CreateFileW((subvolpath + pathu).c_str(), WRITE_DAC | WRITE_OWNER, 0, nullptr, OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS | FILE_OPEN_REPARSE_POINT | FILE_FLAG_POSIX_SEMANTICS, nullptr);
     if (h == INVALID_HANDLE_VALUE)
         throw string_error(IDS_RECV_CANT_OPEN_FILE, funcname, pathu.c_str(), GetLastError(), format_message(GetLastError()).c_str());
