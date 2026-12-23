@@ -2088,8 +2088,13 @@ static NTSTATUS rename_stream(device_extension* Vcb, file_ref* fileref, ccb* ccb
 
     // change fcb values
 
+    ExFreePool(fileref->dc->utf8.Buffer);
     fileref->dc->utf8 = utf8;
+
+    ExFreePool(fileref->dc->name.Buffer);
     fileref->dc->name = utf16;
+
+    ExFreePool(fileref->dc->name_uc.Buffer);
     fileref->dc->name_uc = utf16uc;
 
     crc32 = calc_crc32c(0xfffffffe, (uint8_t*)adsxattr.Buffer, adsxattr.Length);

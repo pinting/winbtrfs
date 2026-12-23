@@ -767,6 +767,7 @@ NTSTATUS lzo_compress(uint8_t* inbuf, uint32_t inlen, uint8_t* outbuf, uint32_t 
         Status = lzo1x_1_compress(&stream);
         if (!NT_SUCCESS(Status)) {
             ERR("lzo1x_1_compress returned %08lx\n", Status);
+            ExFreePool(stream.wrkmem);
             ExFreePool(comp_data);
             return Status;
         }

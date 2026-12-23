@@ -194,6 +194,7 @@ static void mountmgr_notification(uint8_t* uuid) {
     mmtn = ExAllocatePoolWithTag(NonPagedPool, mmtnlen, ALLOC_TAG);
     if (!mmtn) {
         ERR("out of memory\n");
+        ObDereferenceObject(FileObject);
         return;
     }
 
@@ -218,11 +219,10 @@ static void mountmgr_notification(uint8_t* uuid) {
     Status = dev_ioctl(mountmgr, IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION, mmtn, mmtnlen, NULL, 0, false, NULL);
     if (!NT_SUCCESS(Status)) {
         ERR("IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION returned %08lx\n", Status);
-        ExFreePool(mmtn);
-        return;
     }
 
     ExFreePool(mmtn);
+    ObDereferenceObject(FileObject);
 }
 
 static void check_boot_options() {
@@ -269,6 +269,7 @@ static void check_boot_options() {
                                  kvfilen, &kvfilen);
         if (!NT_SUCCESS(Status)) {
             ERR("ZwQueryValueKey returned %08lx\n", Status);
+            ExFreePool(kvfi);
             NtClose(control);
             return;
         }
@@ -280,8 +281,10 @@ static void check_boot_options() {
 
         s = wcsstr(options, subvol);
 
-        if (!s)
+        if (!s) {
+            ExFreePool(kvfi);
             return;
+        }
 
         s += (sizeof(subvol) / sizeof(WCHAR)) - 1;
 
@@ -302,6 +305,8 @@ static void check_boot_options() {
 
             s++;
         }
+
+        ExFreePool(kvfi);
     } except (EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
