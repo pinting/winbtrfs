@@ -4400,7 +4400,7 @@ NTSTATUS open_fileref_by_inode(_Requires_exclusive_lock_held_(_Curr_->fcb_lock) 
             while (le != &Vcb->dirty_filerefs) {
                 fr = CONTAINING_RECORD(le, file_ref, list_entry_dirty);
 
-                if (fr->fcb == fcb) {
+                if (fr->fcb == fcb && !fr->deleted) { // (a file that was moved left a deleted one behind)
                     ExReleaseResourceLite(&Vcb->dirty_filerefs_lock);
                     increase_fileref_refcount(fr);
                     free_fcb(fcb);
@@ -4779,7 +4779,8 @@ static NTSTATUS open_file(PDEVICE_OBJECT DeviceObject, _Requires_lock_held_(_Cur
         }
 
         if (fn.Length == sizeof(uint64_t)) {
-            uint64_t inode;
+            uint64_t id, inode;
+            root* subvol;
 
             if (!related) {
                 WARN("cannot open by short file ID unless related fileref also provided\n");
@@ -4787,7 +4788,27 @@ static NTSTATUS open_file(PDEVICE_OBJECT DeviceObject, _Requires_lock_held_(_Cur
                 goto exit;
             }
 
-            inode = (*(uint64_t*)fn.Buffer) & 0xffffffffff;
+            id = *(uint64_t*)fn.Buffer;
+            inode = id & 0xffffffffff;
+            subvol = related->fcb->subvol;
+
+            // the upper bits are the subvolume's (see make_file_id); without them, it's the one of the handle given
+            if (id >> 40 != 0 && inode != 0) {
+                subvol = NULL;
+
+                for (LIST_ENTRY* le = Vcb->roots.Flink; le != &Vcb->roots; le = le->Flink) {
+                    root* r = CONTAINING_RECORD(le, root, list_entry);
+
+                    if ((r->id == BTRFS_FS_TREE_OBJECTID || (r->id >= 0x100 && r->id < 0x8000000000000000)) &&
+                        (r->id & 0xffffff) == id >> 40 && (!subvol || r == related->fcb->subvol))
+                        subvol = r;
+                }
+
+                if (!subvol) {
+                    Status = STATUS_OBJECT_NAME_NOT_FOUND;
+                    goto loaded;
+                }
+            }
 
             if (related->fcb == Vcb->root_fileref->fcb && inode == 0)
                 inode = Vcb->root_fileref->fcb->inode;
@@ -4797,7 +4818,7 @@ static NTSTATUS open_file(PDEVICE_OBJECT DeviceObject, _Requires_lock_held_(_Cur
                 increase_fileref_refcount(fileref);
                 Status = STATUS_SUCCESS;
             } else
-                Status = open_fileref_by_inode(Vcb, related->fcb->subvol, inode, &fileref, Irp);
+                Status = open_fileref_by_inode(Vcb, subvol, inode, &fileref, Irp);
 
             goto loaded;
         } else if (fn.Length == sizeof(FILE_ID_128)) {
