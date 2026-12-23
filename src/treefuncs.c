@@ -2462,6 +2462,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                         if (!ignore) {
                             tp.tree->header.nritems++;
                             tp.tree->size += bi2->datalen + sizeof(struct btrfs_item);
+                            tp.tree->write = true; // (the first item may not have changed anything)
 
                             listhead = td;
                         }
