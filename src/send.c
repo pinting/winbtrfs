@@ -3182,7 +3182,14 @@ static void __stdcall send_thread(void* ctx) {
             traverse_ptr next_tp;
 
             if (context->datalen > SEND_BUFFER_LENGTH) {
-                struct btrfs_key key1 = tp.item->key, key2 = tp2.item->key;
+                struct btrfs_key key1, key2;
+
+                // (an item of a subvolume whose end has been reached may not exist any more)
+                if (!ended1)
+                    key1 = tp.item->key;
+
+                if (!ended2)
+                    key2 = tp2.item->key;
 
                 ExReleaseResourceLite(&context->Vcb->tree_lock);
 
