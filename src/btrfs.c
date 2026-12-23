@@ -2193,6 +2193,34 @@ static void free_root_file(_In_ device_extension* Vcb) {
     ObDereferenceObject(root_file);
 }
 
+void free_chunk(_In_ _Post_ptr_invalid_ chunk* c) {
+    while (!IsListEmpty(&c->space)) {
+        space* s = CONTAINING_RECORD(RemoveHeadList(&c->space), space, list_entry);
+
+        ExFreePool(s);
+    }
+
+    while (!IsListEmpty(&c->deleting)) {
+        space* s = CONTAINING_RECORD(RemoveHeadList(&c->deleting), space, list_entry);
+
+        ExFreePool(s);
+    }
+
+    if (c->devices)
+        ExFreePool(c->devices);
+
+    ExDeleteResourceLite(&c->range_locks_lock);
+    ExDeleteResourceLite(&c->partial_stripes_lock);
+    ExDeleteResourceLite(&c->lock);
+    ExDeleteResourceLite(&c->changed_extents_lock);
+
+    if (c->changed_index)
+        ExFreePool(c->changed_index);
+
+    ExFreePool(c->chunk_item);
+    ExFreePool(c);
+}
+
 void uninit(_In_ device_extension* Vcb) {
     uint64_t i;
     PDEVICE_OBJECT mounted_on;
@@ -2330,36 +2358,10 @@ void uninit(_In_ device_extension* Vcb) {
     while (!IsListEmpty(&Vcb->chunks)) {
         chunk* c = CONTAINING_RECORD(RemoveHeadList(&Vcb->chunks), chunk, list_entry);
 
-        while (!IsListEmpty(&c->space)) {
-            LIST_ENTRY* le2 = RemoveHeadList(&c->space);
-            space* s = CONTAINING_RECORD(le2, space, list_entry);
-
-            ExFreePool(s);
-        }
-
-        while (!IsListEmpty(&c->deleting)) {
-            LIST_ENTRY* le2 = RemoveHeadList(&c->deleting);
-            space* s = CONTAINING_RECORD(le2, space, list_entry);
-
-            ExFreePool(s);
-        }
-
-        if (c->devices)
-            ExFreePool(c->devices);
-
         if (c->cache)
             reap_fcb(c->cache);
 
-        ExDeleteResourceLite(&c->range_locks_lock);
-        ExDeleteResourceLite(&c->partial_stripes_lock);
-        ExDeleteResourceLite(&c->lock);
-        ExDeleteResourceLite(&c->changed_extents_lock);
-
-        if (c->changed_index)
-            ExFreePool(c->changed_index);
-
-        ExFreePool(c->chunk_item);
-        ExFreePool(c);
+        free_chunk(c);
     }
 
     while (!IsListEmpty(&Vcb->devices)) {
@@ -5173,6 +5175,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     }
 
     InitializeListHead(&Vcb->chunks);
+    InitializeListHead(&Vcb->dropped_chunks);
     InitializeListHead(&Vcb->trees);
     InitializeListHead(&Vcb->trees_hash);
     InitializeListHead(&Vcb->all_fcbs);

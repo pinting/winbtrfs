@@ -5758,35 +5758,115 @@ void add_trim_entry_avoid_sb(device_extension* Vcb, device* dev, uint64_t addres
     add_trim_entry(dev, address, size);
 }
 
+// how much of a device each of a chunk's stripes takes
+static uint64_t stripe_length_on_disk(chunk* c) {
+    if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID0)
+        return c->chunk_item->length / c->chunk_item->num_stripes;
+    else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID10)
+        return c->chunk_item->length / (c->chunk_item->num_stripes / c->chunk_item->sub_stripes);
+    else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5)
+        return c->chunk_item->length / (c->chunk_item->num_stripes - 1);
+    else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6)
+        return c->chunk_item->length / (c->chunk_item->num_stripes - 2);
+    else // SINGLE, DUPLICATE, RAID1, RAID1C3, RAID1C4
+        return c->chunk_item->length;
+}
+
+/* The chunks that a commit drops stay on Vcb->dropped_chunks, with their space on the devices, until its superblock
+ * is on the disk. Before that, the last commit's trees may still be in them, and a power cut goes back to those; and
+ * the TRIM of their space, sent after the commit, would erase a new chunk that had been put there meanwhile. */
+
+static void give_back_chunk_space(device_extension* Vcb, chunk* c) {
+    uint64_t len = stripe_length_on_disk(c);
+
+    for (uint16_t i = 0; i < c->chunk_item->num_stripes; i++) {
+        uint64_t start = c->chunk_item->stripe[i].offset, end = start + len;
+        device* dev = c->devices[i];
+
+        // what's being cut off a device that shrinks isn't free
+        if (Vcb->balance.thread && Vcb->balance.shrinking && Vcb->balance.opts[0].devid == dev->devitem.devid)
+            end = min(end, Vcb->balance.opts[0].drange_start);
+
+        if (start < end) {
+            NTSTATUS Status = space_list_add2(&dev->space, NULL, start, end - start, NULL, NULL);
+
+            if (!NT_SUCCESS(Status)) // left out until the next mount
+                ERR("couldn't give back free space of device %I64x: %08lx\n", dev->devitem.devid, Status);
+        }
+    }
+
+    c->space_given_back = true;
+}
+
+/* For a disk so full that there's no other place for a new chunk: what the chunks dropped by the commit in progress
+ * had can be used at once, but then it isn't trimmed. Those that the last commit had nothing in go first; the others
+ * only if last_resort is set. Returns whether there is more space now. */
+_Requires_exclusive_lock_held_(Vcb->chunk_lock)
+bool reuse_dropped_chunks(device_extension* Vcb, bool last_resort) {
+    bool found = false;
+
+    for (LIST_ENTRY* le = Vcb->dropped_chunks.Flink; le != &Vcb->dropped_chunks; le = le->Flink) {
+        chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
+
+        if (!c->space_given_back && (c->oldused == 0 || last_resort)) {
+            give_back_chunk_space(Vcb, c);
+            found = true;
+        }
+    }
+
+    return found;
+}
+
+// The commit is on the disk: the chunks it dropped go for good.
+static void release_dropped_chunks(device_extension* Vcb) {
+    ExAcquireResourceExclusiveLite(&Vcb->chunk_lock, true);
+
+    while (!IsListEmpty(&Vcb->dropped_chunks)) {
+        chunk* c = CONTAINING_RECORD(RemoveHeadList(&Vcb->dropped_chunks), chunk, list_entry);
+
+        if (!c->space_given_back) {
+            if (Vcb->trim && !Vcb->options.no_trim) {
+                for (uint16_t i = 0; i < c->chunk_item->num_stripes; i++) {
+                    if (c->devices[i]->devobj && !c->devices[i]->readonly && c->devices[i]->trim)
+                        add_trim_entry_avoid_sb(Vcb, c->devices[i], c->chunk_item->stripe[i].offset, stripe_length_on_disk(c));
+                }
+            }
+
+            give_back_chunk_space(Vcb, c);
+        }
+
+        free_chunk(c);
+    }
+
+    ExReleaseResourceLite(&Vcb->chunk_lock);
+}
+
+// The commit failed: the last one's chunks are still in use.
+static void restore_dropped_chunks(device_extension* Vcb) {
+    ExAcquireResourceExclusiveLite(&Vcb->chunk_lock, true);
+
+    while (!IsListEmpty(&Vcb->dropped_chunks)) {
+        chunk* c = CONTAINING_RECORD(RemoveHeadList(&Vcb->dropped_chunks), chunk, list_entry);
+        LIST_ENTRY* le = Vcb->chunks.Flink;
+
+        while (le != &Vcb->chunks && CONTAINING_RECORD(le, chunk, list_entry)->offset < c->offset) {
+            le = le->Flink;
+        }
+
+        InsertTailList(le, &c->list_entry); // before le: the list is sorted
+    }
+
+    ExReleaseResourceLite(&Vcb->chunk_lock);
+}
+
 static NTSTATUS drop_chunk(device_extension* Vcb, chunk* c, LIST_ENTRY* batchlist,
                            PIRP Irp) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
     traverse_ptr tp;
-    uint64_t i, factor;
+    uint64_t i;
 
     TRACE("dropping chunk %I64x\n", c->offset);
-
-    if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID0)
-        factor = c->chunk_item->num_stripes;
-    else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID10)
-        factor = c->chunk_item->num_stripes / c->chunk_item->sub_stripes;
-    else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5)
-        factor = c->chunk_item->num_stripes - 1;
-    else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6)
-        factor = c->chunk_item->num_stripes - 2;
-    else // SINGLE, DUPLICATE, RAID1, RAID1C3, RAID1C4
-        factor = 1;
-
-    // do TRIM
-    if (Vcb->trim && !Vcb->options.no_trim) {
-        uint64_t len = c->chunk_item->length / factor;
-
-        for (i = 0; i < c->chunk_item->num_stripes; i++) {
-            if (c->devices[i] && c->devices[i]->devobj && !c->devices[i]->readonly && c->devices[i]->trim)
-                add_trim_entry_avoid_sb(Vcb, c->devices[i], c->chunk_item->stripe[i].offset, len);
-        }
-    }
 
     if (!c->cache) {
         Status = load_stored_free_space_cache(Vcb, c, true, Irp);
@@ -5872,58 +5952,23 @@ static NTSTATUS drop_chunk(device_extension* Vcb, chunk* c, LIST_ENTRY* batchlis
                     struct btrfs_dev_extent* de = (struct btrfs_dev_extent*)tp.item->data;
 
                     c->devices[i]->devitem.bytes_used -= de->length;
-
-                    if (Vcb->balance.thread && Vcb->balance.shrinking && Vcb->balance.opts[0].devid == c->devices[i]->devitem.devid) {
-                        if (c->chunk_item->stripe[i].offset < Vcb->balance.opts[0].drange_start) {
-                            uint64_t end = min(c->chunk_item->stripe[i].offset + de->length, Vcb->balance.opts[0].drange_start);
-
-                            Status = space_list_add2(&c->devices[i]->space, NULL,
-                                                     c->chunk_item->stripe[i].offset,
-                                                     end - c->chunk_item->stripe[i].offset,
-                                                     NULL, NULL);
-                            if (!NT_SUCCESS(Status))
-                                return Status;
-                        }
-                    } else {
-                        Status = space_list_add2(&c->devices[i]->space, NULL,
-                                                 c->chunk_item->stripe[i].offset,
-                                                 de->length, NULL, NULL);
-                        if (!NT_SUCCESS(Status))
-                            return Status;
-                    }
                 }
             } else
                 WARN("could not find (%I64x,%x,%I64x) in dev tree\n", searchkey.objectid, searchkey.type, searchkey.offset);
-        } else {
-            uint64_t len = c->chunk_item->length / factor;
-
-            c->devices[i]->devitem.bytes_used -= len;
-
-            if (Vcb->balance.thread && Vcb->balance.shrinking && Vcb->balance.opts[0].devid == c->devices[i]->devitem.devid) {
-                if (c->chunk_item->stripe[i].offset < Vcb->balance.opts[0].drange_start) {
-                    uint64_t end = min(c->chunk_item->stripe[i].offset + len, Vcb->balance.opts[0].drange_start);
-
-                    Status = space_list_add2(&c->devices[i]->space, NULL,
-                                             c->chunk_item->stripe[i].offset,
-                                             end - c->chunk_item->stripe[i].offset,
-                                             NULL, NULL);
-                    if (!NT_SUCCESS(Status))
-                        return Status;
-                }
-            } else {
-                Status = space_list_add2(&c->devices[i]->space, NULL,
-                                         c->chunk_item->stripe[i].offset,
-                                         len, NULL, NULL);
-                if (!NT_SUCCESS(Status))
-                    return Status;
-            }
-        }
+        } else
+            c->devices[i]->devitem.bytes_used -= stripe_length_on_disk(c);
     }
 
     // modify btrfs_dev_items in chunk tree
     for (i = 0; i < c->chunk_item->num_stripes; i++) {
-        if (c->devices[i]) {
-            uint64_t j;
+        uint64_t j;
+
+        for (j = 0; j < i; j++) { // once for each device
+            if (c->devices[j] == c->devices[i])
+                break;
+        }
+
+        if (c->devices[i] && j == i) {
             struct btrfs_dev_item* di;
 
             searchkey.objectid = 1;
@@ -5956,11 +6001,6 @@ static NTSTATUS drop_chunk(device_extension* Vcb, chunk* c, LIST_ENTRY* batchlis
                     ERR("insert_tree_item returned %08lx\n", Status);
                     return Status;
                 }
-            }
-
-            for (j = i + 1; j < c->chunk_item->num_stripes; j++) {
-                if (c->devices[j] == c->devices[i])
-                    c->devices[j] = NULL;
             }
         }
     }
@@ -6061,34 +6101,11 @@ static NTSTATUS drop_chunk(device_extension* Vcb, chunk* c, LIST_ENTRY* batchlis
 
     Vcb->superblock.bytes_used -= c->oldused;
 
-    ExFreePool(c->chunk_item);
-    ExFreePool(c->devices);
-
-    while (!IsListEmpty(&c->space)) {
-        space* s = CONTAINING_RECORD(c->space.Flink, space, list_entry);
-
-        RemoveEntryList(&s->list_entry);
-        ExFreePool(s);
-    }
-
-    while (!IsListEmpty(&c->deleting)) {
-        space* s = CONTAINING_RECORD(c->deleting.Flink, space, list_entry);
-
-        RemoveEntryList(&s->list_entry);
-        ExFreePool(s);
-    }
+    // see release_dropped_chunks
+    c->space_given_back = false;
+    InsertTailList(&Vcb->dropped_chunks, &c->list_entry);
 
     release_chunk_lock(c, Vcb);
-
-    ExDeleteResourceLite(&c->partial_stripes_lock);
-    ExDeleteResourceLite(&c->range_locks_lock);
-    ExDeleteResourceLite(&c->lock);
-    ExDeleteResourceLite(&c->changed_extents_lock);
-
-    if (c->changed_index)
-        ExFreePool(c->changed_index);
-
-    ExFreePool(c);
 
     return STATUS_SUCCESS;
 }
@@ -6476,7 +6493,7 @@ static NTSTATUS update_chunks(device_extension* Vcb, LIST_ENTRY* batchlist,
                         return Status;
                     }
 
-                    // c is now freed, so avoid releasing non-existent lock
+                    // drop_chunk has released c's lock
                     le = le2;
                     continue;
                 } else if (c->created) {
@@ -8119,6 +8136,8 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
         }
     }
 
+    release_dropped_chunks(Vcb);
+
     Status = clean_space_cache(Vcb);
     if (!NT_SUCCESS(Status))
         goto end;
@@ -8179,6 +8198,7 @@ NTSTATUS do_write(device_extension* Vcb, PIRP Irp) {
     if (!NT_SUCCESS(Status)) {
         ERR("do_write2 returned %08lx, dropping into readonly mode\n", Status);
         Vcb->readonly = true;
+        restore_dropped_chunks(Vcb);
         FsRtlNotifyVolumeEvent(Vcb->root_file, FSRTL_VOLUME_FORCED_CLOSED);
     }
 

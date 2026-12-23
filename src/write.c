@@ -622,24 +622,30 @@ typedef struct {
 
 __attribute__((nonnull(1)))
 static uint64_t find_new_chunk_address(device_extension* Vcb, uint64_t size) {
-    uint64_t lastaddr;
-    LIST_ENTRY* le;
+    uint64_t lastaddr = 0xc00000;
+    LIST_ENTRY* le = Vcb->chunks.Flink;
 
-    lastaddr = 0xc00000;
+    while (true) {
+        chunk* c = le != &Vcb->chunks ? CONTAINING_RECORD(le, chunk, list_entry) : NULL;
 
-    le = Vcb->chunks.Flink;
-    while (le != &Vcb->chunks) {
-        chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
+        if (!c || c->offset >= lastaddr + size) {
+            uint64_t start = lastaddr;
 
-        if (c->offset >= lastaddr + size)
-            return lastaddr;
+            // if this commit fails, the chunks that it has dropped are used again, at their addresses
+            for (LIST_ENTRY* le2 = Vcb->dropped_chunks.Flink; le2 != &Vcb->dropped_chunks; le2 = le2->Flink) {
+                chunk* c2 = CONTAINING_RECORD(le2, chunk, list_entry);
 
-        lastaddr = c->offset + c->chunk_item->length;
+                if (c2->offset < lastaddr + size && c2->offset + c2->chunk_item->length > lastaddr)
+                    lastaddr = c2->offset + c2->chunk_item->length;
+            }
 
-        le = le->Flink;
+            if (lastaddr == start)
+                return lastaddr;
+        } else {
+            lastaddr = max(lastaddr, c->offset + c->chunk_item->length);
+            le = le->Flink;
+        }
     }
-
-    return lastaddr;
 }
 
 __attribute__((nonnull(1,2)))
@@ -869,7 +875,7 @@ static bool find_new_stripe(device_extension* Vcb, stripe* stripes, uint16_t i, 
 }
 
 __attribute__((nonnull(1,3)))
-NTSTATUS alloc_chunk(device_extension* Vcb, uint64_t flags, chunk** pc, bool full_size) {
+static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, bool full_size) {
     NTSTATUS Status;
     uint64_t max_stripe_size, max_chunk_size, stripe_size, stripe_length, factor;
     uint64_t total_size = 0, logaddr;
@@ -1251,6 +1257,19 @@ end:
 
     if (stripes)
         ExFreePool(stripes);
+
+    return Status;
+}
+
+__attribute__((nonnull(1,3)))
+NTSTATUS alloc_chunk(device_extension* Vcb, uint64_t flags, chunk** pc, bool full_size) {
+    NTSTATUS Status = alloc_chunk2(Vcb, flags, pc, full_size);
+
+    if (Status == STATUS_DISK_FULL && reuse_dropped_chunks(Vcb, false))
+        Status = alloc_chunk2(Vcb, flags, pc, full_size);
+
+    if (Status == STATUS_DISK_FULL && !full_size && reuse_dropped_chunks(Vcb, true))
+        Status = alloc_chunk2(Vcb, flags, pc, full_size);
 
     return Status;
 }

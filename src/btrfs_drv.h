@@ -587,6 +587,7 @@ typedef struct {
     bool changed;
     bool space_changed;
     bool using_fst_bitmaps;
+    bool space_given_back; // of a dropped chunk, see release_dropped_chunks
     uint64_t last_alloc;
     uint16_t last_stripe;
     LIST_ENTRY partial_stripes;
@@ -819,6 +820,7 @@ typedef struct _device_extension {
     bool chunk_usage_found;
     LIST_ENTRY sys_chunks;
     LIST_ENTRY chunks;
+    LIST_ENTRY dropped_chunks; // by the commit in progress
     LIST_ENTRY trees;
     LIST_ENTRY trees_hash;
     LIST_ENTRY* trees_ptrs[256];
@@ -1106,6 +1108,7 @@ NTSTATUS protect_superblocks(_Inout_ chunk* c);
 bool is_top_level(_In_ PIRP Irp);
 NTSTATUS create_root(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb, _In_ uint64_t id,
                      _Out_ root** rootptr, _In_ bool no_tree, _In_ uint64_t offset, _In_opt_ PIRP Irp);
+void free_chunk(_In_ _Post_ptr_invalid_ chunk* c) __attribute__((nonnull(1)));
 void uninit(_In_ device_extension* Vcb);
 NTSTATUS dev_ioctl(_In_ PDEVICE_OBJECT DeviceObject, _In_ ULONG ControlCode, _In_reads_bytes_opt_(InputBufferSize) PVOID InputBuffer, _In_ ULONG InputBufferSize,
                    _Out_writes_bytes_opt_(OutputBufferSize) PVOID OutputBuffer, _In_ ULONG OutputBufferSize, _In_ bool Override, _Out_opt_ IO_STATUS_BLOCK* iosb);
@@ -1554,6 +1557,9 @@ NTSTATUS do_tree_writes(device_extension* Vcb, LIST_ENTRY* tree_writes, bool no_
 NTSTATUS add_checksum_entry(device_extension* Vcb, uint64_t address, ULONG length,
                             void* csum, PIRP Irp);
 bool find_metadata_address_in_chunk(device_extension* Vcb, chunk* c, uint64_t* address);
+_Requires_exclusive_lock_held_(Vcb->chunk_lock)
+bool reuse_dropped_chunks(device_extension* Vcb, bool last_resort) __attribute__((nonnull(1)));
+
 void add_trim_entry_avoid_sb(device_extension* Vcb, device* dev, uint64_t address, uint64_t size);
 NTSTATUS flush_partial_stripe(device_extension* Vcb, chunk* c, partial_stripe* ps);
 NTSTATUS update_dev_item(device_extension* Vcb, device* device, PIRP Irp);
