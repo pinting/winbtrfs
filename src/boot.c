@@ -255,7 +255,7 @@ static void check_boot_options() {
 
         // FIXME - don't fail if value too long (can we query for the length?)
 
-        kvfi = ExAllocatePoolWithTag(PagedPool, kvfilen, ALLOC_TAG);
+        kvfi = ExAllocatePoolWithTag(PagedPool, kvfilen + sizeof(WCHAR), ALLOC_TAG); // and a terminating 0
         if (!kvfi) {
             ERR("out of memory\n");
             NtClose(control);
@@ -276,7 +276,7 @@ static void check_boot_options() {
         NtClose(control);
 
         options = (WCHAR*)((uint8_t*)kvfi + kvfi->DataOffset);
-        options[kvfi->DataLength / sizeof(WCHAR)] = 0; // FIXME - make sure buffer long enough to allow this
+        options[kvfi->DataLength / sizeof(WCHAR)] = 0;
 
         s = wcsstr(options, subvol);
 
