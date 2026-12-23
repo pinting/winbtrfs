@@ -3957,7 +3957,8 @@ static NTSTATUS do_splits(device_extension* Vcb, PIRP Irp) {
                 t = CONTAINING_RECORD(le, tree, list_entry);
 
                 if (t->write && t->header.level == level) {
-                    if (!t->parent && t->header.nritems == 1) {
+                    // (one without a new address has just become the root: allocate_tree_extents has to see it first)
+                    if (!t->parent && t->header.nritems == 1 && t->has_new_address) {
                         LIST_ENTRY* le2 = t->itemlist.Flink;
                         tree_data* td = NULL;
                         tree* child_tree = NULL;
@@ -3971,27 +3972,14 @@ static NTSTATUS do_splits(device_extension* Vcb, PIRP Irp) {
 
                         TRACE("deleting top-level tree in root %I64x with one item\n", t->root->id);
 
-                        if (t->has_new_address) { // delete associated EXTENT_ITEM
-                            Status = reduce_tree_extent(Vcb, t->new_address, t,
-                                                        t->header.owner, Irp);
-
-                            if (!NT_SUCCESS(Status)) {
-                                ERR("reduce_tree_extent returned %08lx\n", Status);
-                                return Status;
-                            }
-
-                            t->has_new_address = false;
-                        } else if (t->has_address) {
-                            Status = reduce_tree_extent(Vcb,t->header.bytenr, t,
-                                                        t->header.owner, Irp);
-
-                            if (!NT_SUCCESS(Status)) {
-                                ERR("reduce_tree_extent returned %08lx\n", Status);
-                                return Status;
-                            }
-
-                            t->has_address = false;
+                        // delete associated EXTENT_ITEM
+                        Status = reduce_tree_extent(Vcb, t->new_address, t, t->header.owner, Irp);
+                        if (!NT_SUCCESS(Status)) {
+                            ERR("reduce_tree_extent returned %08lx\n", Status);
+                            return Status;
                         }
+
+                        t->has_new_address = false;
 
                         if (!td->treeholder.tree) { // load first item if not already loaded
                             struct btrfs_key searchkey = {0,0,0};
@@ -4006,17 +3994,23 @@ static NTSTATUS do_splits(device_extension* Vcb, PIRP Irp) {
 
                         child_tree = td->treeholder.tree;
 
-                        if (child_tree) {
-                            child_tree->parent = NULL;
-                            child_tree->paritem = NULL;
+                        if (!child_tree) {
+                            ERR("the only child of root %I64x's top tree isn't loaded\n", t->root->id);
+                            return STATUS_INTERNAL_ERROR;
                         }
+
+                        child_tree->parent = NULL;
+                        child_tree->paritem = NULL;
+
+                        // Also if nothing in it has changed: the ROOT_ITEM is only updated for a tree that's written,
+                        // and would go on pointing to the block that has just been freed.
+                        child_tree->write = true;
 
                         t->root->root_item.bytes_used -= Vcb->superblock.nodesize;
 
                         free_tree(t);
 
-                        if (child_tree)
-                            child_tree->root->treeholder.tree = child_tree;
+                        child_tree->root->treeholder.tree = child_tree;
                     }
                 }
 
