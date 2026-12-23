@@ -232,6 +232,23 @@ static void add_orphan(send_context* context, orphan* o) {
     InsertTailList(&context->orphans, &o->list_entry);
 }
 
+static orphan* find_orphan(send_context* context, uint64_t inode) {
+    LIST_ENTRY* le = context->orphans.Flink;
+
+    while (le != &context->orphans) {
+        orphan* o = CONTAINING_RECORD(le, orphan, list_entry);
+
+        if (o->inode == inode)
+            return o;
+        else if (o->inode > inode)
+            break;
+
+        le = le->Flink;
+    }
+
+    return NULL;
+}
+
 static NTSTATUS send_read_symlink(send_context* context, uint64_t inode, char** link, uint16_t* linklen) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
@@ -298,7 +315,7 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
         context->lastinode.gen = ii2->generation;
         context->lastinode.mode = ii2->mode;
         context->lastinode.flags = ii2->flags;
-        context->lastinode.o = NULL;
+        context->lastinode.o = find_orphan(context, tp2->item->key.objectid);
         context->lastinode.sd = NULL;
 
         return STATUS_SUCCESS;
@@ -334,7 +351,6 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
 
     if (tp2) {
         struct btrfs_inode_item* ii2 = (struct btrfs_inode_item*)tp2->item->data;
-        LIST_ENTRY* le;
 
         if (tp2->item->size < sizeof(struct btrfs_inode_item)) {
             ERR("(%I64x,%x,%I64x) was %u bytes, expected %Iu\n", tp2->item->key.objectid, tp2->item->key.type, tp2->item->key.offset,
@@ -351,18 +367,7 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
 
         context->lastinode.new = false;
 
-        le = context->orphans.Flink;
-        while (le != &context->orphans) {
-            orphan* o2 = CONTAINING_RECORD(le, orphan, list_entry);
-
-            if (o2->inode == tp->item->key.objectid) {
-                context->lastinode.o = o2;
-                break;
-            } else if (o2->inode > tp->item->key.objectid)
-                break;
-
-            le = le->Flink;
-        }
+        context->lastinode.o = find_orphan(context, tp->item->key.objectid);
     } else
         context->lastinode.new = true;
 
@@ -582,6 +587,26 @@ static void send_add_tlv_path(send_context* context, uint16_t type, send_dir* pa
 
     if (len > 0)
         find_path((char*)&context->data[context->datalen - len], parent, name, namelen);
+}
+
+static NTSTATUS set_path(send_context* context, send_dir* parent, char* name, uint16_t namelen) {
+    uint16_t len = find_path_len(parent, namelen);
+    char* path = ExAllocatePoolWithTag(PagedPool, len + 1, ALLOC_TAG);
+
+    if (!path) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    find_path(path, parent, name, namelen);
+    path[len] = 0;
+
+    if (context->lastinode.path)
+        ExFreePool(context->lastinode.path);
+
+    context->lastinode.path = path;
+
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS found_path(send_context* context, send_dir* parent, char* name, uint16_t namelen) {
@@ -1263,26 +1288,46 @@ static NTSTATUS make_file_orphan(send_context* context, uint64_t inode, bool dir
     return STATUS_SUCCESS;
 }
 
+static deleted_child* find_deleted_child(send_dir* sd, char* name, uint16_t namelen) {
+    LIST_ENTRY* le = sd->deleted_children.Flink;
+
+    while (le != &sd->deleted_children) {
+        deleted_child* dc = CONTAINING_RECORD(le, deleted_child, list_entry);
+
+        if (dc->namelen == namelen && RtlCompareMemory(dc->name, name, namelen) == namelen)
+            return dc;
+
+        le = le->Flink;
+    }
+
+    return NULL;
+}
+
+// The current inode doesn't have a temporary name any more.
+static void remove_orphan(send_context* context) {
+    if (!context->lastinode.o)
+        return;
+
+    RemoveEntryList(&context->lastinode.o->list_entry);
+    ExFreePool(context->lastinode.o);
+    context->lastinode.o = NULL;
+}
+
 static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_ptr* tp2) {
     NTSTATUS Status;
     LIST_ENTRY* le;
-    ref *nameref = NULL, *nameref2 = NULL;
+    ref* newref = NULL;
 
     if (S_ISDIR(context->lastinode.mode)) {
         ref* r = IsListEmpty(&context->lastinode.refs) ? NULL : CONTAINING_RECORD(context->lastinode.refs.Flink, ref, list_entry);
         ref* or = IsListEmpty(&context->lastinode.oldrefs) ? NULL : CONTAINING_RECORD(context->lastinode.oldrefs.Flink, ref, list_entry);
 
         if (or && !context->lastinode.o) {
-            ULONG len = find_path_len(or->sd, or->namelen);
-
-            context->lastinode.path = ExAllocatePoolWithTag(PagedPool, len + 1, ALLOC_TAG);
-            if (!context->lastinode.path) {
-                ERR("out of memory\n");
-                return STATUS_INSUFFICIENT_RESOURCES;
+            Status = set_path(context, or->sd, or->name, or->namelen);
+            if (!NT_SUCCESS(Status)) {
+                ERR("set_path returned %08lx\n", Status);
+                return Status;
             }
-
-            find_path(context->lastinode.path, or->sd, or->name, or->namelen);
-            context->lastinode.path[len] = 0;
 
             if (!context->lastinode.sd) {
                 Status = find_send_dir(context, context->lastinode.inode, context->lastinode.gen, &context->lastinode.sd, false);
@@ -1291,6 +1336,14 @@ static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_pt
                     return Status;
                 }
             }
+        } else if (context->lastinode.o) { // it has a temporary name already
+            Status = set_path(context, NULL, context->lastinode.o->tmpname, (uint16_t)strlen(context->lastinode.o->tmpname));
+            if (!NT_SUCCESS(Status)) {
+                ERR("set_path returned %08lx\n", Status);
+                return Status;
+            }
+
+            context->lastinode.sd = context->lastinode.o->sd;
         }
 
         if (r && or) {
@@ -1321,7 +1374,7 @@ static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_pt
                 if (!r->sd->dummy)
                     send_utimes_command_dir(context, r->sd, &r->sd->atime, &r->sd->mtime, &r->sd->ctime);
             } else if (r->sd != or->sd || r->namelen != or->namelen || RtlCompareMemory(r->name, or->name, r->namelen) != r->namelen) { // moved or renamed
-                ULONG pos = context->datalen, len;
+                ULONG pos = context->datalen;
 
                 send_command(context, BTRFS_SEND_C_RENAME);
 
@@ -1347,18 +1400,11 @@ static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_pt
                 context->lastinode.sd->namelen = r->namelen;
                 context->lastinode.sd->parent = r->sd;
 
-                if (context->lastinode.path)
-                    ExFreePool(context->lastinode.path);
-
-                len = find_path_len(r->sd, r->namelen);
-                context->lastinode.path = ExAllocatePoolWithTag(PagedPool, len + 1, ALLOC_TAG);
-                if (!context->lastinode.path) {
-                    ERR("out of memory\n");
-                    return STATUS_INSUFFICIENT_RESOURCES;
+                Status = set_path(context, r->sd, r->name, r->namelen);
+                if (!NT_SUCCESS(Status)) {
+                    ERR("set_path returned %08lx\n", Status);
+                    return Status;
                 }
-
-                find_path(context->lastinode.path, r->sd, r->name, r->namelen);
-                context->lastinode.path[len] = 0;
             }
         } else if (r && !or) { // new
             Status = found_path(context, r->sd, r->name, r->namelen);
@@ -1381,9 +1427,9 @@ static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_pt
             if (last_inode <= context->lastinode.inode) {
                 send_rmdir_command(context, (uint16_t)strlen(context->lastinode.path), context->lastinode.path);
 
-                if (!or->sd->dummy)
+                if (!context->lastinode.o && !or->sd->dummy)
                     send_utimes_command_dir(context, or->sd, &or->sd->atime, &or->sd->mtime, &or->sd->ctime);
-            } else {
+            } else if (!context->lastinode.o) {
                 char name[64];
                 ULONG pos = context->datalen;
 
@@ -1419,7 +1465,15 @@ static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_pt
                     ERR("add_pending_rmdir returned %08lx\n", Status);
                     return Status;
                 }
+            } else {
+                Status = add_pending_rmdir(context, last_inode);
+                if (!NT_SUCCESS(Status)) {
+                    ERR("add_pending_rmdir returned %08lx\n", Status);
+                    return Status;
+                }
             }
+
+            remove_orphan(context);
         }
 
         while (!IsListEmpty(&context->lastinode.refs)) {
@@ -1434,27 +1488,15 @@ static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_pt
 
         return STATUS_SUCCESS;
     } else {
-        if (!IsListEmpty(&context->lastinode.oldrefs)) {
-            ref* or = CONTAINING_RECORD(context->lastinode.oldrefs.Flink, ref, list_entry);
-            ULONG len = find_path_len(or->sd, or->namelen);
+        ref* kept = NULL; // a name that the file has in both subvolumes
 
-            context->lastinode.path = ExAllocatePoolWithTag(PagedPool, len + 1, ALLOC_TAG);
-            if (!context->lastinode.path) {
-                ERR("out of memory\n");
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-
-            find_path(context->lastinode.path, or->sd, or->name, or->namelen);
-            context->lastinode.path[len] = 0;
-            nameref = or;
-        }
-
-        // remove unchanged refs
+        // Remove unchanged refs.
         le = context->lastinode.oldrefs.Flink;
         while (le != &context->lastinode.oldrefs) {
             ref* or = CONTAINING_RECORD(le, ref, list_entry);
             LIST_ENTRY* le2;
-            bool matched = false;
+
+            le = le->Flink;
 
             le2 = context->lastinode.refs.Flink;
             while (le2 != &context->lastinode.refs) {
@@ -1463,21 +1505,58 @@ static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_pt
                 if (r->sd == or->sd && r->namelen == or->namelen && RtlCompareMemory(r->name, or->name, r->namelen) == r->namelen) {
                     RemoveEntryList(&r->list_entry);
                     ExFreePool(r);
-                    matched = true;
+
+                    RemoveEntryList(&or->list_entry);
+
+                    if (kept)
+                        ExFreePool(or);
+                    else
+                        kept = or;
+
                     break;
                 }
 
                 le2 = le2->Flink;
             }
+        }
 
-            if (matched) {
+        // Find a name that is valid now, and stays so until the new ones exist.
+        if (kept) {
+            Status = set_path(context, kept->sd, kept->name, kept->namelen);
+            ExFreePool(kept);
+        } else if (context->lastinode.o)
+            Status = set_path(context, NULL, context->lastinode.o->tmpname, (uint16_t)strlen(context->lastinode.o->tmpname));
+        else {
+            Status = STATUS_SUCCESS;
+
+            // not one that has been given to another file already
+            le = context->lastinode.oldrefs.Flink;
+            while (le != &context->lastinode.oldrefs) {
+                ref* or = CONTAINING_RECORD(le, ref, list_entry);
+
+                if (!find_deleted_child(or->sd, or->name, or->namelen)) {
+                    Status = set_path(context, or->sd, or->name, or->namelen);
+                    break;
+                }
+
                 le = le->Flink;
-                RemoveEntryList(&or->list_entry);
-                ExFreePool(or);
-                continue;
+            }
+        }
+
+        if (!NT_SUCCESS(Status)) {
+            ERR("set_path returned %08lx\n", Status);
+            return Status;
+        }
+
+        // The temporary name isn't needed if the file has kept one, or is deleted.
+        if (context->lastinode.o && (kept || IsListEmpty(&context->lastinode.refs))) {
+            Status = send_unlink_command(context, NULL, (uint16_t)strlen(context->lastinode.o->tmpname), context->lastinode.o->tmpname);
+            if (!NT_SUCCESS(Status)) {
+                ERR("send_unlink_command returned %08lx\n", Status);
+                return Status;
             }
 
-            le = le->Flink;
+            remove_orphan(context);
         }
 
         while (!IsListEmpty(&context->lastinode.refs)) {
@@ -1521,31 +1600,20 @@ static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_pt
             if (!r->sd->dummy)
                 send_utimes_command_dir(context, r->sd, &r->sd->atime, &r->sd->mtime, &r->sd->ctime);
 
-            if (nameref && !nameref2)
-                nameref2 = r;
+            if (!kept && !newref)
+                newref = r;
             else
                 ExFreePool(r);
         }
 
         while (!IsListEmpty(&context->lastinode.oldrefs)) {
             ref* or = CONTAINING_RECORD(RemoveHeadList(&context->lastinode.oldrefs), ref, list_entry);
-            bool deleted = false;
+            deleted_child* dc = find_deleted_child(or->sd, or->name, or->namelen);
 
-            le = or->sd->deleted_children.Flink;
-            while (le != &or->sd->deleted_children) {
-                deleted_child* dc = CONTAINING_RECORD(le, deleted_child, list_entry);
-
-                if (dc->namelen == or->namelen && RtlCompareMemory(dc->name, or->name, or->namelen) == or->namelen) {
-                    RemoveEntryList(&dc->list_entry);
-                    ExFreePool(dc);
-                    deleted = true;
-                    break;
-                }
-
-                le = le->Flink;
-            }
-
-            if (!deleted) {
+            if (dc) {
+                RemoveEntryList(&dc->list_entry);
+                ExFreePool(dc);
+            } else {
                 if (context->datalen > SEND_BUFFER_LENGTH) {
                     Status = wait_for_flush(context, tp1, tp2);
                     if (!NT_SUCCESS(Status)) {
@@ -1567,25 +1635,18 @@ static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_pt
                     send_utimes_command_dir(context, or->sd, &or->sd->atime, &or->sd->mtime, &or->sd->ctime);
             }
 
-            if (or == nameref && nameref2) {
-                uint16_t len = find_path_len(nameref2->sd, nameref2->namelen);
-
-                if (context->lastinode.path)
-                    ExFreePool(context->lastinode.path);
-
-                context->lastinode.path = ExAllocatePoolWithTag(PagedPool, len + 1, ALLOC_TAG);
-                if (!context->lastinode.path) {
-                    ERR("out of memory\n");
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                }
-
-                find_path(context->lastinode.path, nameref2->sd, nameref2->name, nameref2->namelen);
-                context->lastinode.path[len] = 0;
-
-                ExFreePool(nameref2);
-            }
-
             ExFreePool(or);
+        }
+
+        // The old name is gone now.
+        if (newref) {
+            Status = set_path(context, newref->sd, newref->name, newref->namelen);
+            ExFreePool(newref);
+
+            if (!NT_SUCCESS(Status)) {
+                ERR("set_path returned %08lx\n", Status);
+                return Status;
+            }
         }
     }
 
