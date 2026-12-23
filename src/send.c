@@ -377,7 +377,7 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
         orphan* o;
 
         // skip creating orphan directory if we've already done so
-        if (ii->mode & __S_IFDIR) {
+        if (S_ISDIR(ii->mode)) {
             LIST_ENTRY* le;
 
             le = context->orphans.Flink;
@@ -444,7 +444,7 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
 
         send_command_finish(context, pos);
 
-        if (ii->mode & __S_IFDIR) {
+        if (S_ISDIR(ii->mode)) {
             Status = find_send_dir(context, tp->item->key.objectid, ii->generation, &sd, NULL);
             if (!NT_SUCCESS(Status)) {
                 ERR("find_send_dir returned %08lx\n", Status);
@@ -467,7 +467,7 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
         }
 
         o->inode = tp->item->key.objectid;
-        o->dir = (ii->mode & __S_IFDIR && ii->size > 0) ? true : false;
+        o->dir = (S_ISDIR(ii->mode) && ii->size > 0) ? true : false;
         strcpy(o->tmpname, name);
         o->sd = sd;
         add_orphan(context, o);
@@ -1268,7 +1268,7 @@ static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_pt
     LIST_ENTRY* le;
     ref *nameref = NULL, *nameref2 = NULL;
 
-    if (context->lastinode.mode & __S_IFDIR) { // directory
+    if (S_ISDIR(context->lastinode.mode)) {
         ref* r = IsListEmpty(&context->lastinode.refs) ? NULL : CONTAINING_RECORD(context->lastinode.refs.Flink, ref, list_entry);
         ref* or = IsListEmpty(&context->lastinode.oldrefs) ? NULL : CONTAINING_RECORD(context->lastinode.oldrefs.Flink, ref, list_entry);
 
