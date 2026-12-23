@@ -772,7 +772,7 @@ static NTSTATUS write_metadata_items(_Requires_exclusive_lock_held_(_Curr_->tree
                                                      rollback);
                         if (!NT_SUCCESS(Status)) {
                             release_chunk_lock(newchunk, Vcb);
-                            return Status;
+                            goto end;
                         }
 
                         done = true;
@@ -800,8 +800,10 @@ static NTSTATUS write_metadata_items(_Requires_exclusive_lock_held_(_Curr_->tree
                                                                  rollback);
                                     release_chunk_lock(c2, Vcb);
 
-                                    if (!NT_SUCCESS(Status))
-                                        return Status;
+                                    if (!NT_SUCCESS(Status)) {
+                                        ExReleaseResourceLite(&Vcb->chunk_lock);
+                                        goto end;
+                                    }
 
                                     newchunk = c2;
                                     done = true;
@@ -843,6 +845,7 @@ static NTSTATUS write_metadata_items(_Requires_exclusive_lock_held_(_Curr_->tree
                                                          rollback);
                             if (!NT_SUCCESS(Status)) {
                                 release_chunk_lock(newchunk, Vcb);
+                                ExReleaseResourceLite(&Vcb->chunk_lock);
                                 goto end;
                             }
                         }
@@ -966,7 +969,7 @@ static NTSTATUS write_metadata_items(_Requires_exclusive_lock_held_(_Curr_->tree
                     tree* t4 = NULL;
 
                     // check if tree loaded more than once
-                    if (t3->list_entry.Flink != &Vcb->trees_hash) {
+                    if (t3->list_entry_hash.Flink != &Vcb->trees_hash) {
                         tree* nt = CONTAINING_RECORD(t3->list_entry_hash.Flink, tree, list_entry_hash);
 
                         if (nt->header.bytenr == t3->header.bytenr)
@@ -1999,6 +2002,7 @@ static NTSTATUS balance_data_chunk(device_extension* Vcb, chunk* c, bool* change
                                                  dr->size, &rollback);
                     if (!NT_SUCCESS(Status)) {
                         release_chunk_lock(newchunk, Vcb);
+                        ExReleaseResourceLite(&Vcb->chunk_lock);
                         goto end;
                     }
                 }
@@ -3188,6 +3192,7 @@ static NTSTATUS try_consolidation(device_extension* Vcb, uint64_t flags, chunk**
         Status = do_write(Vcb, NULL);
         if (!NT_SUCCESS(Status)) {
             ERR("do_write returned %08lx\n", Status);
+            free_trees(Vcb);
             ExReleaseResourceLite(&Vcb->tree_lock);
             return Status;
         }
