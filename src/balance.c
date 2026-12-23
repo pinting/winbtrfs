@@ -3217,7 +3217,7 @@ static NTSTATUS try_consolidation(device_extension* Vcb, uint64_t flags, chunk**
     }
 }
 
-static NTSTATUS regenerate_space_list(device_extension* Vcb, device* dev) {
+NTSTATUS regenerate_space_list(device_extension* Vcb, device* dev) {
     NTSTATUS Status;
     LIST_ENTRY* le;
 
@@ -3726,6 +3726,11 @@ end:
                     }
                 }
             }
+
+            // It keeps its size: what the chunks emptied so far had behind the new end is free again (see
+            // give_back_chunk_space), and the commit that drops them may come before this thread ends.
+            if (Vcb->balance.stopping || !NT_SUCCESS(Vcb->balance.status))
+                Vcb->balance.shrinking = false;
 
             ExReleaseResourceLite(&Vcb->tree_lock);
 

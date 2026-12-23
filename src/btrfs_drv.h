@@ -1721,6 +1721,7 @@ _Function_class_(KSTART_ROUTINE)
 void __stdcall balance_thread(void* context);
 NTSTATUS start_balance_thread(device_extension* Vcb);
 NTSTATUS can_start_balance(device_extension* Vcb);
+NTSTATUS regenerate_space_list(device_extension* Vcb, device* dev);
 
 // in volume.c
 NTSTATUS vol_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp);

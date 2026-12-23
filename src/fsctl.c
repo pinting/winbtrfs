@@ -5196,8 +5196,14 @@ static NTSTATUS resize_device(device_extension* Vcb, void* data, ULONG len, PIRP
                 goto end;
 
             Status = start_balance_thread(Vcb);
-            if (!NT_SUCCESS(Status))
+            if (!NT_SUCCESS(Status)) {
+                NTSTATUS Status2 = regenerate_space_list(Vcb, dev);
+
+                if (!NT_SUCCESS(Status2))
+                    WARN("regenerate_space_list returned %08lx\n", Status2);
+
                 goto end;
+            }
 
             Status = STATUS_MORE_PROCESSING_REQUIRED;
 
