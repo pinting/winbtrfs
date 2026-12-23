@@ -3813,6 +3813,36 @@ end:
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+/* Keeps a subvolume from being deleted or made writable while it's sent: with these locks, neither is under way. The
+ * caller's file object keeps the root in memory until then, also if the subvolume has been deleted. */
+static NTSTATUS hold_subvol(device_extension* Vcb, fcb* fcb) {
+    root* r = fcb->subvol;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+    ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+    if (r->dropped)
+        Status = STATUS_FILE_DELETED;
+
+    // deleted, but not committed yet
+    for (LIST_ENTRY* le = Vcb->drop_roots.Flink; le != &Vcb->drop_roots; le = le->Flink) {
+        if (CONTAINING_RECORD(le, root, list_entry) == r)
+            Status = STATUS_FILE_DELETED;
+    }
+
+    if (NT_SUCCESS(Status) && !Vcb->readonly && !(r->root_item.flags & BTRFS_ROOT_SUBVOL_RDONLY))
+        Status = STATUS_INVALID_PARAMETER;
+
+    if (NT_SUCCESS(Status))
+        InterlockedIncrement(&r->send_ops);
+
+    ExReleaseResourceLite(fcb->Header.Resource);
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    return Status;
+}
+
 NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJECT FileObject, PIRP Irp) {
     NTSTATUS Status;
     fcb* fcb;
@@ -3820,8 +3850,11 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
     root* parsubvol = NULL;
     send_context* context;
     send_info* send;
-    ULONG num_clones = 0;
+    ULONG num_clones = 0, num_cloneobjs = 0, held_clones = 0;
     root** clones = NULL;
+    PFILE_OBJECT parobj = NULL;
+    PFILE_OBJECT* cloneobjs = NULL;
+    bool held_parent = false;
     OBJECT_ATTRIBUTES oa;
 
     if (!FileObject || !FileObject->FsContext || !FileObject->FsContext2 || FileObject->FsContext == Vcb->volume_fcb)
@@ -3836,8 +3869,9 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
     if (fcb->inode != BTRFS_FIRST_FREE_OBJECTID || fcb == Vcb->root_fileref->fcb)
         return STATUS_INVALID_PARAMETER;
 
-    if (!Vcb->readonly && !(fcb->subvol->root_item.flags & BTRFS_ROOT_SUBVOL_RDONLY))
-        return STATUS_INVALID_PARAMETER;
+    Status = hold_subvol(Vcb, fcb);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     if (data) {
         btrfs_send_subvol* bss = (btrfs_send_subvol*)data;
@@ -3847,76 +3881,77 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
         if (IoIs32bitProcess(Irp)) {
             btrfs_send_subvol32* bss32 = (btrfs_send_subvol32*)data;
 
-            if (datalen < offsetof(btrfs_send_subvol32, num_clones))
-                return STATUS_INVALID_PARAMETER;
+            if (datalen < offsetof(btrfs_send_subvol32, num_clones)) {
+                Status = STATUS_INVALID_PARAMETER;
+                goto end;
+            }
 
             parent = Handle32ToHandle(bss32->parent);
 
             if (datalen >= offsetof(btrfs_send_subvol32, clones[0]))
                 num_clones = bss32->num_clones;
 
-            if (datalen < offsetof(btrfs_send_subvol32, clones[0]) + (num_clones * sizeof(uint32_t)))
-                return STATUS_INVALID_PARAMETER;
+            if (datalen < offsetof(btrfs_send_subvol32, clones[0]) + (num_clones * sizeof(uint32_t))) {
+                Status = STATUS_INVALID_PARAMETER;
+                goto end;
+            }
         } else {
 #endif
-            if (datalen < offsetof(btrfs_send_subvol, num_clones))
-                return STATUS_INVALID_PARAMETER;
+            if (datalen < offsetof(btrfs_send_subvol, num_clones)) {
+                Status = STATUS_INVALID_PARAMETER;
+                goto end;
+            }
 
             parent = bss->parent;
 
             if (datalen >= offsetof(btrfs_send_subvol, clones[0]))
                 num_clones = bss->num_clones;
 
-            if (datalen < offsetof(btrfs_send_subvol, clones[0]) + (num_clones * sizeof(HANDLE)))
-                return STATUS_INVALID_PARAMETER;
+            if (datalen < offsetof(btrfs_send_subvol, clones[0]) + (num_clones * sizeof(HANDLE))) {
+                Status = STATUS_INVALID_PARAMETER;
+                goto end;
+            }
 #if defined(_WIN64)
         }
 #endif
 
         if (parent) {
-            PFILE_OBJECT fileobj;
             struct _fcb* parfcb;
 
-            Status = ObReferenceObjectByHandle(parent, 0, file_object_type, Irp->RequestorMode, (void**)&fileobj, NULL);
+            Status = ObReferenceObjectByHandle(parent, 0, file_object_type, Irp->RequestorMode, (void**)&parobj, NULL);
             if (!NT_SUCCESS(Status)) {
                 ERR("ObReferenceObjectByHandle returned %08lx\n", Status);
-                return Status;
+                parobj = NULL;
+                goto end;
             }
 
-            if (fileobj->DeviceObject != FileObject->DeviceObject) {
-                ObDereferenceObject(fileobj);
-                return STATUS_INVALID_PARAMETER;
+            parfcb = parobj->DeviceObject == FileObject->DeviceObject ? parobj->FsContext : NULL;
+
+            if (!parfcb || parfcb == Vcb->root_fileref->fcb || parfcb == Vcb->volume_fcb || parfcb->inode != BTRFS_FIRST_FREE_OBJECTID ||
+                parfcb->subvol == fcb->subvol) {
+                Status = STATUS_INVALID_PARAMETER;
+                goto end;
             }
 
-            parfcb = fileobj->FsContext;
-
-            if (!parfcb || parfcb == Vcb->root_fileref->fcb || parfcb == Vcb->volume_fcb || parfcb->inode != BTRFS_FIRST_FREE_OBJECTID) {
-                ObDereferenceObject(fileobj);
-                return STATUS_INVALID_PARAMETER;
-            }
+            Status = hold_subvol(Vcb, parfcb);
+            if (!NT_SUCCESS(Status))
+                goto end;
 
             parsubvol = parfcb->subvol;
-            ObDereferenceObject(fileobj);
-
-            if (!Vcb->readonly && !(parsubvol->root_item.flags & BTRFS_ROOT_SUBVOL_RDONLY))
-                return STATUS_INVALID_PARAMETER;
-
-            if (parsubvol == fcb->subvol)
-                return STATUS_INVALID_PARAMETER;
+            held_parent = true;
         }
 
         if (num_clones > 0) {
-            ULONG i;
-
             clones = ExAllocatePoolWithTag(PagedPool, sizeof(root*) * num_clones, ALLOC_TAG);
-            if (!clones) {
+            cloneobjs = ExAllocatePoolWithTag(PagedPool, sizeof(PFILE_OBJECT) * num_clones, ALLOC_TAG);
+            if (!clones || !cloneobjs) {
                 ERR("out of memory\n");
-                return STATUS_INSUFFICIENT_RESOURCES;
+                Status = STATUS_INSUFFICIENT_RESOURCES;
+                goto end;
             }
 
-            for (i = 0; i < num_clones; i++) {
+            for (ULONG i = 0; i < num_clones; i++) {
                 HANDLE h;
-                PFILE_OBJECT fileobj;
                 struct _fcb* clonefcb;
 
 #if defined(_WIN64)
@@ -3928,34 +3963,27 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
 #endif
                     h = bss->clones[i];
 
-                Status = ObReferenceObjectByHandle(h, 0, file_object_type, Irp->RequestorMode, (void**)&fileobj, NULL);
+                Status = ObReferenceObjectByHandle(h, 0, file_object_type, Irp->RequestorMode, (void**)&cloneobjs[i], NULL);
                 if (!NT_SUCCESS(Status)) {
                     ERR("ObReferenceObjectByHandle returned %08lx\n", Status);
-                    ExFreePool(clones);
-                    return Status;
+                    goto end;
                 }
 
-                if (fileobj->DeviceObject != FileObject->DeviceObject) {
-                    ObDereferenceObject(fileobj);
-                    ExFreePool(clones);
-                    return STATUS_INVALID_PARAMETER;
-                }
+                num_cloneobjs++;
 
-                clonefcb = fileobj->FsContext;
+                clonefcb = cloneobjs[i]->DeviceObject == FileObject->DeviceObject ? cloneobjs[i]->FsContext : NULL;
 
                 if (!clonefcb || clonefcb == Vcb->root_fileref->fcb || clonefcb == Vcb->volume_fcb || clonefcb->inode != BTRFS_FIRST_FREE_OBJECTID) {
-                    ObDereferenceObject(fileobj);
-                    ExFreePool(clones);
-                    return STATUS_INVALID_PARAMETER;
+                    Status = STATUS_INVALID_PARAMETER;
+                    goto end;
                 }
+
+                Status = hold_subvol(Vcb, clonefcb);
+                if (!NT_SUCCESS(Status))
+                    goto end;
 
                 clones[i] = clonefcb->subvol;
-                ObDereferenceObject(fileobj);
-
-                if (!Vcb->readonly && !(clones[i]->root_item.flags & BTRFS_ROOT_SUBVOL_RDONLY)) {
-                    ExFreePool(clones);
-                    return STATUS_INVALID_PARAMETER;
-                }
+                held_clones++;
             }
         }
     }
@@ -3965,22 +3993,18 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
     if (ccb->send) {
         WARN("send operation already running\n");
 
-        if (clones)
-            ExFreePool(clones);
-
         ExReleaseResourceLite(&Vcb->send_load_lock);
-        return STATUS_DEVICE_NOT_READY;
+        Status = STATUS_DEVICE_NOT_READY;
+        goto end;
     }
 
     context = ExAllocatePoolWithTag(NonPagedPool, sizeof(send_context), ALLOC_TAG);
     if (!context) {
         ERR("out of memory\n");
 
-        if (clones)
-            ExFreePool(clones);
-
         ExReleaseResourceLite(&Vcb->send_load_lock);
-        return STATUS_INSUFFICIENT_RESOURCES;
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto end;
     }
 
     RtlZeroMemory(context, sizeof(send_context));
@@ -4003,11 +4027,9 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
         ERR("out of memory\n");
         ExFreePool(context);
 
-        if (clones)
-            ExFreePool(clones);
-
         ExReleaseResourceLite(&Vcb->send_load_lock);
-        return STATUS_INSUFFICIENT_RESOURCES;
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto end;
     }
 
     context->datalen = 0;
@@ -4022,11 +4044,9 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
         ExFreePool(context->data);
         ExFreePool(context);
 
-        if (clones)
-            ExFreePool(clones);
-
         ExReleaseResourceLite(&Vcb->send_load_lock);
-        return STATUS_INSUFFICIENT_RESOURCES;
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto end;
     }
 
     KeInitializeEvent(&send->cleared_event, NotificationEvent, false);
@@ -4042,16 +4062,6 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
 
     InterlockedIncrement(&Vcb->running_sends);
 
-    // From here on, the subvolumes can't be deleted or made writable.
-    InterlockedIncrement(&context->root->send_ops);
-
-    if (context->parent)
-        InterlockedIncrement(&context->parent->send_ops);
-
-    for (ULONG i = 0; i < num_clones; i++) {
-        InterlockedIncrement(&clones[i]->send_ops);
-    }
-
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
 
     Status = PsCreateSystemThread(&send->thread, 0, &oa, NULL, NULL, send_thread, context);
@@ -4059,30 +4069,45 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
         ERR("PsCreateSystemThread returned %08lx\n", Status);
         ccb->send = NULL;
         InterlockedDecrement(&Vcb->running_sends);
-        InterlockedDecrement(&context->root->send_ops);
-
-        if (context->parent)
-            InterlockedDecrement(&context->parent->send_ops);
-
-        for (ULONG i = 0; i < num_clones; i++) {
-            InterlockedDecrement(&clones[i]->send_ops);
-        }
-
         ExFreePool(send);
         ExFreePool(context->data);
         ExFreePool(context);
-
-        if (clones)
-            ExFreePool(clones);
-
         ExReleaseResourceLite(&Vcb->send_load_lock);
-        return Status;
+        goto end;
     }
 
     InsertTailList(&Vcb->send_ops, &send->list_entry);
     ExReleaseResourceLite(&Vcb->send_load_lock);
 
-    return STATUS_SUCCESS;
+    Status = STATUS_SUCCESS;
+
+end:
+    if (!NT_SUCCESS(Status)) { // (otherwise the thread does this at its end)
+        InterlockedDecrement(&fcb->subvol->send_ops);
+
+        if (held_parent)
+            InterlockedDecrement(&parsubvol->send_ops);
+
+        for (ULONG i = 0; i < held_clones; i++) {
+            InterlockedDecrement(&clones[i]->send_ops);
+        }
+
+        if (clones)
+            ExFreePool(clones);
+    }
+
+    // Only now, and with no lock held: this may close the file, which waits for a send begun with it.
+    for (ULONG i = 0; i < num_cloneobjs; i++) {
+        ObDereferenceObject(cloneobjs[i]);
+    }
+
+    if (cloneobjs)
+        ExFreePool(cloneobjs);
+
+    if (parobj)
+        ObDereferenceObject(parobj);
+
+    return Status;
 }
 
 NTSTATUS read_send_buffer(device_extension* Vcb, PFILE_OBJECT FileObject, void* data, ULONG datalen, ULONG_PTR* retlen, KPROCESSOR_MODE processor_mode) {
