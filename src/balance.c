@@ -3635,6 +3635,7 @@ end:
 
                     if (!NT_SUCCESS(Status)) {
                         ERR("finish_removing_device returned %08lx\n", Status);
+                        Vcb->balance.status = Status;
                         dev->reloc = false;
                     }
                 } else
@@ -3725,14 +3726,22 @@ end:
         if (Vcb->trim && !Vcb->options.no_trim) {
             ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
-            le = Vcb->devices.Flink;
-            while (le != &Vcb->devices) {
-                device* dev2 = CONTAINING_RECORD(le, device, list_entry);
+            // What's TRIMmed is what the device tree leaves out, so it has to know of all the chunks: one made since the
+            // last commit may have data in it already.
+            Status = Vcb->readonly ? STATUS_MEDIA_WRITE_PROTECTED : commit_emptied_chunks(Vcb);
 
-                if (dev2->devobj && !dev2->readonly && dev2->trim)
-                    trim_unalloc_space(Vcb, dev2);
+            if (NT_SUCCESS(Status)) {
+                le = Vcb->devices.Flink;
+                while (le != &Vcb->devices) {
+                    device* dev2 = CONTAINING_RECORD(le, device, list_entry);
 
-                le = le->Flink;
+                    if (dev2->devobj && !dev2->readonly && dev2->trim)
+                        trim_unalloc_space(Vcb, dev2);
+
+                    le = le->Flink;
+                }
+
+                free_trees(Vcb);
             }
 
             ExReleaseResourceLite(&Vcb->tree_lock);
