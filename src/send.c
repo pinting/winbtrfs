@@ -1355,6 +1355,7 @@ static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_pt
                 }
 
                 RtlCopyMemory(context->lastinode.sd->name, r->name, r->namelen);
+                context->lastinode.sd->namelen = r->namelen;
                 context->lastinode.sd->parent = r->sd;
 
                 if (context->lastinode.path)
