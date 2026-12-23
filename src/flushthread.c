@@ -8127,18 +8127,20 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
     if (vde) {
         pdo_device_extension* pdode = vde->pdode;
 
-        ExAcquireResourceSharedLite(&pdode->child_lock, true);
+        // Not waiting for the lock: the removal of a disk holds it while it waits for tree_lock, which we have. The
+        // next commit does it then.
+        if (ExAcquireResourceSharedLite(&pdode->child_lock, false)) {
+            le = pdode->children.Flink;
 
-        le = pdode->children.Flink;
+            while (le != &pdode->children) {
+                volume_child* vc = CONTAINING_RECORD(le, volume_child, list_entry);
 
-        while (le != &pdode->children) {
-            volume_child* vc = CONTAINING_RECORD(le, volume_child, list_entry);
+                vc->generation = Vcb->superblock.generation;
+                le = le->Flink;
+            }
 
-            vc->generation = Vcb->superblock.generation;
-            le = le->Flink;
+            ExReleaseResourceLite(&pdode->child_lock);
         }
-
-        ExReleaseResourceLite(&pdode->child_lock);
     }
 
     if (!Vcb->options.no_barrier) {

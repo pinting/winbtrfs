@@ -2648,6 +2648,7 @@ static NTSTATUS invalidate_volumes(PIRP Irp) {
 
                 if (!NT_SUCCESS(Status)) {
                     ERR("do_write returned %08lx\n", Status);
+                    leave_volume_device(Vcb);
                     ExReleaseResourceLite(&Vcb->tree_lock);
                     ExFreePool(newvpb);
 
@@ -2660,6 +2661,7 @@ static NTSTATUS invalidate_volumes(PIRP Irp) {
 
                 flush_fcb_caches(Vcb);
 
+                leave_volume_device(Vcb);
                 ExReleaseResourceLite(&Vcb->tree_lock);
 
                 IoAcquireVpbSpinLock(&irql);
@@ -2773,14 +2775,15 @@ static NTSTATUS set_compression(PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
+_Requires_exclusive_lock_held_(Vcb->tree_lock)
 static void update_volumes(device_extension* Vcb) {
     LIST_ENTRY* le;
     volume_device_extension* vde = Vcb->vde;
     pdo_device_extension* pdode = vde->pdode;
 
-    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
-
-    ExAcquireResourceExclusiveLite(&pdode->child_lock, true);
+    // (not waiting for it: see hold_mounted_volume)
+    if (!ExAcquireResourceExclusiveLite(&pdode->child_lock, false))
+        return;
 
     le = pdode->children.Flink;
     while (le != &pdode->children) {
@@ -2792,8 +2795,6 @@ static void update_volumes(device_extension* Vcb) {
     }
 
     ExReleaseResourceLite(&pdode->child_lock);
-
-    ExReleaseResourceLite(&Vcb->tree_lock);
 }
 
 // The end of a dismount, with tree_lock held exclusively (and released here): the volume lets go of
@@ -2812,8 +2813,7 @@ static void let_go_of_volume(device_extension* Vcb, bool shutdown) {
 
     if (Vcb->vde) {
         update_volumes(Vcb);
-        Vcb->vde->mounted_device = NULL;
-        Vcb->vde = NULL; // the volume device is no longer ours: it may go before we do
+        leave_volume_device(Vcb);
     }
 
     ExReleaseResourceLite(&Vcb->tree_lock);

@@ -1727,6 +1727,9 @@ NTSTATUS __stdcall pnp_removal(PVOID NotificationStructure, PVOID Context);
 void release_volume_child_device(volume_child* vc);
 bool out_of_resources(NTSTATUS Status);
 
+device_extension* hold_mounted_volume(volume_device_extension* vde) __attribute__((nonnull(1)));
+void release_mounted_volume(device_extension* Vcb) __attribute__((nonnull(1)));
+void leave_volume_device(device_extension* Vcb) __attribute__((nonnull(1)));
 void free_vol(volume_device_extension* vde);
 
 // in scrub.c

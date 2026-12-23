@@ -612,7 +612,8 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
                          _In_ volume_child* vc, _In_ bool skip_dev) {
     NTSTATUS Status;
     pdo_device_extension* pdode = vde->pdode;
-    device_extension* Vcb = vde->mounted_device ? vde->mounted_device->DeviceExtension : NULL;
+    device_extension* Vcb = hold_mounted_volume(vde); // NULL once it's gone
+    bool degraded = Vcb && Vcb->options.allow_degraded; // it carries on without the device
 
     if (vc->notification_entry) {
         if (fIoUnregisterPlugPlayNotificationEx)
@@ -644,19 +645,22 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
         ExReleaseResourceLite(&Vcb->tree_lock);
     }
 
-    if (vde->mounted_device && (!Vcb || !Vcb->options.allow_degraded)) {
-        Status = pnp_surprise_removal(vde->mounted_device, NULL);
+    if (Vcb && !degraded) {
+        Status = pnp_surprise_removal(Vcb->devobj, NULL);
         if (!NT_SUCCESS(Status))
             ERR("pnp_surprise_removal returned %08lx\n", Status);
+
+        release_mounted_volume(Vcb);
+        Vcb = NULL;
     }
 
-    // a volume that carries on without the device (allow_degraded) is no longer locked for its removal
-    if (vc->locked_for_removal && vde->mounted_device) {
-        do_unlock_volume(vde->mounted_device->DeviceExtension);
+    // a volume that carries on without the device is no longer locked for its removal
+    if (vc->locked_for_removal && Vcb) {
+        do_unlock_volume(Vcb);
         vc->locked_for_removal = false;
     }
 
-    if (!Vcb || !Vcb->options.allow_degraded) {
+    if (!degraded) {
         Status = IoSetDeviceInterfaceState(&vde->bus_name, false);
         if (!NT_SUCCESS(Status))
             WARN("IoSetDeviceInterfaceState returned %08lx\n", Status);
@@ -665,7 +669,7 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
     if (pdode->children_loaded > 0) {
         LIST_ENTRY* le;
 
-        if (!Vcb || !Vcb->options.allow_degraded)
+        if (!degraded)
             restore_drive_letters(pdode);
         else if (!skip_dev) {
             ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
@@ -735,6 +739,9 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
             IoDeleteDevice(vde->device);
         }
 
+        if (Vcb)
+            leave_volume_device(Vcb);
+
         ExReleaseResourceLite(&pdode->child_lock);
 
         if (!no_pnp) {
@@ -744,15 +751,15 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
         }
 
         if (remove) {
-            if (Vcb)
-                Vcb->vde = NULL;
-
             ExDeleteResourceLite(&pdode->child_lock);
 
             IoDeleteDevice(vde->device);
         }
     } else
         ExReleaseResourceLite(&pdode->child_lock);
+
+    if (Vcb)
+        release_mounted_volume(Vcb);
 }
 
 /* A PDO whose volume device was never made - the bus's enumeration that should have reported it, or

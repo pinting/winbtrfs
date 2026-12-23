@@ -2827,12 +2827,23 @@ static NTSTATUS finish_removing_device(_Requires_exclusive_lock_held_(_Curr_->tr
 
     // remove entry in volume list
 
-    vde = Vcb->vde;
+    // Not waiting for child_lock with tree_lock held: whoever removes a disk takes them the other way round.
+    while ((vde = Vcb->vde) && !ExAcquireResourceExclusiveLite(&vde->pdode->child_lock, false)) {
+        LARGE_INTEGER delay;
 
-    if (dev->devobj) {
+        ExReleaseResourceLite(&Vcb->tree_lock);
+
+        delay.QuadPart = -100000; // 10 ms
+        KeDelayExecutionThread(KernelMode, false, &delay);
+
+        ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+    }
+
+    if (vde && !dev->devobj)
+        ExReleaseResourceLite(&vde->pdode->child_lock);
+
+    if (dev->devobj && vde) { // (dismounted meanwhile: none)
         pdo_device_extension* pdode = vde->pdode;
-
-        ExAcquireResourceExclusiveLite(&pdode->child_lock, true);
 
         le = pdode->children.Flink;
         while (le != &pdode->children) {

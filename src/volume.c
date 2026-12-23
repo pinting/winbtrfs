@@ -33,6 +33,55 @@ extern LIST_ENTRY pdo_list;
 extern UNICODE_STRING registry_path;
 extern tIoUnregisterPlugPlayNotificationEx fIoUnregisterPlugPlayNotificationEx;
 
+/* The volume mounted on vde, or NULL, with a count on its open_files: a dismount or a removal meanwhile leaves
+ * freeing it to release_mounted_volume. With only child_lock held the volume could go at any time, for a dismount
+ * holds tree_lock and mustn't wait for child_lock: who removes a disk holds that, and waits for tree_lock.
+ * Once tree_lock is held, Vcb->removing tells whether the volume has gone. */
+device_extension* hold_mounted_volume(volume_device_extension* vde) {
+    device_extension* Vcb = NULL;
+    KIRQL irql;
+
+    IoAcquireVpbSpinLock(&irql);
+
+    if (vde->mounted_device) {
+        Vcb = vde->mounted_device->DeviceExtension;
+        InterlockedIncrement(&Vcb->open_files);
+    }
+
+    IoReleaseVpbSpinLock(irql);
+
+    return Vcb;
+}
+
+void release_mounted_volume(device_extension* Vcb) {
+    bool last;
+
+    // removing is set with tree_lock held, by somebody who counts in open_files too: so just one of us finds that
+    // it was the last
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+    last = InterlockedDecrement(&Vcb->open_files) == 0 && Vcb->removing;
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    if (last)
+        uninit(Vcb);
+}
+
+// The volume lets go of the volume device it's mounted on, which may go before the volume does.
+void leave_volume_device(device_extension* Vcb) {
+    KIRQL irql;
+
+    IoAcquireVpbSpinLock(&irql);
+
+    if (Vcb->vde) {
+        if (Vcb->vde->mounted_device == Vcb->devobj)
+            Vcb->vde->mounted_device = NULL;
+
+        Vcb->vde = NULL;
+    }
+
+    IoReleaseVpbSpinLock(irql);
+}
+
 NTSTATUS vol_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     volume_device_extension* vde = DeviceObject->DeviceExtension;
 
@@ -60,14 +109,20 @@ void detach_vol(volume_device_extension* vde) {
 
 void free_vol(volume_device_extension* vde) {
     PDEVICE_OBJECT pdo;
+    KIRQL irql;
 
     vde->dead = true;
+
+    IoAcquireVpbSpinLock(&irql);
 
     if (vde->mounted_device) {
         device_extension* Vcb = vde->mounted_device->DeviceExtension;
 
         Vcb->vde = NULL;
+        vde->mounted_device = NULL;
     }
+
+    IoReleaseVpbSpinLock(irql);
 
     ExDeleteResourceLite(&vde->pdode->child_lock);
 
@@ -1007,8 +1062,8 @@ static NTSTATUS query_remove_child(pdo_device_extension* pdode, PFILE_OBJECT fil
     if (!vc || vc->boot_volume || vc->removal_pending || !vc->fileobj)
         goto end;
 
-    if (pdode->vde && pdode->vde->mounted_device)
-        Vcb = pdode->vde->mounted_device->DeviceExtension;
+    if (pdode->vde)
+        Vcb = hold_mounted_volume(pdode->vde);
 
     if (Vcb) {
         if (Vcb->scrub.thread || Vcb->balance.thread) {
@@ -1043,12 +1098,16 @@ static NTSTATUS query_remove_child(pdo_device_extension* pdode, PFILE_OBJECT fil
         if (NT_SUCCESS(Status)) {
             ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
-            flush_fcb_caches(Vcb);
+            if (Vcb->removing) // dismounted meanwhile, and maybe mounted again: whoever removes the disk can try again
+                Status = STATUS_DEVICE_BUSY;
+            else {
+                flush_fcb_caches(Vcb);
 
-            if (Vcb->need_write && !Vcb->readonly)
-                Status = do_write(Vcb, NULL);
+                if (Vcb->need_write && !Vcb->readonly)
+                    Status = do_write(Vcb, NULL);
 
-            free_trees(Vcb);
+                free_trees(Vcb);
+            }
 
             if (NT_SUCCESS(Status))
                 set_child_fileobj(Vcb, vc, NULL);
@@ -1073,6 +1132,9 @@ static NTSTATUS query_remove_child(pdo_device_extension* pdode, PFILE_OBJECT fil
 end:
     ExReleaseResourceLite(&pdode->child_lock);
 
+    if (Vcb)
+        release_mounted_volume(Vcb);
+
     return Status;
 }
 
@@ -1092,8 +1154,8 @@ static void cancel_remove_child(pdo_device_extension* pdode, PFILE_OBJECT fileob
     if (!vc || !vc->removal_pending)
         goto end;
 
-    if (pdode->vde && pdode->vde->mounted_device)
-        Vcb = pdode->vde->mounted_device->DeviceExtension;
+    if (pdode->vde)
+        Vcb = hold_mounted_volume(pdode->vde);
 
     // pnp_name is the device's symbolic link without its "\??"
     path.Length = path.MaximumLength = vc->pnp_name.Length + (3 * sizeof(WCHAR));
@@ -1139,6 +1201,9 @@ static void cancel_remove_child(pdo_device_extension* pdode, PFILE_OBJECT fileob
 
 end:
     ExReleaseResourceLite(&pdode->child_lock);
+
+    if (Vcb)
+        release_mounted_volume(Vcb);
 }
 
 _Function_class_(DRIVER_NOTIFICATION_CALLBACK_ROUTINE)
@@ -1370,6 +1435,7 @@ void add_volume_device(struct btrfs_super_block* sb, PUNICODE_STRING devpath, ui
     pdo_device_extension* pdode = NULL;
     PDEVICE_OBJECT pdo = NULL;
     bool process_drive_letters = false;
+    device_extension* mounted;
 
     if (devpath->Length == 0)
         return;
@@ -1544,8 +1610,10 @@ void add_volume_device(struct btrfs_super_block* sb, PUNICODE_STRING devpath, ui
 
     pdode->children_loaded++;
 
-    if (pdode->vde && pdode->vde->mounted_device) {
-        device_extension* Vcb = pdode->vde->mounted_device->DeviceExtension;
+    mounted = pdode->vde ? hold_mounted_volume(pdode->vde) : NULL;
+
+    if (mounted) {
+        device_extension* Vcb = mounted;
 
         ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
@@ -1565,6 +1633,8 @@ void add_volume_device(struct btrfs_super_block* sb, PUNICODE_STRING devpath, ui
         }
 
         ExReleaseResourceLite(&Vcb->tree_lock);
+
+        release_mounted_volume(Vcb);
     }
 
     if (DeviceObject->Characteristics & FILE_REMOVABLE_MEDIA) {

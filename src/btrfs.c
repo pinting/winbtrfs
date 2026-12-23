@@ -2237,8 +2237,7 @@ void uninit(_In_ device_extension* Vcb) {
         ExReleaseResourceLite(&Vcb->tree_lock);
     }
 
-    if (Vcb->vde && Vcb->vde->mounted_device == Vcb->devobj)
-        Vcb->vde->mounted_device = NULL;
+    leave_volume_device(Vcb);
 
     IoAcquireVpbSpinLock(&irql);
     Vcb->Vpb->Flags &= ~VPB_MOUNTED;
@@ -5636,7 +5635,9 @@ static NTSTATUS verify_device(_In_ device_extension* Vcb, _Inout_ device* dev) {
                 LIST_ENTRY* le2;
                 bool changed = false;
 
-                ExAcquireResourceExclusiveLite(&pdode->child_lock, true);
+                // Held: somebody is removing a device already, and may be waiting for tree_lock, which we have.
+                if (!ExAcquireResourceExclusiveLite(&pdode->child_lock, false))
+                    return STATUS_WRONG_VOLUME;
 
                 le2 = pdode->children.Flink;
                 while (le2 != &pdode->children) {
@@ -6102,12 +6103,18 @@ static bool device_still_valid(device* dev, uint64_t expected_generation) {
 
 _Function_class_(IO_WORKITEM_ROUTINE)
 static void __stdcall check_after_wakeup(PDEVICE_OBJECT DeviceObject, PVOID con) {
-    device_extension* Vcb = (device_extension*)con;
+    device_extension* Vcb = (device_extension*)con; // held, see drv_power
     LIST_ENTRY* le;
 
     UNUSED(DeviceObject);
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+    if (Vcb->removing) {
+        ExReleaseResourceLite(&Vcb->tree_lock);
+        release_mounted_volume(Vcb);
+        return;
+    }
 
     le = Vcb->devices.Flink;
 
@@ -6132,6 +6139,7 @@ static void __stdcall check_after_wakeup(PDEVICE_OBJECT DeviceObject, PVOID con)
                     FsRtlNotifyVolumeEvent(Vcb->root_file, FSRTL_VOLUME_FORCED_CLOSED);
 
                     ExReleaseResourceLite(&Vcb->tree_lock);
+                    release_mounted_volume(Vcb);
                     return;
                 }
 
@@ -6148,18 +6156,17 @@ static void __stdcall check_after_wakeup(PDEVICE_OBJECT DeviceObject, PVOID con)
                 voldev->Vpb = newvpb;
                 IoReleaseVpbSpinLock(irql);
 
-                Vcb->vde = NULL;
+                leave_volume_device(Vcb);
 
                 ExReleaseResourceLite(&Vcb->tree_lock);
 
-                if (Vcb->open_files == 0)
-                    uninit(Vcb);
-                else { // remove from VcbList
-                    ExAcquireResourceExclusiveLite(&global_loading_lock, true);
-                    RemoveEntryList(&Vcb->list_entry);
-                    Vcb->list_entry.Flink = NULL;
-                    ExReleaseResourceLite(&global_loading_lock);
-                }
+                // remove from VcbList
+                ExAcquireResourceExclusiveLite(&global_loading_lock, true);
+                RemoveEntryList(&Vcb->list_entry);
+                Vcb->list_entry.Flink = NULL;
+                ExReleaseResourceLite(&global_loading_lock);
+
+                release_mounted_volume(Vcb); // frees it, unless files are open
 
                 return;
             }
@@ -6169,6 +6176,8 @@ static void __stdcall check_after_wakeup(PDEVICE_OBJECT DeviceObject, PVOID con)
     }
 
     ExReleaseResourceLite(&Vcb->tree_lock);
+
+    release_mounted_volume(Vcb);
 }
 
 _Dispatch_type_(IRP_MJ_POWER)
@@ -6189,8 +6198,8 @@ static NTSTATUS __stdcall drv_power(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP 
         volume_device_extension* vde = DeviceObject->DeviceExtension;
 
         if (IrpSp->MinorFunction == IRP_MN_QUERY_POWER && IrpSp->Parameters.Power.Type == SystemPowerState &&
-            IrpSp->Parameters.Power.State.SystemState != PowerSystemWorking && vde->mounted_device) {
-            device_extension* Vcb2 = vde->mounted_device->DeviceExtension;
+            IrpSp->Parameters.Power.State.SystemState != PowerSystemWorking) {
+            device_extension* Vcb2 = hold_mounted_volume(vde);
 
             /* If power state is about to go to sleep or hibernate, do a flush. We do this on IRP_MJ_QUERY_POWER
             * rather than IRP_MJ_SET_POWER because we know that the hard disks are still awake. */
@@ -6198,7 +6207,7 @@ static NTSTATUS __stdcall drv_power(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP 
             if (Vcb2) {
                 ExAcquireResourceExclusiveLite(&Vcb2->tree_lock, true);
 
-                if (Vcb2->need_write && !Vcb2->readonly) {
+                if (Vcb2->need_write && !Vcb2->readonly && !Vcb2->removing) {
                     TRACE("doing protective flush on power state change\n");
                     Status = do_write(Vcb2, NULL);
                 } else
@@ -6210,10 +6219,12 @@ static NTSTATUS __stdcall drv_power(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP 
                     ERR("do_write returned %08lx\n", Status);
 
                 ExReleaseResourceLite(&Vcb2->tree_lock);
+
+                release_mounted_volume(Vcb2);
             }
         } else if (IrpSp->MinorFunction == IRP_MN_SET_POWER && IrpSp->Parameters.Power.Type == SystemPowerState &&
-            IrpSp->Parameters.Power.State.SystemState == PowerSystemWorking && vde->mounted_device) {
-            device_extension* Vcb2 = vde->mounted_device->DeviceExtension;
+            IrpSp->Parameters.Power.State.SystemState == PowerSystemWorking) {
+            device_extension* Vcb2 = hold_mounted_volume(vde); // until check_after_wakeup is done
 
             /* If waking up, make sure that the FS hasn't been changed while we've been out (e.g., by dual-boot Linux) */
 
@@ -6223,6 +6234,7 @@ static NTSTATUS __stdcall drv_power(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP 
                 work_item = IoAllocateWorkItem(DeviceObject);
                 if (!work_item) {
                     ERR("out of memory\n");
+                    release_mounted_volume(Vcb2);
                 } else
                     IoQueueWorkItem(work_item, check_after_wakeup, DelayedWorkQueue, Vcb2);
             }
