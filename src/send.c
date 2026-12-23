@@ -1413,6 +1413,10 @@ static NTSTATUS break_cycle(send_context* context, send_dir* target) {
         RtlCopyMemory(r->name, moving->name, moving->namelen);
 
         Status = make_file_orphan(context, moving->inode, true, r);
+
+        if (NT_SUCCESS(Status) && !r->sd->dummy)
+            send_utimes_command_dir(context, r->sd, &r->sd->atime, &r->sd->mtime, &r->sd->ctime);
+
         ExFreePool(r);
 
         if (!NT_SUCCESS(Status)) {
@@ -1425,6 +1429,7 @@ static NTSTATUS break_cycle(send_context* context, send_dir* target) {
 static NTSTATUS flush_refs(send_context* context) {
     NTSTATUS Status;
     LIST_ENTRY* le;
+    ref* kept = NULL; // a name that the file has in both subvolumes
     ref* newref = NULL;
 
     if (S_ISDIR(context->lastinode.mode)) {
@@ -1618,8 +1623,6 @@ static NTSTATUS flush_refs(send_context* context) {
 
         return STATUS_SUCCESS;
     } else {
-        ref* kept = NULL; // a name that the file has in both subvolumes
-
         // Remove unchanged refs.
         le = context->lastinode.oldrefs.Flink;
         while (le != &context->lastinode.oldrefs) {
@@ -1650,11 +1653,45 @@ static NTSTATUS flush_refs(send_context* context) {
             }
         }
 
+        // Make room for the new names. This can move directories, so it comes before we look for the file's path.
+        le = context->lastinode.refs.Flink;
+        while (context->parent && le != &context->lastinode.refs) {
+            ref* r = CONTAINING_RECORD(le, ref, list_entry);
+            uint64_t inode;
+            bool dir;
+
+            Status = look_for_collision(context, r->sd, r->name, r->namelen, &inode, &dir);
+            if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_COLLISION) {
+                ERR("look_for_collision returned %08lx\n", Status);
+                goto end;
+            }
+
+            if (Status == STATUS_OBJECT_NAME_COLLISION && inode > context->lastinode.inode) {
+                Status = make_file_orphan(context, inode, dir, r);
+                if (!NT_SUCCESS(Status)) {
+                    ERR("make_file_orphan returned %08lx\n", Status);
+                    goto end;
+                }
+            }
+
+            if (context->datalen > SEND_BUFFER_LENGTH) {
+                Status = wait_for_flush(context);
+                if (!NT_SUCCESS(Status)) {
+                    ERR("wait_for_flush returned %08lx\n", Status);
+                    goto end;
+                }
+
+                if (context->send->cancelling)
+                    goto end;
+            }
+
+            le = le->Flink;
+        }
+
         // Find a name that is valid now, and stays so until the new ones exist.
-        if (kept) {
+        if (kept)
             Status = set_path(context, kept->sd, kept->name, kept->namelen);
-            ExFreePool(kept);
-        } else if (context->lastinode.o)
+        else if (context->lastinode.o)
             Status = set_path(context, NULL, context->lastinode.o->tmpname, (uint16_t)strlen(context->lastinode.o->tmpname));
         else {
             Status = STATUS_SUCCESS;
@@ -1675,7 +1712,7 @@ static NTSTATUS flush_refs(send_context* context) {
 
         if (!NT_SUCCESS(Status)) {
             ERR("set_path returned %08lx\n", Status);
-            return Status;
+            goto end;
         }
 
         // The temporary name isn't needed if the file has kept one, or is deleted.
@@ -1683,7 +1720,7 @@ static NTSTATUS flush_refs(send_context* context) {
             Status = send_unlink_command(context, NULL, (uint16_t)strlen(context->lastinode.o->tmpname), context->lastinode.o->tmpname);
             if (!NT_SUCCESS(Status)) {
                 ERR("send_unlink_command returned %08lx\n", Status);
-                return Status;
+                goto end;
             }
 
             remove_orphan(context);
@@ -1691,49 +1728,24 @@ static NTSTATUS flush_refs(send_context* context) {
 
         while (!IsListEmpty(&context->lastinode.refs)) {
             ref* r;
-            uint64_t inode;
-            bool dir;
 
             if (context->datalen > SEND_BUFFER_LENGTH) {
                 Status = wait_for_flush(context);
                 if (!NT_SUCCESS(Status)) {
                     ERR("wait_for_flush returned %08lx\n", Status);
-                    if (newref)
-                        ExFreePool(newref);
-
-                    return Status;
+                    goto end;
                 }
 
-                if (context->send->cancelling) {
-                    if (newref)
-                        ExFreePool(newref);
-
-                    return STATUS_SUCCESS;
-                }
+                if (context->send->cancelling)
+                    goto end;
             }
 
             r = CONTAINING_RECORD(RemoveHeadList(&context->lastinode.refs), ref, list_entry);
 
-            if (context->parent) {
-                Status = look_for_collision(context, r->sd, r->name, r->namelen, &inode, &dir);
-                if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_COLLISION) {
-                    ERR("look_for_collision returned %08lx\n", Status);
-                    return Status;
-                }
-
-                if (Status == STATUS_OBJECT_NAME_COLLISION && inode > context->lastinode.inode) {
-                    Status = make_file_orphan(context, inode, dir, r);
-                    if (!NT_SUCCESS(Status)) {
-                        ERR("make_file_orphan returned %08lx\n", Status);
-                        return Status;
-                    }
-                }
-            }
-
             Status = found_path(context, r->sd, r->name, r->namelen);
             if (!NT_SUCCESS(Status)) {
                 ERR("found_path returned %08lx\n", Status);
-                return Status;
+                goto end;
             }
 
             if (!r->sd->dummy)
@@ -1753,18 +1765,11 @@ static NTSTATUS flush_refs(send_context* context) {
                 Status = wait_for_flush(context);
                 if (!NT_SUCCESS(Status)) {
                     ERR("wait_for_flush returned %08lx\n", Status);
-                    if (newref)
-                        ExFreePool(newref);
-
-                    return Status;
+                    goto end;
                 }
 
-                if (context->send->cancelling) {
-                    if (newref)
-                        ExFreePool(newref);
-
-                    return STATUS_SUCCESS;
-                }
+                if (context->send->cancelling)
+                    goto end;
             }
 
             or = CONTAINING_RECORD(RemoveHeadList(&context->lastinode.oldrefs), ref, list_entry);
@@ -1777,7 +1782,7 @@ static NTSTATUS flush_refs(send_context* context) {
                 Status = send_unlink_command(context, or->sd, or->namelen, or->name);
                 if (!NT_SUCCESS(Status)) {
                     ERR("send_unlink_command returned %08lx\n", Status);
-                    return Status;
+                    goto end;
                 }
 
                 if (!or->sd->dummy)
@@ -1790,16 +1795,23 @@ static NTSTATUS flush_refs(send_context* context) {
         // The old name is gone now.
         if (newref) {
             Status = set_path(context, newref->sd, newref->name, newref->namelen);
-            ExFreePool(newref);
-
             if (!NT_SUCCESS(Status)) {
                 ERR("set_path returned %08lx\n", Status);
-                return Status;
+                goto end;
             }
         }
     }
 
-    return STATUS_SUCCESS;
+    Status = STATUS_SUCCESS;
+
+end:
+    if (kept)
+        ExFreePool(kept);
+
+    if (newref)
+        ExFreePool(newref);
+
+    return Status;
 }
 
 static NTSTATUS load_names(send_context* context, bool tree2) {
@@ -3707,15 +3719,16 @@ static void __stdcall send_thread(void* ctx) {
             goto end;
         }
 
-        // Temporary names have come and gone in the root directory.
-        send_utimes_command(context, NULL, &context->root_dir->atime, &context->root_dir->mtime, &context->root_dir->ctime);
-
-        ExReleaseResourceLite(&context->Vcb->tree_lock);
-
-        if (context->send->cancelling)
+        if (context->send->cancelling) {
+            ExReleaseResourceLite(&context->Vcb->tree_lock);
             goto end;
-    } else
-        ExReleaseResourceLite(&context->Vcb->tree_lock);
+        }
+    }
+
+    // Temporary names have come and gone in the root directory.
+    send_utimes_command(context, NULL, &context->root_dir->atime, &context->root_dir->mtime, &context->root_dir->ctime);
+
+    ExReleaseResourceLite(&context->Vcb->tree_lock);
 
     KeClearEvent(&context->send->cleared_event);
     KeSetEvent(&context->buffer_event, 0, true);
