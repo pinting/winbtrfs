@@ -1825,37 +1825,11 @@ static NTSTATUS add_ext_holes(device_extension* Vcb, LIST_ENTRY* exts, uint64_t 
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS divide_ext(send_ext* ext, uint64_t len, bool trunc) {
+static NTSTATUS divide_ext(send_ext* ext, uint64_t len) {
     send_ext* ext2;
 
     if (ext->data.type == BTRFS_FILE_EXTENT_INLINE) {
-        if (!trunc) {
-            ext2 = ExAllocatePoolWithTag(PagedPool, max(sizeof(send_ext), (ULONG)(offsetof(send_ext, data.disk_bytenr) + ext->data.ram_bytes - len)), ALLOC_TAG);
-
-            if (!ext2) {
-                ERR("out of memory\n");
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-
-            ext2->offset = ext->offset + len;
-            ext2->datalen = (ULONG)(offsetof(struct btrfs_file_extent_item, disk_bytenr) + ext->data.ram_bytes - len);
-            ext2->data.ram_bytes = ext->data.ram_bytes - len;
-            ext2->data.compression = ext->data.compression;
-            ext2->data.encryption = ext->data.encryption;
-            ext2->data.other_encoding = ext->data.other_encoding;
-            ext2->data.type = ext->data.type;
-            RtlCopyMemory(&ext2->data.disk_bytenr, (uint8_t*)&ext->data.disk_bytenr + len, (ULONG)(ext->data.ram_bytes - len));
-
-            InsertHeadList(&ext->list_entry, &ext2->list_entry);
-        }
-
-        ext->data.ram_bytes = len;
-
-        return STATUS_SUCCESS;
-    }
-
-    if (!trunc) {
-        ext2 = ExAllocatePoolWithTag(PagedPool, sizeof(send_ext), ALLOC_TAG);
+        ext2 = ExAllocatePoolWithTag(PagedPool, max(sizeof(send_ext), (ULONG)(offsetof(send_ext, data.disk_bytenr) + ext->data.ram_bytes - len)), ALLOC_TAG);
 
         if (!ext2) {
             ERR("out of memory\n");
@@ -1863,33 +1837,73 @@ static NTSTATUS divide_ext(send_ext* ext, uint64_t len, bool trunc) {
         }
 
         ext2->offset = ext->offset + len;
-        ext2->datalen = sizeof(struct btrfs_file_extent_item);
-
+        ext2->datalen = (ULONG)(offsetof(struct btrfs_file_extent_item, disk_bytenr) + ext->data.ram_bytes - len);
+        ext2->data.ram_bytes = ext->data.ram_bytes - len;
         ext2->data.compression = ext->data.compression;
         ext2->data.encryption = ext->data.encryption;
         ext2->data.other_encoding = ext->data.other_encoding;
         ext2->data.type = ext->data.type;
-        ext2->data.num_bytes = ext->data.num_bytes - len;
-
-        if (ext->data.disk_num_bytes == 0) {
-            ext2->data.ram_bytes = ext2->data.num_bytes;
-            ext->data.ram_bytes = len;
-
-            ext2->data.disk_bytenr = ext2->data.disk_num_bytes = ext2->data.offset = 0;
-        } else {
-            ext2->data.ram_bytes = ext->data.ram_bytes;
-
-            ext2->data.disk_bytenr = ext->data.disk_bytenr;
-            ext2->data.disk_num_bytes = ext->data.disk_num_bytes;
-            ext2->data.offset = ext->data.offset + len;
-        }
+        RtlCopyMemory(&ext2->data.disk_bytenr, (uint8_t*)&ext->data.disk_bytenr + len, (ULONG)(ext->data.ram_bytes - len));
 
         InsertHeadList(&ext->list_entry, &ext2->list_entry);
+
+        ext->data.ram_bytes = len;
+
+        return STATUS_SUCCESS;
     }
+
+    ext2 = ExAllocatePoolWithTag(PagedPool, sizeof(send_ext), ALLOC_TAG);
+
+    if (!ext2) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    ext2->offset = ext->offset + len;
+    ext2->datalen = sizeof(struct btrfs_file_extent_item);
+
+    ext2->data.compression = ext->data.compression;
+    ext2->data.encryption = ext->data.encryption;
+    ext2->data.other_encoding = ext->data.other_encoding;
+    ext2->data.type = ext->data.type;
+    ext2->data.num_bytes = ext->data.num_bytes - len;
+
+    if (ext->data.disk_num_bytes == 0) {
+        ext2->data.ram_bytes = ext2->data.num_bytes;
+        ext->data.ram_bytes = len;
+
+        ext2->data.disk_bytenr = ext2->data.disk_num_bytes = ext2->data.offset = 0;
+    } else {
+        ext2->data.ram_bytes = ext->data.ram_bytes;
+
+        ext2->data.disk_bytenr = ext->data.disk_bytenr;
+        ext2->data.disk_num_bytes = ext->data.disk_num_bytes;
+        ext2->data.offset = ext->data.offset + len;
+    }
+
+    InsertHeadList(&ext->list_entry, &ext2->list_entry);
 
     ext->data.num_bytes = len;
 
     return STATUS_SUCCESS;
+}
+
+static void trim_exts(LIST_ENTRY* exts, uint64_t size) {
+    while (!IsListEmpty(exts)) {
+        send_ext* ext = CONTAINING_RECORD(exts->Blink, send_ext, list_entry);
+
+        if (ext->offset < size) {
+            if (ext->data.type == BTRFS_FILE_EXTENT_INLINE)
+                ext->data.ram_bytes = min(ext->data.ram_bytes, size - ext->offset);
+            else
+                ext->data.num_bytes = min(ext->data.num_bytes, size - ext->offset);
+
+            break;
+        }
+
+        RemoveEntryList(&ext->list_entry);
+        ExFreePool(ext);
+    }
 }
 
 static NTSTATUS sync_ext_cutoff_points(send_context* context) {
@@ -1906,13 +1920,13 @@ static NTSTATUS sync_ext_cutoff_points(send_context* context) {
         len2 = ext2->data.type == BTRFS_FILE_EXTENT_INLINE ? ext2->data.ram_bytes : ext2->data.num_bytes;
 
         if (len1 < len2) {
-            Status = divide_ext(ext2, len1, false);
+            Status = divide_ext(ext2, len1);
             if (!NT_SUCCESS(Status)) {
                 ERR("divide_ext returned %08lx\n", Status);
                 return Status;
             }
         } else if (len2 < len1) {
-            Status = divide_ext(ext1, len2, false);
+            Status = divide_ext(ext1, len2);
             if (!NT_SUCCESS(Status)) {
                 ERR("divide_ext returned %08lx\n", Status);
                 return Status;
@@ -1926,20 +1940,9 @@ static NTSTATUS sync_ext_cutoff_points(send_context* context) {
         ext2 = CONTAINING_RECORD(ext2->list_entry.Flink, send_ext, list_entry);
     } while (true);
 
-    ext1 = CONTAINING_RECORD(context->lastinode.exts.Blink, send_ext, list_entry);
-    ext2 = CONTAINING_RECORD(context->lastinode.oldexts.Blink, send_ext, list_entry);
-
-    Status = divide_ext(ext1, context->lastinode.size - ext1->offset, true);
-    if (!NT_SUCCESS(Status)) {
-        ERR("divide_ext returned %08lx\n", Status);
-        return Status;
-    }
-
-    Status = divide_ext(ext2, context->lastinode.size - ext2->offset, true);
-    if (!NT_SUCCESS(Status)) {
-        ERR("divide_ext returned %08lx\n", Status);
-        return Status;
-    }
+    // One list may go on longer. After this, both end at the file's end, and have the same number of entries.
+    trim_exts(&context->lastinode.exts, context->lastinode.size);
+    trim_exts(&context->lastinode.oldexts, context->lastinode.size);
 
     return STATUS_SUCCESS;
 }
