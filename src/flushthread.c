@@ -6168,16 +6168,27 @@ static NTSTATUS partial_stripe_read(device_extension* Vcb, chunk* c, partial_str
     while (len > 0) {
         ULONG readlen = min(offset + len, offset + (sl - (offset % sl))) - offset;
         uint16_t stripe;
+        bool rebuild;
 
         stripe = (parity + (offset / sl) + 1) % c->chunk_item->num_stripes;
+        rebuild = !c->devices[stripe]->devobj;
 
-        if (c->devices[stripe]->devobj) {
+        if (!rebuild) {
             Status = sync_read_phys(c->devices[stripe]->devobj, c->devices[stripe]->fileobj, c->chunk_item->stripe[stripe].offset + startoff + ((offset % sl) << Vcb->sector_shift),
                                     readlen << Vcb->sector_shift, ps->data + (offset << Vcb->sector_shift), false);
             if (!NT_SUCCESS(Status)) {
                 ERR("sync_read_phys returned %08lx\n", Status);
-                return Status;
+
+                if (IoIsErrorUserInduced(Status))
+                    return Status;
+
+                log_device_error(Vcb, c->devices[stripe], BTRFS_DEV_STAT_READ_ERRS);
+                rebuild = true;
             }
+        }
+
+        if (!rebuild) {
+            // read
         } else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5) {
             uint16_t i;
             uint8_t* scratch;
@@ -6285,6 +6296,19 @@ static NTSTATUS partial_stripe_read(device_extension* Vcb, chunk* c, partial_str
     return STATUS_SUCCESS;
 }
 
+// Whether the other disks make up for one that couldn't be written to
+static bool partial_stripe_write_failed(device_extension* Vcb, device* dev, NTSTATUS Status, uint16_t* failed, uint16_t allowed) {
+    ERR("write_data_phys returned %08lx\n", Status);
+
+    if (IoIsErrorUserInduced(Status))
+        return false;
+
+    log_device_error(Vcb, dev, BTRFS_DEV_STAT_WRITE_ERRS);
+    (*failed)++;
+
+    return *failed <= allowed;
+}
+
 NTSTATUS flush_partial_stripe(device_extension* Vcb, chunk* c, partial_stripe* ps) {
     NTSTATUS Status;
     uint16_t parity2, stripe, startoffstripe;
@@ -6295,6 +6319,7 @@ NTSTATUS flush_partial_stripe(device_extension* Vcb, chunk* c, partial_stripe* p
     uint16_t k, num_data_stripes = c->chunk_item->num_stripes - (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5 ? 1 : 2);
     uint64_t ps_length = num_data_stripes * c->chunk_item->stripe_len;
     ULONG stripe_length = (ULONG)c->chunk_item->stripe_len;
+    uint16_t failed = 0, allowed = c->chunk_item->num_stripes - num_data_stripes; // disks that don't get their part
 
     // FIXME - do writes asynchronously?
 
@@ -6376,11 +6401,10 @@ NTSTATUS flush_partial_stripe(device_extension* Vcb, chunk* c, partial_stripe* p
     for (k = 0; k < num_data_stripes; k++) {
         if (c->devices[stripe]->devobj) {
             Status = write_data_phys(c->devices[stripe]->devobj, c->devices[stripe]->fileobj, c->chunk_item->stripe[stripe].offset + startoff, data, stripe_length);
-            if (!NT_SUCCESS(Status)) {
-                ERR("write_data_phys returned %08lx\n", Status);
+            if (!NT_SUCCESS(Status) && !partial_stripe_write_failed(Vcb, c->devices[stripe], Status, &failed, allowed))
                 return Status;
-            }
-        }
+        } else
+            failed++;
 
         data += stripe_length;
         stripe = (stripe + 1) % c->chunk_item->num_stripes;
@@ -6396,12 +6420,14 @@ NTSTATUS flush_partial_stripe(device_extension* Vcb, chunk* c, partial_stripe* p
             }
 
             Status = write_data_phys(c->devices[parity2]->devobj, c->devices[parity2]->fileobj, c->chunk_item->stripe[parity2].offset + startoff, ps->data, stripe_length);
-            if (!NT_SUCCESS(Status)) {
-                ERR("write_data_phys returned %08lx\n", Status);
+            if (!NT_SUCCESS(Status) && !partial_stripe_write_failed(Vcb, c->devices[parity2], Status, &failed, allowed))
                 return Status;
-            }
         }
     } else {
+        // (a missing parity disk counts, too)
+        failed += !c->devices[(parity2 + c->chunk_item->num_stripes - 1) % c->chunk_item->num_stripes]->devobj;
+        failed += !c->devices[parity2]->devobj;
+
         uint16_t parity1 = (parity2 + c->chunk_item->num_stripes - 1) % c->chunk_item->num_stripes;
 
         if (c->devices[parity1]->devobj || c->devices[parity2]->devobj) {
@@ -6435,8 +6461,7 @@ NTSTATUS flush_partial_stripe(device_extension* Vcb, chunk* c, partial_stripe* p
 
             if (c->devices[parity1]->devobj) {
                 Status = write_data_phys(c->devices[parity1]->devobj, c->devices[parity1]->fileobj, c->chunk_item->stripe[parity1].offset + startoff, scratch, stripe_length);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("write_data_phys returned %08lx\n", Status);
+                if (!NT_SUCCESS(Status) && !partial_stripe_write_failed(Vcb, c->devices[parity1], Status, &failed, allowed)) {
                     ExFreePool(scratch);
                     return Status;
                 }
@@ -6445,8 +6470,7 @@ NTSTATUS flush_partial_stripe(device_extension* Vcb, chunk* c, partial_stripe* p
             if (c->devices[parity2]->devobj) {
                 Status = write_data_phys(c->devices[parity2]->devobj, c->devices[parity2]->fileobj, c->chunk_item->stripe[parity2].offset + startoff,
                                          scratch + stripe_length, stripe_length);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("write_data_phys returned %08lx\n", Status);
+                if (!NT_SUCCESS(Status) && !partial_stripe_write_failed(Vcb, c->devices[parity2], Status, &failed, allowed)) {
                     ExFreePool(scratch);
                     return Status;
                 }
