@@ -226,6 +226,7 @@ image after the test.
 | `9866e8b5` | Space was lost until the next mount if the shrinking of a device was stopped. | It was still taken for shrinking while the chunks emptied so far were dropped. | Code review |
 | `6067bdfa` | After a power cut, a device that had been removed could turn up as a part of the file system again. | That its superblocks had been erased was left in the disk's cache. | Code review, B18 |
 | `aacbc0d3` | A send went on after its volume had been dismounted, and could put what was written there since into the stream. | Only the closing of the last file stopped it. | Code review, B17 |
+| `8aec40c3` | With `AllowDegraded`, a volume mounted from a disk that was out of date took in the one with the newer commits when that was plugged in, and the next commit overwrote them. | Nobody compared their generations. | Code review, B20 |
 
 ## Known, not fixed
 
