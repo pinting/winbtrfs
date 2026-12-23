@@ -612,6 +612,11 @@ NTSTATUS delete_reparse_point(PIRP Irp) {
         return STATUS_INVALID_PARAMETER;
     }
 
+    if (fcb->ads) { // the reparse point is the file's, as in set_reparse_point
+        fileref = fileref->parent;
+        fcb = fileref->fcb;
+    }
+
     ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, true);
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
@@ -623,12 +628,6 @@ NTSTATUS delete_reparse_point(PIRP Irp) {
 
     if (rdb->ReparseDataLength > 0) {
         WARN("rdb->ReparseDataLength was not zero\n");
-        Status = STATUS_INVALID_PARAMETER;
-        goto end;
-    }
-
-    if (fcb->ads) {
-        WARN("tried to delete reparse point on ADS\n");
         Status = STATUS_INVALID_PARAMETER;
         goto end;
     }
