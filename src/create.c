@@ -4120,6 +4120,25 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
             Status = STATUS_MEDIA_WRITE_PROTECTED;
             goto end;
         }
+
+        // Whoever opens it this way changes it, whatever access they've asked for.
+        {
+            ACCESS_STATE* as = IrpSp->Parameters.Create.SecurityContext->AccessState;
+            file_ref* sd_fileref = (fileref->fcb->ads || fileref->fcb == Vcb->dummy_fcb) ? fileref->parent : fileref;
+            ACCESS_MASK needed = RequestedDisposition == FILE_SUPERSEDE ? DELETE : FILE_WRITE_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
+            ACCESS_MASK granted;
+            bool allowed;
+
+            SeLockSubjectContext(&as->SubjectSecurityContext);
+            allowed = check_file_access(sd_fileref->fcb, sd_fileref->parent && !fileref->fcb->ads ? sd_fileref->parent->fcb : NULL,
+                                        &as->SubjectSecurityContext, needed,
+                                        options & FILE_OPEN_FOR_BACKUP_INTENT ? as->PreviouslyGrantedAccess : 0,
+                                        IrpSp->Flags & SL_FORCE_ACCESS_CHECK ? UserMode : Irp->RequestorMode, &granted, &Status);
+            SeUnlockSubjectContext(&as->SubjectSecurityContext);
+
+            if (!allowed)
+                goto end;
+        }
     }
 
     if (IrpSp->Parameters.Create.SecurityContext->DesiredAccess != 0) {
