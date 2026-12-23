@@ -3881,6 +3881,9 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
                 if (fileref->fcb->ea_xattr.Buffer)
                     ExFreePool(fileref->fcb->ea_xattr.Buffer);
 
+                fileref->fcb->ea_xattr.Length = fileref->fcb->ea_xattr.MaximumLength = 0;
+                fileref->fcb->ea_changed = true;
+
                 fileref->fcb->ea_xattr.Buffer = ExAllocatePoolWithTag(pool_type, IrpSp->Parameters.Create.EaLength, ALLOC_TAG);
                 if (!fileref->fcb->ea_xattr.Buffer) {
                     ERR("out of memory\n");
