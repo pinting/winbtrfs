@@ -530,7 +530,7 @@ static NTSTATUS send_add_dir(send_context* context, uint64_t inode, send_dir* pa
     InitializeListHead(&sd->deleted_children);
 
     if (lastentry)
-        InsertHeadList(lastentry, &sd->list_entry);
+        InsertHeadList(lastentry->Blink, &sd->list_entry); // before the first one with a higher inode number
     else {
         le = context->dirs.Flink;
         while (le != &context->dirs) {
