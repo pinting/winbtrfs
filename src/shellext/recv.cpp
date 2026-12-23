@@ -157,12 +157,6 @@ void BtrfsRecv::cmd_subvol(btrfs_cmd_header* cmd, uint8_t* data, const win_handl
     subvolpath += L"\\";
     subvolpath += nameu;
 
-    if (dir != INVALID_HANDLE_VALUE)
-        CloseHandle(dir);
-
-    if (master != INVALID_HANDLE_VALUE)
-        CloseHandle(master);
-
     master = CreateFileW(subvolpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                          nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS, nullptr);
     if (master == INVALID_HANDLE_VALUE)
@@ -181,8 +175,6 @@ void BtrfsRecv::cmd_subvol(btrfs_cmd_header* cmd, uint8_t* data, const win_handl
     subvolpath += L"\\";
 
     add_cache_entry(this->subvol_uuid, this->stransid, subvolpath);
-
-    num_received++;
 }
 
 void BtrfsRecv::add_cache_entry(uint8_t* uuid, uint64_t transid, const wstring& path) {
@@ -288,12 +280,6 @@ void BtrfsRecv::cmd_snapshot(btrfs_cmd_header* cmd, uint8_t* data, const win_han
     subvolpath += L"\\";
     subvolpath += nameu;
 
-    if (dir != INVALID_HANDLE_VALUE)
-        CloseHandle(dir);
-
-    if (master != INVALID_HANDLE_VALUE)
-        CloseHandle(master);
-
     master = CreateFileW(subvolpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                          nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS, nullptr);
     if (master == INVALID_HANDLE_VALUE)
@@ -312,8 +298,6 @@ void BtrfsRecv::cmd_snapshot(btrfs_cmd_header* cmd, uint8_t* data, const win_han
     subvolpath += L"\\";
 
     add_cache_entry(this->subvol_uuid, this->stransid, subvolpath);
-
-    num_received++;
 }
 
 void BtrfsRecv::cmd_mkfile(btrfs_cmd_header* cmd, uint8_t* data) {
@@ -795,7 +779,10 @@ void BtrfsRecv::cmd_write(btrfs_cmd_header* cmd, uint8_t* data) {
                 throw string_error(IDS_RECV_SETFILEATTRIBUTES_FAILED, GetLastError(), format_message(GetLastError()).c_str());
         }
 
-        CloseHandle(lastwritefile);
+        if (lastwritefile != INVALID_HANDLE_VALUE) {
+            CloseHandle(lastwritefile);
+            lastwritefile = INVALID_HANDLE_VALUE;
+        }
 
         lastwriteatt = GetFileAttributesW((subvolpath + pathu).c_str());
         if (lastwriteatt == INVALID_FILE_ATTRIBUTES)
@@ -1224,6 +1211,55 @@ static bool check_csum(btrfs_cmd_header* cmd, uint8_t* data) {
     return calc == crc32 ? true : false;
 }
 
+void BtrfsRecv::close_handles() {
+    if (lastwritefile != INVALID_HANDLE_VALUE)
+        CloseHandle(lastwritefile);
+
+    if (dir != INVALID_HANDLE_VALUE)
+        CloseHandle(dir);
+
+    if (master != INVALID_HANDLE_VALUE)
+        CloseHandle(master);
+
+    lastwritefile = dir = master = INVALID_HANDLE_VALUE;
+}
+
+// Deletes the subvolume that hasn't been received completely, if there is one.
+void BtrfsRecv::discard() {
+    close_handles(); // they aren't shared for deletion
+
+    if (subvolpath != L"") {
+        ULONG attrib = GetFileAttributesW(subvolpath.c_str());
+
+        if (attrib != INVALID_FILE_ATTRIBUTES && SetFileAttributesW(subvolpath.c_str(), attrib & ~FILE_ATTRIBUTE_READONLY))
+            delete_directory(subvolpath.back() == L'\\' ? subvolpath : subvolpath + L"\\");
+
+        subvolpath = L"";
+    }
+}
+
+// Marks the subvolume as received, if there is one: it stays, whatever comes after it in the file.
+void BtrfsRecv::finish_subvol() {
+    NTSTATUS Status;
+    IO_STATUS_BLOCK iosb;
+    btrfs_received_subvol brs;
+
+    if (dir == INVALID_HANDLE_VALUE)
+        return;
+
+    brs.generation = stransid;
+    memcpy(brs.uuid, subvol_uuid, BTRFS_UUID_SIZE);
+
+    Status = NtFsControlFile(dir, nullptr, nullptr, nullptr, &iosb, FSCTL_BTRFS_RECEIVED_SUBVOL, &brs, sizeof(btrfs_received_subvol),
+                             nullptr, 0);
+    if (!NT_SUCCESS(Status))
+        throw string_error(IDS_RECV_RECEIVED_SUBVOL_FAILED, Status, format_ntstatus(Status).c_str());
+
+    close_handles();
+    subvolpath = L"";
+    num_received++;
+}
+
 void BtrfsRecv::do_recv(const win_handle& f, uint64_t* pos, uint64_t size, const win_handle& parent) {
     try {
         btrfs_stream_header header;
@@ -1306,10 +1342,12 @@ void BtrfsRecv::do_recv(const win_handle& f, uint64_t* pos, uint64_t size, const
 
                 switch (cmd.cmd) {
                     case BTRFS_SEND_C_SUBVOL:
+                        finish_subvol(); // (btrfs send -e puts several into one stream)
                         cmd_subvol(&cmd, data, parent);
                     break;
 
                     case BTRFS_SEND_C_SNAPSHOT:
+                        finish_subvol();
                         cmd_snapshot(&cmd, data, parent);
                     break;
 
@@ -1392,40 +1430,20 @@ void BtrfsRecv::do_recv(const win_handle& f, uint64_t* pos, uint64_t size, const
             }
 
             CloseHandle(lastwritefile);
+            lastwritefile = INVALID_HANDLE_VALUE;
         }
 
-        if (!ended && !cancelling)
+        if (cancelling && !ended) {
+            discard();
+            return;
+        }
+
+        if (!ended)
             throw string_error(IDS_RECV_FILE_TRUNCATED);
 
-        if (!cancelling) {
-            NTSTATUS Status;
-            IO_STATUS_BLOCK iosb;
-            btrfs_received_subvol brs;
-
-            brs.generation = stransid;
-            memcpy(brs.uuid, subvol_uuid, BTRFS_UUID_SIZE);
-
-            Status = NtFsControlFile(dir, nullptr, nullptr, nullptr, &iosb, FSCTL_BTRFS_RECEIVED_SUBVOL, &brs, sizeof(btrfs_received_subvol),
-                                    nullptr, 0);
-            if (!NT_SUCCESS(Status))
-                throw string_error(IDS_RECV_RECEIVED_SUBVOL_FAILED, Status, format_ntstatus(Status).c_str());
-        }
-
-        CloseHandle(dir);
-
-        if (master != INVALID_HANDLE_VALUE)
-            CloseHandle(master);
+        finish_subvol();
     } catch (...) {
-        if (subvolpath != L"") {
-            ULONG attrib;
-
-            attrib = GetFileAttributesW(subvolpath.c_str());
-            attrib &= ~FILE_ATTRIBUTE_READONLY;
-
-            if (SetFileAttributesW(subvolpath.c_str(), attrib))
-                delete_directory(subvolpath);
-        }
-
+        discard();
         throw;
     }
 }
@@ -1480,9 +1498,14 @@ DWORD BtrfsRecv::recv_thread() {
 
             do {
                 do_recv(f, &pos, size.QuadPart, parent);
-            } while (pos < (uint64_t)size.QuadPart);
+            } while (pos < (uint64_t)size.QuadPart && !cancelling);
         }
     } catch (const exception& e) {
+        if (!hwnd) { // RecvSubvolW says what went wrong
+            running = false;
+            throw;
+        }
+
         auto msg = utf8_to_utf16(e.what());
 
         SetDlgItemTextW(hwnd, IDC_RECV_MSG, msg.c_str());
@@ -1492,7 +1515,7 @@ DWORD BtrfsRecv::recv_thread() {
         b = false;
     }
 
-    if (b && hwnd) {
+    if (b && hwnd && !cancelling) {
         wstring s;
 
         SendMessageW(GetDlgItem(hwnd, IDC_RECV_PROGRESS), PBM_SETPOS, 65536, 0);

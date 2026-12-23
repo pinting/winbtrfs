@@ -34,6 +34,8 @@ public:
         thread = nullptr;
         master = INVALID_HANDLE_VALUE;
         dir = INVALID_HANDLE_VALUE;
+        lastwritefile = INVALID_HANDLE_VALUE;
+        lastwriteatt = 0;
         running = false;
         cancelling = false;
         stransid = 0;
@@ -43,6 +45,7 @@ public:
     }
 
     virtual ~BtrfsRecv() {
+        close_handles();
         cache.clear();
     }
 
@@ -68,6 +71,9 @@ private:
     void cmd_utimes(btrfs_cmd_header* cmd, uint8_t* data);
     void add_cache_entry(uint8_t* uuid, uint64_t transid, const wstring& path);
     bool find_tlv(uint8_t* data, ULONG datalen, uint16_t type, void** value, ULONG* len);
+    void close_handles();
+    void finish_subvol();
+    void discard();
     void do_recv(const win_handle& f, uint64_t* pos, uint64_t size, const win_handle& parent);
 
     HANDLE dir, master, thread, lastwritefile;
