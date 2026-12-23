@@ -3553,7 +3553,7 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
     ccb *ccb = FileObject ? FileObject->FsContext2 : NULL, *sourceccb;
     NTSTATUS Status;
     PFILE_OBJECT sourcefo;
-    uint64_t sourcelen, nbytes = 0;
+    uint64_t sourcelen, targetlen, nbytes = 0;
     LIST_ENTRY rollback, *le, newexts;
     LARGE_INTEGER time;
     struct btrfs_timespec now;
@@ -3565,6 +3565,9 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
 
     if (Vcb->readonly)
         return STATUS_MEDIA_WRITE_PROTECTED;
+
+    if (ded->SourceFileOffset.QuadPart < 0 || ded->TargetFileOffset.QuadPart < 0 || ded->ByteCount.QuadPart < 0)
+        return STATUS_INVALID_PARAMETER;
 
     if (ded->ByteCount.QuadPart == 0)
         return STATUS_SUCCESS;
@@ -3636,13 +3639,6 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
         return STATUS_INVALID_PARAMETER;
     }
 
-    sourcelen = sourcefcb->ads ? sourcefcb->adsdata.Length : sourcefcb->inode_item.size;
-
-    if (sector_align(sourcelen, Vcb->superblock.sectorsize) < (uint64_t)ded->SourceFileOffset.QuadPart + (uint64_t)ded->ByteCount.QuadPart) {
-        ObDereferenceObject(sourcefo);
-        return STATUS_NOT_SUPPORTED;
-    }
-
     if (fcb == sourcefcb &&
         ((ded->SourceFileOffset.QuadPart >= ded->TargetFileOffset.QuadPart && ded->SourceFileOffset.QuadPart < ded->TargetFileOffset.QuadPart + ded->ByteCount.QuadPart) ||
         (ded->TargetFileOffset.QuadPart >= ded->SourceFileOffset.QuadPart && ded->TargetFileOffset.QuadPart < ded->SourceFileOffset.QuadPart + ded->ByteCount.QuadPart))) {
@@ -3671,6 +3667,22 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
 
     if (fcb > sourcefcb)
         ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+    sourcelen = sourcefcb->ads ? sourcefcb->adsdata.Length : sourcefcb->inode_item.size;
+
+    if (sector_align(sourcelen, Vcb->superblock.sectorsize) < (uint64_t)ded->SourceFileOffset.QuadPart + (uint64_t)ded->ByteCount.QuadPart) {
+        Status = STATUS_NOT_SUPPORTED;
+        goto end;
+    }
+
+    // The target doesn't grow: whoever wants it longer sets its size first. What went behind its end would show up in
+    // place of zeros once it's extended.
+    targetlen = fcb->ads ? fcb->adsdata.Length : fcb->inode_item.size;
+
+    if (sector_align(targetlen, Vcb->superblock.sectorsize) < (uint64_t)ded->TargetFileOffset.QuadPart + (uint64_t)ded->ByteCount.QuadPart) {
+        Status = STATUS_INVALID_PARAMETER;
+        goto end;
+    }
 
     // The extents are what gets cloned, so the source's data has to be in them, not just in the cache; and the target's
     // mustn't be written over the clone later.
@@ -3728,11 +3740,13 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
             goto end;
         }
 
-        if (dataoff > 0) {
-            if (make_inline)
-                Status = read_file(fcb, data2, 0, datalen2, NULL, Irp);
-            else
-                Status = read_file(fcb, data2, ded->TargetFileOffset.QuadPart - dataoff, dataoff, NULL, Irp);
+        to_read = (ULONG)min((uint64_t)ded->ByteCount.QuadPart, (uint64_t)(datalen2 - dataoff));
+
+        // the target's own data around the range
+        if (dataoff > 0 || to_read < datalen2) {
+            RtlZeroMemory(data2, datalen2);
+
+            Status = read_file(fcb, data2, make_inline ? 0 : ded->TargetFileOffset.QuadPart - dataoff, datalen2, NULL, Irp);
 
             if (!NT_SUCCESS(Status)) {
                 ERR("read_file returned %08lx\n", Status);
@@ -3740,8 +3754,6 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
                 goto end;
             }
         }
-
-        to_read = (ULONG)min((uint64_t)ded->ByteCount.QuadPart, (uint64_t)(datalen2 - dataoff));
 
         if (sourcefcb->ads) {
             Status = read_stream(sourcefcb, data2 + dataoff, ded->SourceFileOffset.QuadPart,
@@ -3761,8 +3773,8 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
             }
         }
 
-        if (dataoff + bytes_read < datalen2)
-            RtlZeroMemory(data2 + dataoff + bytes_read, datalen2 - dataoff - bytes_read);
+        if (bytes_read < to_read)
+            RtlZeroMemory(data2 + dataoff + bytes_read, to_read - bytes_read);
 
         if (fcb->ads) {
             if ((uint64_t)ded->TargetFileOffset.QuadPart < fcb->adsdata.Length) {
