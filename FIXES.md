@@ -17,6 +17,9 @@ image after the test.
 | `ec8e6bd3` | Any program could make the kernel write to an address of its choosing, or crash it, with FSCTL_QUERY_ALLOCATED_RANGES or FSCTL_GET_RETRIEVAL_POINTERS. | METHOD_NEITHER hands the driver the caller's own pointers, which weren't checked. They go through probed copies now. Buffered codes (object IDs, xattrs, the volume's stable GUID) wrote to Irp->UserBuffer in place of the system buffer. | Code review, F37 |
 | `6e049ec6` | Who had no right to delete a file could replace it, by a rename or a hard link over it. Backup programs with their privileges were refused files whose ACL left them out. | These requests arrive with the kernel's mode, with which every access check passes: UserMode is asked for now. FILE_DELETE_CHILD on the folder counts, as in NTFS, and so do the privileges that the I/O manager has granted at an open. | F37 |
 | `1347c63f` | A file made with an ACL of its own, as programs do for private files, got the folder's inheritable entries too: others could read it. | SEF_DACL_AUTO_INHERIT was given to SeAssignSecurityEx whether or not the caller had given a DACL. | F37 |
+| `60f05379` | A program could read pieces of the kernel's memory from a damaged, or specially made, compressed file. | What the decompression left of the buffer wasn't cleared. | Code review |
+| `3c3db7b5` | Who was only allowed to read a file could empty it (CREATE_ALWAYS with GENERIC_READ). | Only the access that the program had asked for was checked. | Code review, F37 |
+| `90f9f9e1` | Who could only read a file could change the type of its compression. | FSCTL_BTRFS_SET_INODE_INFO checked the right for the file's flags only. | Code review |
 
 ## Data loss and corruption
 
@@ -52,6 +55,37 @@ image after the test.
 | `7398d69b` | What a program wrote to a file could be lost when another one closed the file just then. (The same mistake could hang the volume, see below.) | The last close flushed and purged the file's cache after it had released the file's lock. | F39 (kernel stacks of the hanging guest), code reading |
 | `1442a778` | A write behind the end of a file that another thread was cutting short could be lost, though the file was longer again. | The cache manager was told of the new size after the file's lock had been released. | Code reading while fixing the bug above |
 | `4576a9e0` | A file emptied at an open (CREATE_ALWAYS) while another program had it open showed its old data again when it grew, and writes to it at that moment failed with "end of file". | The open truncated the file without its lock, and the cache manager wasn't told. | F37, F39 |
+| `3d7e1902` | Overwriting part of a file without checksums (nodatacow) could overwrite another file's data, and lose the end of what was written. | The write's length was cut to the extent's whole length, not to what's left of the extent from where the write begins. | Code review, B14 |
+| `58441496` | A deleted hard link could leave its reference in the file's inode (btrfs check: "unresolved ref"). | An item that the same commit had deleted already was taken for one that's there. | Code review |
+| `292d0397` | A change to the metadata could be missing on the disk, if it was in a batch whose first item changed nothing. | Only the first item of a batch marked the leaf as one to be written. | Code review |
+| `7b5a7887` | After many files had been deleted, a tree's root could point at a block that had been freed. | The tree's new top node wasn't written if nothing in it had changed, and the root item is only updated with it. | Code review |
+| `af5b93bf` | When one disk of a mirror failed a write, the good disk's copy could be missing as well. | The first error cancelled the writes to all other disks. | Code review |
+| `e98e550c` | One bad sector in a mirror's copy made the whole volume read-only. | Any failed write of a tree block counted as a failed commit, though another copy had been written. | Code review |
+| `5c8facbf` | RAID5/6: with one disk that couldn't be read any more, a newly written file was lost. | A read error while a stripe was completed for its parity ended the commit; only a missing disk was made up for. | B16 |
+| `4a9c7cc5` | A sector that a disk couldn't read was an error for the program, though another disk, or a second copy, had it. A degraded RAID5/6 could return old data for what had just been written. | Only wrong checksums and missing disks were made up for, not read errors. | Code review, B16 |
+| `d4de6a35` | Removing a device from a file system could erase it with data still on it. | Nobody checked that all chunks had been moved off it. | Code review |
+| `abb1c951` | The TRIM after a balance could erase new data on an SSD. | The space of a chunk made since the last commit counted as free. | Code review |
+| `6e41e431` | The free space tree could get entries that didn't fit its counters when a chunk had just been made. | The walk over a new chunk's entries began at the last one of the chunk before. | Code review |
+| `e5dead1b` | After a device was made bigger, new data could be placed behind its end. | The free space was entered from the new end on, not from the old one. | Code review |
+| `55be4381` | Extended attributes, an ACL or a reparse point that was too long made the volume read-only at the next commit, or was stored cut short. | The length was calculated in 16 bits, and wasn't checked. | Code review, F37 |
+| `9141ca51` | A file that had been overwritten had its old extended attributes again after a remount. | Their removal wasn't marked as a change. | Code review, F37 |
+| `85b16c4c` | After a stream had been renamed to "::$DATA", it came back at the next mount, and the file had zeros at its end. | The entry that deletes the stream had lost its name, and the length was rounded up to whole sectors. | Code review, F37 |
+| `9a4e996d` | A file moved to another subvolume lost its compression property, and the folder its case sensitivity. | They counted as stored already, though the new inode hadn't got them. | Code review |
+| `75fb8216` | With two links, a file's list of names had one of them twice, and the other not at all. | The new link's name was noted for the old link as well. | Code review |
+| `2a4263f2` | Cloning a part of a small file into another one replaced what came after it with zeros. | Only what's before the range was read from the target. | Code review, F37 |
+| `a77d3339` | Zeroing a range that ended behind a file's end left space in use behind the end. | The range wasn't cut to the file's size. | Code review, F37 |
+| `ff51a7b6` | What the SMB server appended to a file could be missing its new size on the disk. | The fast path didn't note the new size in the inode. | Code review |
+| `3a7608d4` | Damaged LZO compressed data in a file without checksums could crash Windows. | The lengths in it were trusted. | Code review |
+| `01da217d` | Device nodes, sockets and FIFOs made with FSCTL_BTRFS_MKNOD, as when a stream is received, got a random inode number. | Two unset variables were used. | Code review |
+| `86ac1c92` | FSCTL_DELETE_REPARSE_POINT emptied a file that wasn't a reparse point. | Nobody checked that the file is one. | Code review, F37 |
+| `0e0d4a65` | RAID10: scrub wrote its repairs to the wrong place on the disk, over other data, and left the damage. | The chunk's logical offset was used for the disk's. | Code review (scrub compiled for Linux) |
+| `ae7ec129`, `3362503d`, `cea2b3ce`, `6e65722e` | RAID5/6: scrub could replace good parity by wrong one, so that damaged data couldn't be repaired any more, write old data over new, and left out the last stripe of some runs. | Checksum items that began before an extent were skipped, a damaged tree block's rest counted as damaged parity, and a repaired stripe was written again in each round after it. | Code review (scrub compiled for Linux) |
+| `3fd3ef10`, `da4deea6`, `a3e721ed`, `54268062`, `dc0b835d` | Streams made with "send" could hold wrong data: at the wrong place in a file, or none at all where the receiver was told to clone too little. | The offset inside an extent was added to that in the file, a clone's check was the wrong way round, and small compressed files were compared without decompressing them. | Code review (send_thread compiled for Linux, on random trees), B17 |
+| `337766b5` | After a subvolume had been deleted while a handle to it, or to a deleted file in it, was open, the volume became read-only, or extents were given back twice. A receive that was cancelled was enough. | What was done with the handle after the commit went to the deleted subvolume's tree, which was gone. | B17, B19 |
+| `5ac46aae` | Formatting a volume in use, or with a label that isn't allowed, erased its contents and then failed. | That the volume couldn't be locked was ignored, and the label was checked last. | Code review, B2 |
+| `1d00d311` | Volumes formatted in the same second got the same UUIDs: Windows and Linux took them for one. | The UUIDs were made from the time in seconds. | Code review, B2 |
+| `c2ef68c5` | A program that removed or replaced its own reparse point could remove another's instead, and with it the file's data. | The tag and the GUID that the caller has to name weren't compared with those of the file. | B3 |
+| `f16f25c5`, `cf7180ea` | The Properties page changed what the user hadn't touched: other permissions and flags of several selected files, and owners or groups from 2147483648 on. | A mask was replaced instead of changed; numbers were read as signed. | Code review |
 
 ## Crashes and hangs
 
@@ -98,6 +132,29 @@ image after the test.
 | `0c83e561` | Dismounting a Btrfs volume could crash Windows (bugcheck 0xA in vol_close) after another file system had tried and failed to mount on it. | vol_close counted down the closes of other drivers' stream file objects, which vol_create had never counted; the count fell short of WinBtrfs's own root file, so the volume device went while that was still open. | F24 on a plain disk under Driver Verifier (kernel dump) |
 | `7398d69b` | Deleting or emptying a file that others opened and wrote to at the same moment could hang the volume for good. | A purge without the file's lock: CcPurgeCacheSection notes at its end that nothing is mapped, also when someone else has got a view meanwhile. Every later purge fails then, and CcSetFileSizes tries until it works, holding the volume's locks. | F39 (kernel stacks of the hanging guest) |
 | `3854717e` | Two threads that created streams of a new file at the same moment could crash Windows, or leave a lock behind that every later use of the file's streams waited for. | The one that lost the race for the file took that for a failure, and its caller opened whatever was in an unset pointer. The one that lost the race for the stream returned with the lock held. | Code reading while fixing `b7d82e85` |
+| `cf0d0518` | Making many hard links to one file in one folder hung Windows for good. | A missing break put one item into a list several times, which made it a circle. | Code review, B15 |
+| `e63acfda` | Stopping a balance could crash Windows, or leave chunks that were never written to again. | Chunks kept a link into the finished thread's stack, and a NULL chunk was used. | Code review |
+| `fae187a8` | A balance that ran short of memory or space could hang the volume. | Error paths kept chunk_lock; a list's end was tested with the wrong link. | Code review |
+| `37130487` | A damaged, or specially made, ACL on a disk could crash Windows. | It was used after its check had failed, or without one. | Code review |
+| `6419584c` | A specially made or damaged Btrfs disk, such as a USB stick, could crash Windows or hang it when it was plugged in. | The items' offsets, their number and the nodes' levels were trusted. | Code review |
+| `cda26b0c` | Any program could make the driver write outside of its buffer, and crash Windows. | Lengths were read back from memory that the program can change. | Code review |
+| `b7ba81f2` | Any program could crash Windows by sending a file's control code to the volume's handle. | The volume's handle was treated as a file's. | Code review |
+| `12c3590a` | Renaming a deleted file through a handle that was still open, or asking for its names, could crash Windows. | The directory entry was used though there wasn't one. | Code review, F37 |
+| `d65eaf93` | Reading or writing compressed files could crash Windows, or hang, when memory ran short. | Buffers were freed while other threads still used them. | Code review |
+| `6e57b80f` | A scrub could miss an error, or crash Windows, very rarely. | A read counted as finished before its result had been stored. | Code review |
+| `7ba0cab9` | Renaming or linking a file while others opened or closed it could crash Windows later, rarely. | The file's reference count was increased without protection against others. | Code review |
+| `1be1115b` | Making a subvolume could crash Windows when memory ran short. | The new entry was freed twice. | Code review |
+| `4f9b9294` | A degraded volume could crash Windows after its missing disk had come back. | Requests to the new disk carried the old one's file object, which had been freed. | Code review |
+| `f124c229` | Pulling out a disk while Windows gave it a drive letter could corrupt the kernel's memory. | The volume's entry was used after its lock had been released. | Code review |
+| `321cc066` | Loading the driver could corrupt two bytes of the kernel's memory. | The buffer for the boot options was one character too short. | Code review |
+| `e3ac81ea` | Folders that files had been created in stayed in memory until the volume was removed. | A reference to the folder was taken, and never given back. | Code review |
+| `29b0cd17` | Several operations leaked a little memory each: probing a volume, renaming a stream, and others. | Buffers that weren't freed on all paths. | Code review |
+| `1d060d96` | Adding a device to a file system while a disk was pulled out could hang the volume for good. When memory ran short, it could be reported as added though it wasn't. | It waited for child_lock with tree_lock held; the removal takes them the other way round. | Code review |
+| `5c0eb4b7`, `5b9d94e0`, `c8a2023d` | Scrub could crash Windows with a RAID10 that has a disk missing, or when memory ran short. | A missing disk's buffer, or one that was never set up, was used. | Code review (scrub compiled for Linux) |
+| `a955d950`, `5825edd4`, `d6c000ed`, `9e01aa6c`, `d8d27e0f`, `45f68834` | Sending a subvolume could crash Windows, and a send that was stopped leaked memory. A subvolume could be deleted or made writable just as its sending began. | Tree blocks were used after a wait in which they can be freed, and the folder at the top was expected to have changed. | Code review (send_thread compiled for Linux, on random trees), B17 |
+| `8aa76e8e` | On RAID0, 10, 5 and 6, a read could write to memory that was already used for something else, if memory was short. | The buffer's pages were unlocked before the disks had written to them. | Code review |
+| `d501c7af`, `069bdd5a` | On RAID0, 10, 5 and 6, memory leaked: with nearly each tree block written to RAID10, and with each request to an encrypted disk. | Memory descriptors of disks that had no part in a write weren't freed, and the mappings of the others weren't undone. | Code review |
+| `96d7b58f` | Sending a subvolume that was deleted at the same moment could crash Windows. | The subvolumes weren't kept in memory between their check and the start of the send. | Code review, B19 |
 
 ## Wrong results
 
@@ -140,15 +197,37 @@ image after the test.
 | `9a6e226c` | Memory running out while a tree was split could crash Windows. | A new tree kept a pointer to its parent's item that wasn't its own. | Code review |
 | `a4ed2392` | "Safely remove", or an NVMe hot-unplug, was refused for as long as Explorer showed a folder of the volume. | Explorer asks which device it should watch, and was told WinBtrfs' own volume device, which isn't part of any disk. It's told the disk's volume now, and closes its handles when the disk is to go. | F23 |
 | `7b03e3d9` | The removal of a disk and a commit, a dismount or a verify at the same moment could wait for each other forever, and the removal, or the check after a wake-up, could use a volume that a dismount had just freed. | Two locks were taken in both orders, and the volume was used without being counted. | Code review |
+| `623f6f62` | A volume couldn't be mounted if one of the superblock's spare copies couldn't be read. | Any read error ended the mount. | B16 |
+| `7d9784e7` | A balance with a usage or a stripes filter took the wrong chunks, or none. | Copy and paste, and a comparison the wrong way round. | Code review |
+| `11da9f9d` | Opening a file by its ID could open another file, if the volume has subvolumes. | The part of the ID that says which subvolume it is was ignored. | Code review, F37 |
+| `008c3baf` | All files of a folder had the same 128-bit file ID in its listing. | It was that of the folder. | Code review, F37 |
+| `5d969680` | Asking for several extended attributes at a time gave wrong entries, and could write past the buffer. | The entries' alignment was calculated once only, and the space left could become negative. | Code review, F37 |
+| `0cfa37a1` | Asking for the checksums of a file with space preallocated behind its end could crash Windows. | Extents behind the file's end were written to a buffer that has no room for them. | Code review |
+| `d3404cae` | A symlink without a target could be made, which nothing could open or read any more. | Its length wasn't checked. | Code review |
+| `84a9e65b` | Windows took the volume on a write-protected disk for one that can be written to. | The answer to IOCTL_DISK_IS_WRITABLE was calculated, and then dropped. | Code review |
+| `e8e616fb` | The registry's AllowDegraded option had no effect for a single volume. | The name's length was that of a pointer. | Code review |
+| `ec358648` | A file opened at the moment a volume was locked stayed open on it, though who locks a volume (format, chkdsk) counts on having it alone. | The volume was marked as locked only after the look for open files and the commit. | Code review |
+| `45c0e346`, `a20967d7` | Scrub stopped at the first sector that a disk couldn't read, and didn't repair it. RAID6 with a disk missing didn't repair anything else. | Only wrong checksums were taken for damage; the missing disk counted twice. | Code review (scrub compiled for Linux), B16 |
+| `b710de39`, `535eec38`, `58f40df5`, `d38cfcc0`, `3b5ef01f`, `484492d3`, `a9383245`, `c27c886e`, `ceac424a`, `11fe7930`, `1bd43e75`, `59ab17fb` | Most streams of changes ("send" with a parent) couldn't be received at all, or gave files and folders at wrong places, once anything had been renamed, linked, deleted or replaced. | Paths, names and folders weren't tracked right through renames, reused inode numbers, and tree blocks that both subvolumes share. | Code review (send_thread compiled for Linux, on random trees), B17 |
+| `956506eb`, `52e350f9`, `01637205`, `a7387c39`, `0f11cc8b` | Received subvolumes had wrong times on folders, lost setuid bits, and changed modes on the files that symlinks point to. | They weren't sent, sent too early, or sent from memory that nobody had set. | Code review (send_thread compiled for Linux, on random trees), B17 |
+| `e16e39f7`, `64a9f7f2`, `94d329ef` | A stream of changes couldn't be received on any other disk than the one it came from. | The parent was looked for by the received subvolume's own transaction number, not by the sender's, and only in what had been committed. Clones of a file's last sector and used inode numbers were refused. | Code review, B17 |
+| `b4a88929`, `bf80a9d9` | Receiving made character devices of block devices, lost setuid bits, and failed for paths over 260 characters, names like "aux.c" or "name.", removed junctions and case-sensitive folders. | See the commits. | Code review, B17 |
+| `20518229`, `5dc84914` | A receive that failed left its files behind, and could delete a subvolume that had been received whole. On a full disk, a stream cut short looked finished. | The receiver's own open handles kept the subvolume from being deleted; failed writes were ignored. | Code review, B17 |
+| `9255a2d0` | A file that was deleted while open or mapped kept its space forever if its subvolume was deleted before it was closed. | Only empty subvolumes can be deleted, so nobody looked for data in them. | B19 |
+| `4d5a4175` | A reparse point couldn't be deleted through a handle to one of the file's streams. | It was refused. | B3 |
+| `570a1e33` | Volumes of exactly 64 MB or 256 GB couldn't be formatted. | A copy of the superblock was written behind the end. | Code review, B2 |
+| `bfe30c0a`, `3adebc9d` | mkbtrfs took /nodesize for the sector size, and garbled labels with accented letters. | Swapped arguments; the wrong code page. | Code review, B2 |
+| `00be6b02`, `212d4f2a` | In Explorer, a folder pasted as a reflink copy into itself was copied until the path was too long, and a subvolume's copy was read-only at times. | The target wasn't checked; two fields of the request weren't set. | Code review |
+| `8d17753b`, `e8fb1964` | The balance dialog didn't start a balance for a volume mounted in a folder with a space in its name, and showed garbage behind some devices' names. | The command was cut at the first space; a length in bytes was taken for one in characters. | Code review |
 
 ## Known, not fixed
 
 - **Free space tree count off after the low-resources simulation (seen once).** One F17 run on Btrfs inside LUKS under
   Driver Verifier left an empty data block group whose FREE_SPACE_INFO counts one extent while no FREE_SPACE_EXTENT
   follows it; btrfs check reports "free space info recorded 1 extents, counted 0". It hasn't been seen again, also not
-  with a build that checked every commit's free space tree before writing it, and reading the code again found one
-  possible cause only: a walk that takes a failed tree read for the tree's end. Such a commit isn't written any more
-  (`c7819518`). Whether that was the cause isn't proven.
+  with a build that checked every commit's free space tree before writing it. Reading the code found two possible
+  causes, both fixed now: a walk that took a failed tree read for the tree's end (`c7819518`), and one for a new chunk
+  that began at the entries of the chunk before it (`6e41e431`). Whether it was one of them isn't proven.
 
 ## Not bugs
 
