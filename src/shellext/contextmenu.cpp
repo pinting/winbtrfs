@@ -503,6 +503,30 @@ static uint64_t __inline sector_align(uint64_t n, uint64_t a) {
     return n;
 }
 
+// Whether path is the folder or lies in it: a copy of it that's made there would have itself to be copied.
+static bool is_in_folder(const wstring& path, const wstring& folder) {
+    auto full = [](const wstring& p) {
+        const WCHAR* s = p.empty() ? L"." : p.c_str();
+        ULONG len = GetFullPathNameW(s, 0, nullptr, nullptr);
+        vector<WCHAR> buf(len + 1);
+
+        len = GetFullPathNameW(s, (ULONG)buf.size(), buf.data(), nullptr);
+        if (len == 0 || len >= buf.size())
+            throw last_error(GetLastError());
+
+        wstring ret(buf.data(), len);
+
+        if (ret.back() != L'\\')
+            ret += L'\\';
+
+        return ret;
+    };
+
+    wstring p = full(path), f = full(folder);
+
+    return p.length() >= f.length() && CompareStringOrdinal(p.c_str(), (int)f.length(), f.c_str(), (int)f.length(), true) == CSTR_EQUAL;
+}
+
 void BtrfsContextMenu::reflink_copy(HWND hwnd, const WCHAR* fn, const WCHAR* dir) {
     win_handle source, dest;
     WCHAR* name, volpath1[255], volpath2[255];
@@ -630,6 +654,9 @@ void BtrfsContextMenu::reflink_copy(HWND hwnd, const WCHAR* fn, const WCHAR* dir
 
         dest = CreateFileW(newpath.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     } else if (fbi.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        if (!(fbi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_in_folder(dir, fn))
+            throw last_error(ERROR_CANNOT_COPY);
+
         if (CreateDirectoryExW(fn, newpath.c_str(), nullptr))
             dest = CreateFileW(newpath.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -913,9 +940,7 @@ void BtrfsContextMenu::reflink_copy(HWND hwnd, const WCHAR* fn, const WCHAR* dir
         FILE_DISPOSITION_INFO fdi;
 
         fdi.DeleteFile = true;
-        Status = NtSetInformationFile(dest, &iosb, &fdi, sizeof(FILE_DISPOSITION_INFO), FileDispositionInformation);
-        if (!NT_SUCCESS(Status))
-            throw ntstatus_error(Status);
+        NtSetInformationFile(dest, &iosb, &fdi, sizeof(FILE_DISPOSITION_INFO), FileDispositionInformation); // (not a folder with files in it)
 
         throw;
     }
@@ -1347,6 +1372,9 @@ static void reflink_copy2(const wstring& srcfn, const wstring& destdir, const ws
 
         dest = CreateFileW((destdir + destname).c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     } else if (fbi.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        if (!(fbi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_in_folder(destdir, srcfn))
+            throw last_error(ERROR_CANNOT_COPY);
+
         if (CreateDirectoryExW(srcfn.c_str(), (destdir + destname).c_str(), nullptr))
             dest = CreateFileW((destdir + destname).c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -1589,9 +1617,7 @@ static void reflink_copy2(const wstring& srcfn, const wstring& destdir, const ws
         FILE_DISPOSITION_INFO fdi;
 
         fdi.DeleteFile = true;
-        Status = NtSetInformationFile(dest, &iosb, &fdi, sizeof(FILE_DISPOSITION_INFO), FileDispositionInformation);
-        if (!NT_SUCCESS(Status))
-            throw ntstatus_error(Status);
+        NtSetInformationFile(dest, &iosb, &fdi, sizeof(FILE_DISPOSITION_INFO), FileDispositionInformation); // (not a folder with files in it)
 
         throw;
     }
@@ -1649,11 +1675,9 @@ extern "C" void CALLBACK ReflinkCopyW(HWND, HINSTANCE, LPWSTR lpszCmdLine, int) 
                 size_t found = path.rfind(L"\\");
 
                 if (found == wstring::npos)
-                    path = L"";
+                    path = L".\\";
                 else
-                    path = path.substr(0, found);
-
-                path += L"\\";
+                    path = path.substr(0, found + 1);
 
                 if (get_volume_path_parent(path.c_str(), volpath1, sizeof(volpath1) / sizeof(WCHAR))) {
                     if (!wcscmp(volpath1, volpath2)) {
