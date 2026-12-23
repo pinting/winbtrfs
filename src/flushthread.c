@@ -426,6 +426,15 @@ static void trim_emulation(device* dev) {
 }
 #endif
 
+#ifndef DEBUG_TRIM_EMULATION
+// A device that couldn't be sent its TRIM (out of memory) has been counted too: without this, the wait for the
+// others never ends.
+static void trim_not_sent(trim_context* context) {
+    if (InterlockedDecrement(&context->left) == 0)
+        KeSetEvent(&context->Event, 0, false);
+}
+#endif
+
 static NTSTATUS clean_space_cache(device_extension* Vcb) {
     NTSTATUS Status;
     LIST_ENTRY* le;
@@ -524,6 +533,7 @@ static NTSTATUS clean_space_cache(device_extension* Vcb) {
                 stripe->dmdsa = ExAllocatePoolWithTag(PagedPool, datalen, ALLOC_TAG);
                 if (!stripe->dmdsa) {
                     ERR("out of memory\n");
+                    trim_not_sent(&context);
                     goto nextdev;
                 }
 
@@ -554,6 +564,7 @@ static NTSTATUS clean_space_cache(device_extension* Vcb) {
 
                 if (!stripe->Irp) {
                     ERR("IoAllocateIrp failed\n");
+                    trim_not_sent(&context);
                     goto nextdev;
                 }
 
