@@ -308,6 +308,10 @@ NTSTATUS lzo_decompress(uint8_t* inbuf, uint32_t inlen, uint8_t* outbuf, uint32_
         outlen -= stream.outlen;
     } while (inoff < inlen && outlen > 0);
 
+    // the caller gets nothing that was in this memory before
+    if (outlen > 0)
+        RtlZeroMemory(&outbuf[outoff], outlen);
+
     return STATUS_SUCCESS;
 }
 
@@ -405,7 +409,8 @@ NTSTATUS zlib_decompress(uint8_t* inbuf, uint32_t inlen, uint8_t* outbuf, uint32
         return STATUS_INTERNAL_ERROR;
     }
 
-    // FIXME - if we're short, should we zero the end of outbuf so we don't leak information into userspace?
+    if (c_stream.avail_out > 0)
+        RtlZeroMemory(c_stream.next_out, c_stream.avail_out);
 
     return STATUS_SUCCESS;
 }
@@ -705,6 +710,9 @@ NTSTATUS zstd_decompress(uint8_t* inbuf, uint32_t inlen, uint8_t* outbuf, uint32
         if (output.pos == output.size)
             break;
     } while (read != 0);
+
+    if (output.pos < output.size)
+        RtlZeroMemory(outbuf + output.pos, output.size - output.pos);
 
     Status = STATUS_SUCCESS;
 
