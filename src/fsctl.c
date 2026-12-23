@@ -2455,7 +2455,6 @@ static NTSTATUS lock_volume(device_extension* Vcb, PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS Status;
     KIRQL irql;
-    bool lock_paused_balance = false;
 
     TRACE("FSCTL_LOCK_VOLUME\n");
 
@@ -2476,25 +2475,38 @@ static NTSTATUS lock_volume(device_extension* Vcb, PIRP Irp) {
     if (Vcb->locked)
         return STATUS_SUCCESS;
 
+    // opens hold tree_lock from their check of Vcb->locked until they count
+    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
     ExAcquireResourceExclusiveLite(&Vcb->fileref_lock, true);
 
     if (Vcb->root_fileref && Vcb->root_fileref->fcb && (Vcb->root_fileref->open_count > 0 || has_open_children(Vcb->root_fileref))) {
-        Status = STATUS_ACCESS_DENIED;
         ExReleaseResourceLite(&Vcb->fileref_lock);
+        Status = STATUS_ACCESS_DENIED;
         goto end;
     }
 
     ExReleaseResourceLite(&Vcb->fileref_lock);
 
-    if (Vcb->balance.thread && KeReadStateEvent(&Vcb->balance.event)) {
-        ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
-        KeClearEvent(&Vcb->balance.event);
-        ExReleaseResourceLite(&Vcb->tree_lock);
+    IoAcquireVpbSpinLock(&irql);
 
-        lock_paused_balance = true;
+    if (Vcb->Vpb->Flags & VPB_LOCKED) {
+        IoReleaseVpbSpinLock(irql);
+        Status = STATUS_ACCESS_DENIED;
+        goto end;
     }
 
-    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+    Vcb->Vpb->Flags |= VPB_LOCKED;
+    Vcb->locked = true;
+    Vcb->locked_fileobj = IrpSp->FileObject;
+    Vcb->lock_paused_balance = false;
+
+    IoReleaseVpbSpinLock(irql);
+
+    if (Vcb->balance.thread && KeReadStateEvent(&Vcb->balance.event)) { // (started meanwhile)
+        KeClearEvent(&Vcb->balance.event);
+        Vcb->lock_paused_balance = true;
+    }
 
     flush_fcb_caches(Vcb);
 
@@ -2505,35 +2517,14 @@ static NTSTATUS lock_volume(device_extension* Vcb, PIRP Irp) {
 
     free_trees(Vcb);
 
-    ExReleaseResourceLite(&Vcb->tree_lock);
-
     if (!NT_SUCCESS(Status)) {
         ERR("do_write returned %08lx\n", Status);
-        goto end;
+        do_unlock_volume(Vcb);
     }
-
-    IoAcquireVpbSpinLock(&irql);
-
-    if (!(Vcb->Vpb->Flags & VPB_LOCKED)) {
-        Vcb->Vpb->Flags |= VPB_LOCKED;
-        Vcb->locked = true;
-        Vcb->locked_fileobj = IrpSp->FileObject;
-        Vcb->lock_paused_balance = lock_paused_balance;
-    } else {
-        Status = STATUS_ACCESS_DENIED;
-        IoReleaseVpbSpinLock(irql);
-
-        if (lock_paused_balance)
-            KeSetEvent(&Vcb->balance.event, 0, false);
-
-        goto end;
-    }
-
-    IoReleaseVpbSpinLock(irql);
-
-    Status = STATUS_SUCCESS;
 
 end:
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
     if (!NT_SUCCESS(Status))
         FsRtlNotifyVolumeEvent(IrpSp->FileObject, FSRTL_VOLUME_LOCK_FAILED);
 
