@@ -306,7 +306,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        SetSizes(node_size, sector_size);
+        SetSizes(sector_size, node_size);
     }
 
     // From Linux btrfs/disk-io.c: "Artificial requirement for block-group-tree to force
