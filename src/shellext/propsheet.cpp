@@ -567,7 +567,7 @@ void BtrfsPropSheet::change_inode_flag(HWND hDlg, uint64_t flag, UINT state) {
         flags &= ~flag;
         flags_set |= flag;
     } else if (state == BST_INDETERMINATE) {
-        flags_set = ~flag;
+        flags_set &= ~flag;
     }
 
     if (flags & BTRFS_INODE_NODATACOW && flags_set & BTRFS_INODE_NODATACOW) {
@@ -749,7 +749,7 @@ void BtrfsPropSheet::change_perm_flag(HWND hDlg, ULONG flag, UINT state) {
         mode &= ~flag;
         mode_set |= flag;
     } else if (state == BST_INDETERMINATE) {
-        mode_set = ~flag;
+        mode_set &= ~flag;
     }
 
     perms_changed = true;
