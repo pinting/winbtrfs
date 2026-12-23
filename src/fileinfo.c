@@ -2778,7 +2778,7 @@ static NTSTATUS move_across_directories(file_ref* fileref, ccb* ccb,
     }
 
     fr2->fcb = fileref->fcb;
-    fr2->fcb->refcount++;
+    InterlockedIncrement(&fr2->fcb->refcount);
 
     fr2->oldutf8 = fileref->oldutf8;
     fr2->oldindex = fileref->dc->index;
@@ -2790,9 +2790,6 @@ static NTSTATUS move_across_directories(file_ref* fileref, ccb* ccb,
 
     if (!fileref->oldutf8.Buffer)
         fr2->oldutf8 = oldutf8;
-
-    if (fr2->fcb->type == BTRFS_FT_DIR)
-        fr2->fcb->fileref = fr2;
 
     if (fileref->fcb->inode == BTRFS_FIRST_FREE_OBJECTID)
         fileref->fcb->subvol->parent = related->fcb->subvol->id;
@@ -3992,7 +3989,7 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
     }
 
     fr2->fcb = fcb;
-    fcb->refcount++;
+    InterlockedIncrement(&fcb->refcount);
 
     fr2->created = true;
 
