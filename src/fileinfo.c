@@ -1677,11 +1677,10 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
     fileref->fcb->created = ofr->fcb->created;
     fileref->fcb->ads = false;
 
-    if (fileref->fcb->adsxattr.Buffer) {
-        ExFreePool(fileref->fcb->adsxattr.Buffer);
-        fileref->fcb->adsxattr.Length = fileref->fcb->adsxattr.MaximumLength = 0;
-        fileref->fcb->adsxattr.Buffer = NULL;
-    }
+    // the dummy is what deletes the stream's xattr
+    dummyfcb->adsxattr = fileref->fcb->adsxattr;
+    fileref->fcb->adsxattr.Length = fileref->fcb->adsxattr.MaximumLength = 0;
+    fileref->fcb->adsxattr.Buffer = NULL;
 
     adsdata = fileref->fcb->adsdata;
 
@@ -1757,6 +1756,7 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
 
     if (adsdata.Length > 0) {
         bool make_inline = adsdata.Length <= Vcb->options.max_inline;
+        ULONG write_len = adsdata.Length;
 
         if (make_inline) {
             struct btrfs_file_extent_item* ed = ExAllocatePoolWithTag(PagedPool, (uint16_t)(offsetof(struct btrfs_file_extent_item, disk_bytenr) + adsdata.Length), ALLOC_TAG);
@@ -1788,7 +1788,11 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
 
             ExFreePool(ed);
         } else if (adsdata.Length & (Vcb->superblock.sectorsize - 1)) {
-            char* newbuf = ExAllocatePoolWithTag(PagedPool, (uint16_t)sector_align(adsdata.Length, Vcb->superblock.sectorsize), ALLOC_TAG);
+            char* newbuf;
+
+            write_len = (ULONG)sector_align(adsdata.Length, Vcb->superblock.sectorsize);
+
+            newbuf = ExAllocatePoolWithTag(PagedPool, write_len, ALLOC_TAG);
             if (!newbuf) {
                 ERR("out of memory\n");
                 ExFreePool(adsdata.Buffer);
@@ -1797,16 +1801,15 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
             }
 
             RtlCopyMemory(newbuf, adsdata.Buffer, adsdata.Length);
-            RtlZeroMemory(newbuf + adsdata.Length, (uint16_t)(sector_align(adsdata.Length, Vcb->superblock.sectorsize) - adsdata.Length));
+            RtlZeroMemory(newbuf + adsdata.Length, write_len - adsdata.Length);
 
             ExFreePool(adsdata.Buffer);
 
             adsdata.Buffer = newbuf;
-            adsdata.Length = adsdata.MaximumLength = (uint16_t)sector_align(adsdata.Length, Vcb->superblock.sectorsize);
         }
 
         if (!make_inline) {
-            Status = do_write_file(fileref->fcb, 0, adsdata.Length, adsdata.Buffer, Irp, false, 0, rollback);
+            Status = do_write_file(fileref->fcb, 0, write_len, adsdata.Buffer, Irp, false, 0, rollback);
             if (!NT_SUCCESS(Status)) {
                 ERR("do_write_file returned %08lx\n", Status);
                 ExFreePool(adsdata.Buffer);
@@ -1817,7 +1820,7 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
             ExFreePool(adsdata.Buffer);
         }
 
-        fileref->fcb->inode_item.nbytes = adsdata.Length;
+        fileref->fcb->inode_item.nbytes = write_len;
         fileref->fcb->inode_item_changed = true;
     }
 
@@ -1842,7 +1845,6 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
     dummyfcb->subvol = fileref->fcb->subvol;
     dummyfcb->inode = fileref->fcb->inode;
     dummyfcb->hash = fileref->fcb->hash;
-    dummyfcb->adsxattr = fileref->fcb->adsxattr;
     dummyfcb->adshash = fileref->fcb->adshash;
     dummyfcb->ads = true;
     dummyfcb->deleted = true;
