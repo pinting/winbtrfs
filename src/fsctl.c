@@ -2571,6 +2571,8 @@ static NTSTATUS unlock_volume(device_extension* Vcb, PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
+static void lock_tree_for_dismount(device_extension* Vcb);
+
 static NTSTATUS invalidate_volumes(PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     LUID TcbPrivilege = {SE_TCB_PRIVILEGE, 0};
@@ -2634,15 +2636,15 @@ static NTSTATUS invalidate_volumes(PIRP Irp) {
 
                 ObReferenceObject(devobj);
 
-                ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
-
-                Vcb->removing = true;
-
                 /* Our own count while we work, as dismount and PnP removal hold theirs: whoever drops it
                  * to 0 uninits the volume. Seeing 0 and uninitting, as before, raced with them: both
                  * uninitted it (bugcheck 0xA in ExDeleteResourceLite <- reap_fcb <- uninit, harness F22:
                  * a USB disk pulled while Windows invalidated its volumes). */
                 InterlockedIncrement(&Vcb->open_files);
+
+                lock_tree_for_dismount(Vcb);
+
+                Vcb->removing = true;
 
                 ExReleaseResourceLite(&Vcb->tree_lock);
 
@@ -2810,6 +2812,23 @@ static void update_volumes(device_extension* Vcb) {
     ExReleaseResourceLite(&pdode->child_lock);
 }
 
+/* Takes tree_lock exclusively, with no balance or scrub running. They'd go on for as long as somebody has a file open,
+ * and once the volume has been dismounted, its device can be mounted again, or formatted: both would write to it. The
+ * caller has to set Vcb->removing before it releases the lock, or another one could start. */
+_Acquires_exclusive_lock_(Vcb->tree_lock)
+static void lock_tree_for_dismount(device_extension* Vcb) {
+    while (true) {
+        ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+        if (!Vcb->balance.thread && !Vcb->scrub.thread)
+            return;
+
+        ExReleaseResourceLite(&Vcb->tree_lock);
+
+        stop_balance_and_scrub(Vcb);
+    }
+}
+
 // The end of a dismount, with tree_lock held exclusively (and released here): the volume lets go of
 // its device, and goes when its last file is closed.
 static void let_go_of_volume(device_extension* Vcb, bool shutdown) {
@@ -2894,7 +2913,10 @@ NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
         }
     }
 
-    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+    if (shutdown) // (nothing mounts the volume again, and the next mount goes on with the balance)
+        ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+    else
+        lock_tree_for_dismount(Vcb);
 
     // A volume already being removed has been flushed by its dismount, or has lost its disk:
     // there is nothing to write, and maybe nowhere to write it (at shutdown, for one).
