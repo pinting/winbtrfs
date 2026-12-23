@@ -1072,9 +1072,11 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
 
                         // We have to test against our copy rather than the source, as RtlValidRelativeSecurityDescriptor
                         // will fail if the ACLs aren't 32-bit aligned.
-                        if (!RtlValidRelativeSecurityDescriptor(fcb->sd, di->data_len, 0))
+                        if (!RtlValidRelativeSecurityDescriptor(fcb->sd, di->data_len, 0)) {
                             ExFreePool(fcb->sd);
-                        else
+                            fcb->sd = NULL;
+                            sd_set = false;
+                        } else
                             sd_set = true;
                     }
                 } else if (tp.item->key.offset == EA_PROP_COMPRESSION_HASH && di->name_len == sizeof(EA_PROP_COMPRESSION) - 1 && RtlCompareMemory(EA_PROP_COMPRESSION, &di[1], di->name_len) == di->name_len) {

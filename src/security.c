@@ -533,8 +533,20 @@ NTSTATUS fcb_get_sd(fcb* fcb, struct _fcb* parent, bool look_for_xattr, PIRP Irp
     ULONG abssdlen = 0, dacllen = 0, sacllen = 0, ownerlen = 0, grouplen = 0;
     uint8_t* buf;
 
-    if (look_for_xattr && get_xattr(fcb->Vcb, fcb->subvol, fcb->inode, EA_NTACL, EA_NTACL_HASH, (uint8_t**)&fcb->sd, (uint16_t*)&buflen, Irp))
-        return STATUS_SUCCESS;
+    if (look_for_xattr) {
+        uint8_t* xattr_sd;
+        uint16_t xattr_len;
+
+        if (get_xattr(fcb->Vcb, fcb->subvol, fcb->inode, EA_NTACL, EA_NTACL_HASH, &xattr_sd, &xattr_len, Irp) && xattr_sd) {
+            // it's what's on the disk, so it can be anything
+            if (RtlValidRelativeSecurityDescriptor(xattr_sd, xattr_len, 0)) {
+                fcb->sd = (SECURITY_DESCRIPTOR*)xattr_sd;
+                return STATUS_SUCCESS;
+            }
+
+            ExFreePool(xattr_sd);
+        }
+    }
 
     if (!parent)
         return get_top_level_sd(fcb);
