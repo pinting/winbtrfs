@@ -2427,7 +2427,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
             }
 
             ExFreePool(scratch);
-        } else if (num_errors == 2 && missing_devices == 0) {
+        } else if (num_errors == 2 && c->devices[parity1]->devobj && c->devices[parity2]->devobj) { // (a missing disk's data is one of the errors)
             uint16_t x = 0, y = 0, k;
             uint64_t addr;
             uint32_t len = (RtlCheckBit(&context->is_tree, bad_off1) || RtlCheckBit(&context->is_tree, bad_off2)) ? Vcb->superblock.nodesize : Vcb->superblock.sectorsize;
