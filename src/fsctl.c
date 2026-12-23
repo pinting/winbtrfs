@@ -302,6 +302,9 @@ static NTSTATUS do_create_snapshot(device_extension* Vcb, PFILE_OBJECT parent, f
         return Status;
     }
 
+    if (subvol->dropped || fcb->subvol->dropped) // by this commit: handles to deleted subvolumes
+        return STATUS_FILE_DELETED;
+
     // create new root
 
     id = InterlockedIncrement64(&Vcb->root_root->lastinode);
@@ -625,6 +628,11 @@ static NTSTATUS create_snapshot(device_extension* Vcb, PFILE_OBJECT FileObject, 
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
+    if (fileref->deleted || fcb->deleted || fcb->subvol->dropped) {
+        Status = STATUS_FILE_DELETED;
+        goto end3;
+    }
+
     // no need for fcb_lock as we have tree_lock exclusively
     Status = open_fileref(fcb->Vcb, &fr2, &nameus, fileref, false, NULL, NULL, PagedPool, ccb->case_sensitive || posix, Irp);
 
@@ -718,7 +726,7 @@ static NTSTATUS create_snapshot(device_extension* Vcb, PFILE_OBJECT FileObject, 
             send_notification_fileref(fr, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_ACTION_ADDED, NULL);
             free_fileref(fr);
         }
-    } else {
+    } else if (Status != STATUS_FILE_DELETED) { // (then nothing has been changed yet)
         ERR("do_create_snapshot returned %08lx, dropping into readonly mode\n",
             Status);
         Vcb->readonly = true;
@@ -4555,6 +4563,11 @@ static NTSTATUS recvd_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, voi
         return STATUS_PRIVILEGE_NOT_HELD;
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+
+    if (fcb->subvol->dropped) {
+        Status = STATUS_FILE_DELETED;
+        goto end;
+    }
 
     if (fcb->subvol->root_item.rtransid != 0) {
         WARN("subvol already has received information set\n");

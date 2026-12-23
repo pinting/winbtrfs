@@ -2892,6 +2892,9 @@ NTSTATUS read_file(fcb* fcb, uint8_t* data, uint64_t start, uint64_t length, ULO
     if (pbr)
         *pbr = 0;
 
+    if (fcb->subvol->dropped) // its extents may belong to another file by now
+        return STATUS_FILE_DELETED;
+
     if (start >= fcb->inode_item.size) {
         WARN("Tried to read beyond end of file\n");
         return STATUS_END_OF_FILE;

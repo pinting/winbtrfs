@@ -462,7 +462,7 @@ typedef struct _root {
     LONG send_ops;
     uint64_t fcbs_version;
     bool checked_for_orphans;
-    bool dropped;
+    bool dropped; // deleted, and the commit is on the disk: its trees and extents are gone, but files in it are still open
     LIST_ENTRY fcbs;
     LIST_ENTRY* fcbs_ptrs[256];
     LIST_ENTRY list_entry;
@@ -1075,6 +1075,9 @@ __inline static uint64_t sector_align(_In_ uint64_t n, _In_ uint64_t a) {
 }
 
 __inline static bool is_subvol_readonly(root* r, PIRP Irp) {
+    if (r->dropped)
+        return true;
+
     if (!(r->root_item.flags & BTRFS_ROOT_SUBVOL_RDONLY))
         return false;
 

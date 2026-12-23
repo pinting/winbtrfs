@@ -5231,6 +5231,12 @@ NTSTATUS flush_fcb(fcb* fcb, bool cache, LIST_ENTRY* batchlist, PIRP Irp) {
     bool extents_changed;
 #endif
 
+    // A handle that's still open in a deleted subvolume, whose tree is gone
+    if (fcb->subvol->dropped) {
+        Status = STATUS_SUCCESS;
+        goto end;
+    }
+
     if (fcb->ads) {
         if (fcb->deleted) {
             Status = delete_xattr(fcb->Vcb, batchlist, fcb->subvol, fcb->inode, fcb->adsxattr.Buffer, fcb->adsxattr.Length, fcb->adshash);
@@ -6888,7 +6894,7 @@ static NTSTATUS flush_fileref(file_ref* fileref, LIST_ENTRY* batchlist, PIRP Irp
         return STATUS_SUCCESS;
     }
 
-    if (fileref->fcb->ads) {
+    if (fileref->fcb->ads || (fileref->parent && fileref->parent->fcb->subvol->dropped)) {
         fileref->dirty = false;
         return STATUS_SUCCESS;
     }

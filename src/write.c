@@ -3134,6 +3134,9 @@ NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data,
     NTSTATUS Status;
     LIST_ENTRY* le;
 
+    if (fcb->subvol->dropped) // drop_root has given up its extents already
+        return STATUS_SUCCESS;
+
     le = first_extent_for(fcb, start_data);
 
     while (le != &fcb->extents) {
@@ -6219,6 +6222,13 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     // which a fresh mount of the same disk may be using: a write then would be a second writer to it.
     if (Vcb->removing && (!(Irp->Flags & IRP_PAGING_IO) || Vcb->Vpb->RealDevice->Vpb != Vcb->Vpb)) {
         Status = STATUS_VOLUME_DISMOUNTED;
+        goto end;
+    }
+
+    // cached or mapped pages of a file whose subvolume has been deleted: they go with it
+    if (fcb->subvol->dropped && Irp->Flags & IRP_PAGING_IO) {
+        Irp->IoStatus.Information = IrpSp->Parameters.Write.Length;
+        Status = STATUS_SUCCESS;
         goto end;
     }
 

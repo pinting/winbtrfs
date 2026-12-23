@@ -256,6 +256,9 @@ NTSTATUS do_load_tree(device_extension* Vcb, tree_holder* th, root* r, tree* t, 
     if (th->address == 0 && Vcb->rolled_back) // a subvolume made after the last commit
         return STATUS_FILE_INVALID;
 
+    if (r->dropped) // its blocks are free, and reap_fcb frees the root without looking for trees
+        return STATUS_FILE_DELETED;
+
     buf = ExAllocatePoolWithTag(PagedPool, Vcb->superblock.nodesize, ALLOC_TAG);
     if (!buf) {
         ERR("out of memory\n");
