@@ -819,7 +819,7 @@ static NTSTATUS write_superblocks(HANDLE h, btrfs_dev* dev, btrfs_root* chunk_ro
     while (superblock_addrs[i] != 0) {
         LARGE_INTEGER off;
 
-        if (superblock_addrs[i] > dev->dev_item.total_bytes)
+        if (superblock_addrs[i] + sblen > dev->dev_item.total_bytes)
             break;
 
         sb->bytenr = superblock_addrs[i];
