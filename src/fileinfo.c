@@ -3547,8 +3547,7 @@ end:
     else
         do_rollback(Vcb, &rollback);
 
-    ExReleaseResourceLite(fcb->Header.Resource);
-
+    // With the file still locked: what someone wrote behind the new end in between would be thrown out of the cache.
     if (set_size) {
         try {
             CcSetFileSizes(FileObject, &ccfs);
@@ -3559,6 +3558,8 @@ end:
         if (!NT_SUCCESS(Status))
             ERR("CcSetFileSizes threw exception %08lx\n", Status);
     }
+
+    ExReleaseResourceLite(fcb->Header.Resource);
 
     ExReleaseResourceLite(&Vcb->tree_lock);
 
@@ -3694,8 +3695,7 @@ end:
     else
         do_rollback(Vcb, &rollback);
 
-    ExReleaseResourceLite(fcb->Header.Resource);
-
+    // With the file still locked: what someone wrote behind the new end in between would be thrown out of the cache.
     if (set_size) {
         try {
             CcSetFileSizes(FileObject, &ccfs);
@@ -3706,6 +3706,8 @@ end:
         if (!NT_SUCCESS(Status))
             ERR("CcSetFileSizes threw exception %08lx\n", Status);
     }
+
+    ExReleaseResourceLite(fcb->Header.Resource);
 
     ExReleaseResourceLite(&Vcb->tree_lock);
 
@@ -4221,8 +4223,6 @@ end:
     else
         do_rollback(Vcb, &rollback);
 
-    ExReleaseResourceLite(fcb->Header.Resource);
-
     if (set_size) {
         try {
             CcSetFileSizes(FileObject, &ccfs);
@@ -4235,6 +4235,8 @@ end:
         else
             fcb->Header.AllocationSize = ccfs.AllocationSize;
     }
+
+    ExReleaseResourceLite(fcb->Header.Resource);
 
     ExReleaseResourceLite(&Vcb->tree_lock);
 
