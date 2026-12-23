@@ -1215,8 +1215,27 @@ static void mountmgr_process_drive(PDEVICE_OBJECT mountmgr, PUNICODE_STRING devi
         Status = remove_drive_letter(mountmgr, device_name);
         if (!NT_SUCCESS(Status))
             ERR("remove_drive_letter returned %08lx\n", Status);
-        else
-            vc2->had_drive_letter = true;
+        else {
+            // the locks were released: the disk may have gone in the meantime, and vc2 with it
+            ExAcquireResourceSharedLite(&pdo_list_lock, true);
+
+            for (le = pdo_list.Flink; le != &pdo_list; le = le->Flink) {
+                pdo_device_extension* pdode = CONTAINING_RECORD(le, pdo_device_extension, list_entry);
+
+                ExAcquireResourceExclusiveLite(&pdode->child_lock, true);
+
+                for (LIST_ENTRY* le2 = pdode->children.Flink; le2 != &pdode->children; le2 = le2->Flink) {
+                    volume_child* vc = CONTAINING_RECORD(le2, volume_child, list_entry);
+
+                    if (vc == vc2)
+                        vc->had_drive_letter = true;
+                }
+
+                ExReleaseResourceLite(&pdode->child_lock);
+            }
+
+            ExReleaseResourceLite(&pdo_list_lock);
+        }
     }
 }
 
