@@ -5100,6 +5100,7 @@ NTSTATUS __stdcall drv_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     device_extension* Vcb = DeviceObject->DeviceExtension;
     bool top_level, locked = false;
     open_context ctx;
+    unsigned int mapped_tries = 0;
 
     FsRtlEnterFileSystem();
 
@@ -5298,6 +5299,20 @@ again:
 
         if (!skip_lock)
             ExReleaseResourceLite(&Vcb->tree_lock);
+
+        // A file can't be emptied while it's mapped. Virus scanners map a file for an instant, when someone else has written
+        // to it: that's no reason to refuse it.
+        if (Status == STATUS_USER_MAPPED_FILE && !skip_lock && mapped_tries++ < 10) {
+            LARGE_INTEGER delay;
+
+            ExReleaseResourceLite(&Vcb->load_lock);
+            locked = false;
+
+            delay.QuadPart = -100000; // 10 ms
+            KeDelayExecutionThread(KernelMode, false, &delay);
+
+            goto again;
+        }
 
         // Someone has an oplock on the file: the open starts over, without locks, when they have answered. What the
         // file is then, whether it's still there and who else has it open is all looked up again.
