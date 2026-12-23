@@ -3134,6 +3134,12 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
                     Status = scrub_extent(Vcb, c, type, tree_run_start, (uint32_t)(tree_run_end - tree_run_start), NULL);
                     if (!NT_SUCCESS(Status)) {
                         ERR("scrub_extent returned %08lx\n", Status);
+
+                        if (!is_tree) {
+                            ExFreePool(csum);
+                            ExFreePool(bmparr);
+                        }
+
                         goto end;
                     }
 
