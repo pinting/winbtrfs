@@ -855,7 +855,6 @@ static NTSTATUS find_send_dir(send_context* context, uint64_t dir, bool tree2, s
 static NTSTATUS send_inode_ref(send_context* context, traverse_ptr* tp, bool tree2) {
     NTSTATUS Status;
     uint64_t inode = tp ? tp->item->key.objectid : 0, dir = tp ? tp->item->key.offset : 0;
-    LIST_ENTRY* le;
     struct btrfs_inode_ref* ir;
     uint16_t len;
     send_dir* sd = NULL;
@@ -1691,9 +1690,29 @@ static NTSTATUS flush_refs(send_context* context) {
         }
 
         while (!IsListEmpty(&context->lastinode.refs)) {
-            ref* r = CONTAINING_RECORD(RemoveHeadList(&context->lastinode.refs), ref, list_entry);
+            ref* r;
             uint64_t inode;
             bool dir;
+
+            if (context->datalen > SEND_BUFFER_LENGTH) {
+                Status = wait_for_flush(context);
+                if (!NT_SUCCESS(Status)) {
+                    ERR("wait_for_flush returned %08lx\n", Status);
+                    if (newref)
+                        ExFreePool(newref);
+
+                    return Status;
+                }
+
+                if (context->send->cancelling) {
+                    if (newref)
+                        ExFreePool(newref);
+
+                    return STATUS_SUCCESS;
+                }
+            }
+
+            r = CONTAINING_RECORD(RemoveHeadList(&context->lastinode.refs), ref, list_entry);
 
             if (context->parent) {
                 Status = look_for_collision(context, r->sd, r->name, r->namelen, &inode, &dir);
@@ -1709,17 +1728,6 @@ static NTSTATUS flush_refs(send_context* context) {
                         return Status;
                     }
                 }
-            }
-
-            if (context->datalen > SEND_BUFFER_LENGTH) {
-                Status = wait_for_flush(context);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("wait_for_flush returned %08lx\n", Status);
-                    return Status;
-                }
-
-                if (context->send->cancelling)
-                    return STATUS_SUCCESS;
             }
 
             Status = found_path(context, r->sd, r->name, r->namelen);
@@ -1738,24 +1746,34 @@ static NTSTATUS flush_refs(send_context* context) {
         }
 
         while (!IsListEmpty(&context->lastinode.oldrefs)) {
-            ref* or = CONTAINING_RECORD(RemoveHeadList(&context->lastinode.oldrefs), ref, list_entry);
-            deleted_child* dc = find_deleted_child(or->sd, or->name, or->namelen);
+            ref* or;
+            deleted_child* dc;
+
+            if (context->datalen > SEND_BUFFER_LENGTH) {
+                Status = wait_for_flush(context);
+                if (!NT_SUCCESS(Status)) {
+                    ERR("wait_for_flush returned %08lx\n", Status);
+                    if (newref)
+                        ExFreePool(newref);
+
+                    return Status;
+                }
+
+                if (context->send->cancelling) {
+                    if (newref)
+                        ExFreePool(newref);
+
+                    return STATUS_SUCCESS;
+                }
+            }
+
+            or = CONTAINING_RECORD(RemoveHeadList(&context->lastinode.oldrefs), ref, list_entry);
+            dc = find_deleted_child(or->sd, or->name, or->namelen);
 
             if (dc) {
                 RemoveEntryList(&dc->list_entry);
                 ExFreePool(dc);
             } else {
-                if (context->datalen > SEND_BUFFER_LENGTH) {
-                    Status = wait_for_flush(context);
-                    if (!NT_SUCCESS(Status)) {
-                        ERR("wait_for_flush returned %08lx\n", Status);
-                        return Status;
-                    }
-
-                    if (context->send->cancelling)
-                        return STATUS_SUCCESS;
-                }
-
                 Status = send_unlink_command(context, or->sd, or->namelen, or->name);
                 if (!NT_SUCCESS(Status)) {
                     ERR("send_unlink_command returned %08lx\n", Status);
@@ -3715,6 +3733,30 @@ end:
 
     ExAcquireResourceExclusiveLite(&context->Vcb->send_load_lock, true);
 
+    // what's left of the current inode, if we have been stopped
+    while (!IsListEmpty(&context->lastinode.refs)) {
+        ExFreePool(CONTAINING_RECORD(RemoveHeadList(&context->lastinode.refs), ref, list_entry));
+    }
+
+    while (!IsListEmpty(&context->lastinode.oldrefs)) {
+        ExFreePool(CONTAINING_RECORD(RemoveHeadList(&context->lastinode.oldrefs), ref, list_entry));
+    }
+
+    while (!IsListEmpty(&context->lastinode.exts)) {
+        ExFreePool(CONTAINING_RECORD(RemoveHeadList(&context->lastinode.exts), send_ext, list_entry));
+    }
+
+    while (!IsListEmpty(&context->lastinode.oldexts)) {
+        ExFreePool(CONTAINING_RECORD(RemoveHeadList(&context->lastinode.oldexts), send_ext, list_entry));
+    }
+
+    if (context->lastinode.path)
+        ExFreePool(context->lastinode.path);
+
+    while (!IsListEmpty(&context->pending_rmdirs)) {
+        ExFreePool(CONTAINING_RECORD(RemoveHeadList(&context->pending_rmdirs), pending_rmdir, list_entry));
+    }
+
     while (!IsListEmpty(&context->orphans)) {
         orphan* o = CONTAINING_RECORD(RemoveHeadList(&context->orphans), orphan, list_entry);
         ExFreePool(o);
@@ -3918,6 +3960,10 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
 
     if (ccb->send) {
         WARN("send operation already running\n");
+
+        if (clones)
+            ExFreePool(clones);
+
         ExReleaseResourceLite(&Vcb->send_load_lock);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -3933,16 +3979,14 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    RtlZeroMemory(context, sizeof(send_context));
+
     context->Vcb = Vcb;
     context->root = fcb->subvol;
     context->parent = parsubvol;
     InitializeListHead(&context->orphans);
     InitializeListHead(&context->dirs);
     InitializeListHead(&context->pending_rmdirs);
-    context->lastinode.inode = 0;
-    context->lastinode.path = NULL;
-    context->lastinode.sd = NULL;
-    context->root_dir = NULL;
     context->num_clones = num_clones;
     context->clones = clones;
     InitializeListHead(&context->lastinode.refs);
@@ -3952,7 +3996,12 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
 
     context->data = ExAllocatePoolWithTag(PagedPool, SEND_BUFFER_LENGTH + (2 * MAX_SEND_WRITE), ALLOC_TAG); // give ourselves some wiggle room
     if (!context->data) {
+        ERR("out of memory\n");
         ExFreePool(context);
+
+        if (clones)
+            ExFreePool(clones);
+
         ExReleaseResourceLite(&Vcb->send_load_lock);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
