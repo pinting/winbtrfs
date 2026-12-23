@@ -382,13 +382,23 @@ static bool reserve_for_fast_io(fcb* fcb, PLARGE_INTEGER FileOffset, ULONG Lengt
 _Function_class_(FAST_IO_PREPARE_MDL_WRITE)
 static BOOLEAN __stdcall fast_io_prepare_mdl_write(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset, ULONG Length, ULONG LockKey, PMDL* MdlChain,
                                                    PIO_STATUS_BLOCK IoStatus, PDEVICE_OBJECT DeviceObject) {
-    if (!reserve_for_fast_io(FileObject->FsContext, FileOffset, Length))
+    fcb* fcb = FileObject->FsContext;
+
+    // the IRP makes a regular file of a symlink, and stores a new size in the inode
+    if (!fcb->ads && fcb->type == BTRFS_FT_SYMLINK)
+        return false;
+
+    if ((FileOffset->LowPart == FILE_WRITE_TO_END_OF_FILE && FileOffset->HighPart == -1) ||
+        FileOffset->QuadPart + Length > fcb->Header.FileSize.QuadPart)
+        return false;
+
+    if (!reserve_for_fast_io(fcb, FileOffset, Length))
         return false;
 
     if (!FsRtlPrepareMdlWriteDev(FileObject, FileOffset, Length, LockKey, MdlChain, IoStatus, DeviceObject))
         return false;
 
-    note_write_time(FileObject->FsContext, FileObject->FsContext2);
+    note_write_time(fcb, FileObject->FsContext2);
 
     return true;
 }
