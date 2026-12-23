@@ -562,8 +562,8 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
             fiedi->EaSize = ealen;
             fiedi->ReparsePointTag = get_reparse_tag(fcb->Vcb, r, inode, de->type, atts, ccb->lxss, Irp);
 
-            RtlCopyMemory(&fiedi->FileId.Identifier[0], &fcb->inode, sizeof(uint64_t));
-            RtlCopyMemory(&fiedi->FileId.Identifier[sizeof(uint64_t)], &fcb->subvol->id, sizeof(uint64_t));
+            RtlCopyMemory(&fiedi->FileId.Identifier[0], r ? &inode : &fcb->Vcb->dummy_fcb->inode, sizeof(uint64_t));
+            RtlCopyMemory(&fiedi->FileId.Identifier[sizeof(uint64_t)], r ? &r->id : &fcb->Vcb->dummy_fcb->subvol->id, sizeof(uint64_t));
 
             RtlCopyMemory(fiedi->FileName, de->name.Buffer, de->name.Length);
 
@@ -605,8 +605,8 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
             fiebdi->EaSize = ealen;
             fiebdi->ReparsePointTag = get_reparse_tag(fcb->Vcb, r, inode, de->type, atts, ccb->lxss, Irp);
 
-            RtlCopyMemory(&fiebdi->FileId.Identifier[0], &fcb->inode, sizeof(uint64_t));
-            RtlCopyMemory(&fiebdi->FileId.Identifier[sizeof(uint64_t)], &fcb->subvol->id, sizeof(uint64_t));
+            RtlCopyMemory(&fiebdi->FileId.Identifier[0], r ? &inode : &fcb->Vcb->dummy_fcb->inode, sizeof(uint64_t));
+            RtlCopyMemory(&fiebdi->FileId.Identifier[sizeof(uint64_t)], r ? &r->id : &fcb->Vcb->dummy_fcb->subvol->id, sizeof(uint64_t));
 
             fiebdi->ShortNameLength = 0;
 
