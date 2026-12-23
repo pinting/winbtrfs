@@ -593,7 +593,7 @@ void BtrfsPropSheet::apply_changes_file(HWND, const wstring& fn) {
     btrfs_inode_info bii2;
     ULONG perms = FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
 
-    if (flags_changed || ro_changed)
+    if (flags_changed || compress_type_changed || ro_changed)
         perms |= FILE_WRITE_ATTRIBUTES;
 
     if (perms_changed || gid_changed || uid_changed)

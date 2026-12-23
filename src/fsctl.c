@@ -1348,7 +1348,7 @@ static NTSTATUS set_inode_info(PFILE_OBJECT FileObject, void* data, ULONG length
     if (!ccb)
         return STATUS_INVALID_PARAMETER;
 
-    if (bsii->flags_changed && !(ccb->access & FILE_WRITE_ATTRIBUTES)) {
+    if ((bsii->flags_changed || bsii->compression_type_changed) && !(ccb->access & FILE_WRITE_ATTRIBUTES)) {
         WARN("insufficient privileges\n");
         return STATUS_ACCESS_DENIED;
     }
