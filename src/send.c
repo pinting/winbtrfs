@@ -3237,6 +3237,9 @@ static void __stdcall send_thread(void* ctx) {
                 }
             }
 
+            if (ended1 && ended2) // the last tree nodes are the same
+                break;
+
             if (!ended1 && !ended2 && !keycmp(tp.item->key, tp2.item->key)) {
                 bool no_next = false, no_next2 = false;
 
