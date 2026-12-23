@@ -2449,7 +2449,7 @@ static bool should_balance_chunk(device_extension* Vcb, uint8_t sort, chunk* c) 
     }
 
     if (opts->flags & BTRFS_BALANCE_OPTS_STRIPES) {
-        if (c->chunk_item->num_stripes < opts->stripes_start || c->chunk_item->num_stripes < opts->stripes_end)
+        if (c->chunk_item->num_stripes < opts->stripes_start || c->chunk_item->num_stripes > opts->stripes_end)
             return false;
     }
 
@@ -3850,10 +3850,10 @@ NTSTATUS start_balance(device_extension* Vcb, void* data, ULONG length, KPROCESS
             }
 
             if (bsb->opts[i].flags & BTRFS_BALANCE_OPTS_USAGE) {
-                bsb->opts[i].usage_start = min(100, bsb->opts[i].stripes_start);
-                bsb->opts[i].usage_end = min(100, bsb->opts[i].stripes_end);
+                bsb->opts[i].usage_start = min(100, bsb->opts[i].usage_start);
+                bsb->opts[i].usage_end = min(100, bsb->opts[i].usage_end);
 
-                if (bsb->opts[i].stripes_start > bsb->opts[i].stripes_end)
+                if (bsb->opts[i].usage_start > bsb->opts[i].usage_end)
                     return STATUS_INVALID_PARAMETER;
             }
 
