@@ -1122,7 +1122,7 @@ static NTSTATUS get_dir_last_child(send_context* context, uint64_t* last_inode) 
 
             if (di->location.type == BTRFS_INODE_ITEM_KEY)
                 *last_inode = max(*last_inode, di->location.objectid);
-        } else
+        } else if (keycmp(tp.item->key, searchkey) == 1) // (find_item may return the item before)
             break;
 
         if (find_next_item(context->Vcb, &tp, &next_tp, false, NULL))
