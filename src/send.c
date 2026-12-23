@@ -2831,7 +2831,8 @@ static NTSTATUS finish_inode(send_context* context) {
         if (chown)
             send_chown_command(context, context->lastinode.path, context->lastinode.uid, context->lastinode.gid);
 
-        if (((context->lastinode.mode & __S_IFLNK) != __S_IFLNK || ((context->lastinode.mode & 07777) != 0777)) &&
+        // Never for a symlink: the receiver's chmod would follow it.
+        if ((context->lastinode.mode & __S_IFLNK) != __S_IFLNK &&
             (context->lastinode.new || context->lastinode.mode != context->lastinode.oldmode || (chown && context->lastinode.mode & 06000))) // Linux clears these
             send_chmod_command(context, context->lastinode.path, context->lastinode.mode);
 
