@@ -99,13 +99,12 @@ static const GUID GUID_ECP_ATOMIC_CREATE = { 0x4720bd83, 0x52ac, 0x4104, { 0xa1,
 static const GUID GUID_ECP_QUERY_ON_CREATE = { 0x1aca62e9, 0xabb4, 0x4ff2, { 0xbb, 0x5c, 0x1c, 0x79, 0x02, 0x5e, 0x41, 0x7f } };
 static const GUID GUID_ECP_CREATE_REDIRECTION = { 0x188d6bd6, 0xa126, 0x4fa8, { 0xbd, 0xf2, 0x1c, 0xcd, 0xf8, 0x96, 0xf3, 0xe0 } };
 
+// an open that waits for the holder of an oplock, or that failed when it was the file's last
 typedef struct {
-    device_extension* Vcb;
-    ACCESS_MASK granted_access;
-    file_ref* fileref;
+    file_ref* fileref;      // waited for (STATUS_PENDING), or to be deleted (else)
     NTSTATUS Status;
     KEVENT event;
-} oplock_context;
+} open_context;
 
 fcb* create_fcb(device_extension* Vcb, POOL_TYPE pool_type) {
     fcb* fcb;
@@ -2243,9 +2242,28 @@ end:
     return Status;
 }
 
+// The access a newly created file or stream is opened with: what its creator asked for, the parent's
+// access check having allowed the create. MAXIMUM_ALLOWED asks for all of it - passed on as it is,
+// it left a handle without any access.
+static ACCESS_MASK new_file_access(ACCESS_MASK desired) {
+    if (desired & MAXIMUM_ALLOWED)
+        return (desired & ~MAXIMUM_ALLOWED) | FILE_ALL_ACCESS;
+
+    return desired;
+}
+
+// The creator has a new file open before anyone else can find it: the sharing is for it to say.
+static void share_new_file(PIRP Irp, file_ref* fileref) {
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+
+    IoSetShareAccess(new_file_access(IrpSp->Parameters.Create.SecurityContext->DesiredAccess), IrpSp->Parameters.Create.ShareAccess,
+                     IrpSp->FileObject, &fileref->fcb->share_access);
+    InterlockedIncrement(&fileref->open_count);
+}
+
 static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr_->fcb_lock) _In_ device_extension* Vcb, _In_ PUNICODE_STRING fpus,
                              _In_ file_ref* parfileref, _In_ ULONG options, _In_reads_bytes_opt_(ealen) FILE_FULL_EA_INFORMATION* ea, _In_ ULONG ealen,
-                             _Out_ file_ref** pfr, bool case_sensitive, _In_ LIST_ENTRY* rollback) {
+                             _Out_ file_ref** pfr, bool case_sensitive, bool open, _In_ LIST_ENTRY* rollback) {
     NTSTATUS Status;
     fcb* fcb;
     ULONG utf8len;
@@ -2681,6 +2699,9 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
     /* Only now: the fcb is on the dirty list since mark_fcb_dirty above, and a failure before this point (the
      * name taken meanwhile, add_dir_child out of memory) reaps the fileref but leaves the fcb there. Not deleted,
      * the next commit wrote its inode with no directory entry: btrfs check "link count wrong". */
+    if (open)
+        share_new_file(Irp, fileref);
+
     fcb->deleted = false;
 
     fileref->parent = parfileref;
@@ -2783,7 +2804,7 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
 
         SeUnlockSubjectContext(&IrpSp->Parameters.Create.SecurityContext->AccessState->SubjectSecurityContext);
 
-        Status = file_create2(Irp, Vcb, &fpus2, parfileref, options, NULL, 0, &newpar, case_sensitive, rollback);
+        Status = file_create2(Irp, Vcb, &fpus2, parfileref, options, NULL, 0, &newpar, case_sensitive, false, rollback);
 
         // (a collision is no failure: someone else has just created the file, and newpar is that one)
         if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_COLLISION) {
@@ -3039,6 +3060,7 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
     dc->fileref = fileref;
     fileref->dc = dc;
     fileref->parent = (struct _file_ref*)parfileref;
+    share_new_file(Irp, fileref);
     fcb->deleted = false;
 
     InsertHeadList(&parfileref->fcb->dir_children_index, &dc->list_entry_index);
@@ -3091,27 +3113,30 @@ static __inline bool called_from_lxss() {
 #define called_from_lxss() false
 #endif
 
-// The access a newly created file or stream is opened with: what its creator asked for, the parent's
-// access check having allowed the create. MAXIMUM_ALLOWED asks for all of it - passed on as it is,
-// it left a handle without any access.
-static ACCESS_MASK new_file_access(ACCESS_MASK desired) {
-    if (desired & MAXIMUM_ALLOWED)
-        return (desired & ~MAXIMUM_ALLOWED) | FILE_ALL_ACCESS;
+// An open that fails after all gives up its share of the file, and its reference. Was the file deleted meanwhile, by
+// someone who had it open as well, then it's for the last one to delete it: drv_create does, with the lock for it.
+static void unshare_file(PFILE_OBJECT FileObject, file_ref* fileref, open_context* ctx) {
+    bool last;
 
-    return desired;
+    ExAcquireResourceExclusiveLite(fileref->fcb->Header.Resource, true);
+    IoRemoveShareAccess(FileObject, &fileref->fcb->share_access);
+    last = InterlockedDecrement(&fileref->open_count) == 0 && fileref->delete_on_close && !fileref->deleted;
+    ExReleaseResourceLite(fileref->fcb->Header.Resource);
+
+    if (last)
+        ctx->fileref = fileref;
+    else
+        free_fileref(fileref);
 }
 
 /* Undoes a successful open_file3 or file_create, when the create fails after all: the I/O manager sends
  * no close for a create that fails, and the counts taken stayed for good. With Vcb->open_files above
  * zero, a dismounted or removed volume was never freed, nor the device it was mounted on (harness F17:
  * fcb_load_csums failing under Driver Verifier's low-resources simulation). */
-static void undo_open(device_extension* Vcb, PFILE_OBJECT FileObject) {
+static void undo_open(device_extension* Vcb, PFILE_OBJECT FileObject, open_context* ctx) {
     ccb* ccb = FileObject->FsContext2;
     file_ref* fileref = ccb->fileref;
 
-    IoRemoveShareAccess(FileObject, &fileref->fcb->share_access);
-
-    InterlockedDecrement(&fileref->open_count);
     InterlockedDecrement(&Vcb->open_files);
 
     FileObject->FsContext = NULL;
@@ -3123,12 +3148,12 @@ static void undo_open(device_extension* Vcb, PFILE_OBJECT FileObject) {
 
     ExFreePool(ccb);
 
-    free_fileref(fileref);
+    unshare_file(FileObject, fileref, ctx);
 }
 
 static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lock_held_(_Curr_->fcb_lock) device_extension* Vcb,
                             PFILE_OBJECT FileObject, file_ref* related, bool loaded_related, PUNICODE_STRING fnus, ULONG disposition, ULONG options,
-                            file_ref** existing_fileref, LIST_ENTRY* rollback) {
+                            file_ref** existing_fileref, LIST_ENTRY* rollback, open_context* ctx) {
     NTSTATUS Status;
     file_ref *fileref, *parfileref = NULL;
     ULONG i, j;
@@ -3139,9 +3164,6 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
     POOL_TYPE pool_type = IrpSp->Flags & SL_OPEN_PAGING_FILE ? NonPagedPool : PagedPool;
     ECP_LIST* ecp_list;
     ATOMIC_CREATE_ECP_CONTEXT* acec = NULL;
-#ifdef DEBUG_FCB_REFCOUNTS
-    LONG oc;
-#endif
 
     TRACE("(%p, %p, %p, %.*S, %lx, %lx)\n", Irp, Vcb, FileObject, (int)(fnus->Length / sizeof(WCHAR)), fnus->Buffer, disposition, options);
 
@@ -3273,9 +3295,6 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
 
         // the stream's file, with a reference that is ours to give up (the directory's stays in parfileref)
         free_fileref(streampar);
-
-        IoSetShareAccess(new_file_access(IrpSp->Parameters.Create.SecurityContext->DesiredAccess), IrpSp->Parameters.Create.ShareAccess,
-                         FileObject, &fileref->fcb->share_access);
     } else {
         ACCESS_MASK granted_access;
 
@@ -3311,7 +3330,7 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
         }
 
         Status = file_create2(Irp, Vcb, &fpus, parfileref, options, Irp->AssociatedIrp.SystemBuffer, IrpSp->Parameters.Create.EaLength,
-                              &fileref, IrpSp->Flags & SL_CASE_SENSITIVE, rollback);
+                              &fileref, IrpSp->Flags & SL_CASE_SENSITIVE, true, rollback);
 
         if (Status == STATUS_OBJECT_NAME_COLLISION) {
             *existing_fileref = fileref;
@@ -3320,8 +3339,6 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
             ERR("file_create2 returned %08lx\n", Status);
             goto end;
         }
-
-        IoSetShareAccess(new_file_access(IrpSp->Parameters.Create.SecurityContext->DesiredAccess), IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access);
 
         send_notification_fileref(fileref, options & FILE_DIRECTORY_FILE ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED, NULL);
         queue_notification_fcb(fileref->parent, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED, NULL);
@@ -3342,7 +3359,8 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
             ExReleaseResourceLite(parfileref->fcb->Header.Resource);
         }
 
-        free_fileref(fileref);
+        FileObject->FsContext = NULL;
+        unshare_file(FileObject, fileref, ctx);
         goto end;
     }
 
@@ -3363,12 +3381,6 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
     ccb->reserving = false;
     ccb->lxss = called_from_lxss();
 
-#ifdef DEBUG_FCB_REFCOUNTS
-    oc = InterlockedIncrement(&fileref->open_count);
-    ERR("fileref %p: open_count now %i\n", fileref, oc);
-#else
-    InterlockedIncrement(&fileref->open_count);
-#endif
     InterlockedIncrement(&Vcb->open_files);
 
     FileObject->FsContext2 = ccb;
@@ -3399,7 +3411,7 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
                     ExReleaseResourceLite(parfileref->fcb->Header.Resource);
                 }
 
-                undo_open(Vcb, FileObject); // (frees fileref, the ccb's)
+                undo_open(Vcb, FileObject, ctx); // (frees fileref, the ccb's)
                 return Status;
             }
         }
@@ -4000,12 +4012,6 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
         fileref->fcb->Header.Flags2 |= FSRTL_FLAG2_IS_PAGING_FILE;
     }
 
-#ifdef DEBUG_FCB_REFCOUNTS
-    LONG oc = InterlockedIncrement(&fileref->open_count);
-    ERR("fileref %p: open_count now %i\n", fileref, oc);
-#else
-    InterlockedIncrement(&fileref->open_count);
-#endif
     InterlockedIncrement(&Vcb->open_files);
 
     return STATUS_SUCCESS;
@@ -4031,117 +4037,25 @@ static NTSTATUS reserve_oplock(PIRP Irp, file_ref* fileref) {
     return NT_SUCCESS(Status) ? STATUS_SUCCESS : Status;
 }
 
+// The holder of the oplock has answered (or the open was cancelled). This runs in the holder's thread, which may have
+// locks of the driver: drv_create waits for it, and then opens the file.
 static void __stdcall oplock_complete(PVOID Context, PIRP Irp) {
-    NTSTATUS Status;
-    LIST_ENTRY rollback;
-    bool skip_lock;
-    oplock_context* ctx = Context;
-    device_extension* Vcb = ctx->Vcb;
-    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
-    PFILE_OBJECT FileObject = IrpSp->FileObject;
-    file_ref* sf;
+    open_context* ctx = Context;
 
-    TRACE("(%p, %p)\n", Context, Irp);
-
-    InitializeListHead(&rollback);
-
-    skip_lock = ExIsResourceAcquiredExclusiveLite(&Vcb->tree_lock);
-
-    if (!skip_lock)
-        ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
-
-    ExAcquireResourceSharedLite(&Vcb->fileref_lock, true);
-
-    // no lock was held while the holder was waited for: the file might have been deleted
-    Status = STATUS_SUCCESS;
-    for (sf = ctx->fileref; sf; sf = sf->parent) {
-        if (sf->delete_on_close || sf->deleted)
-            Status = STATUS_DELETE_PENDING;
-    }
-
-    if (NT_SUCCESS(Status))
-        Status = IoCheckShareAccess(ctx->granted_access, IrpSp->Parameters.Create.ShareAccess,
-                                    FileObject, &ctx->fileref->fcb->share_access, true);
-
-    if (!NT_SUCCESS(Status)) {
-        if (Status != STATUS_SHARING_VIOLATION && Status != STATUS_DELETE_PENDING)
-            WARN("IoCheckShareAccess failed, returning %08lx\n", Status);
-
-        free_fileref(ctx->fileref);
-    } else {
-        // FIXME - trans
-        Status = open_file3(Vcb, Irp, ctx->granted_access, ctx->fileref, &rollback);
-
-        if (!NT_SUCCESS(Status)) {
-            IoRemoveShareAccess(FileObject, &ctx->fileref->fcb->share_access);
-
-            free_fileref(ctx->fileref);
-            do_rollback(ctx->Vcb, &rollback);
-        } else {
-            clear_rollback(&rollback);
-
-            Status = reserve_oplock(Irp, ctx->fileref);
-            if (!NT_SUCCESS(Status))
-                undo_open(Vcb, FileObject); // (frees fileref)
-        }
-    }
-
-    ExReleaseResourceLite(&Vcb->fileref_lock);
-
-    if (Status == STATUS_SUCCESS) {
-        fcb* fcb2;
-        bool skip_fcb_lock;
-
-        IrpSp->Parameters.Create.SecurityContext->AccessState->PreviouslyGrantedAccess |= ctx->granted_access;
-        IrpSp->Parameters.Create.SecurityContext->AccessState->RemainingDesiredAccess &= ~(ctx->granted_access | MAXIMUM_ALLOWED);
-
-        if (!FileObject->Vpb)
-            FileObject->Vpb = Vcb->devobj->Vpb;
-
-        fcb2 = FileObject->FsContext;
-
-        if (fcb2->ads) {
-            struct _ccb* ccb2 = FileObject->FsContext2;
-
-            fcb2 = ccb2->fileref->parent->fcb;
-        }
-
-        skip_fcb_lock = ExIsResourceAcquiredExclusiveLite(fcb2->Header.Resource);
-
-        if (!skip_fcb_lock)
-            ExAcquireResourceExclusiveLite(fcb2->Header.Resource, true);
-
-        Status = fcb_load_csums(Vcb, fcb2, Irp);
-
-        if (!skip_fcb_lock)
-            ExReleaseResourceLite(fcb2->Header.Resource);
-
-        if (!NT_SUCCESS(Status))
-            undo_open(Vcb, FileObject);
-    }
-
-    if (!skip_lock)
-        ExReleaseResourceLite(&Vcb->tree_lock);
-
-    // FIXME - call free_trans if failed and within transaction
-
-    Irp->IoStatus.Status = Status;
-    IoCompleteRequest(Irp, NT_SUCCESS(Status) ? IO_DISK_INCREMENT : IO_NO_INCREMENT);
-
-    ctx->Status = Status;
-
+    ctx->Status = Irp->IoStatus.Status;
     KeSetEvent(&ctx->event, 0, false);
 }
 
 static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, file_ref* fileref, ACCESS_MASK* granted_access,
                            PFILE_OBJECT FileObject, UNICODE_STRING* fn, ULONG options, PIRP Irp, LIST_ENTRY* rollback,
-                           oplock_context** opctx) {
+                           open_context* ctx) {
     NTSTATUS Status;
     file_ref* sf;
-    bool readonly, underway = false;
+    bool readonly, underway = false, is_batch_oplock, is_handle_oplock = false;
+    bool empties = RequestedDisposition == FILE_SUPERSEDE || RequestedDisposition == FILE_OVERWRITE || RequestedDisposition == FILE_OVERWRITE_IF;
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
 
-    if (RequestedDisposition == FILE_SUPERSEDE || RequestedDisposition == FILE_OVERWRITE || RequestedDisposition == FILE_OVERWRITE_IF) {
+    if (empties) {
         LARGE_INTEGER zero;
 
         if (fileref->fcb->type == BTRFS_FT_DIR || is_subvol_readonly(fileref->fcb->subvol, Irp)) {
@@ -4277,120 +4191,105 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
         goto end;
     }
 
-    if (fileref->open_count > 0) {
-        oplock_context* ctx;
-        bool is_batch_oplock = false, is_handle_oplock = false;
+    // From the look at the sharing and the oplocks until this open counts, nobody else may open the file (which can have
+    // other names), get an oplock or close it.
+    ExAcquireResourceExclusiveLite(fileref->fcb->Header.Resource, true);
 
-        // Batch and filter oplocks come before the share check. IoCheckShareAccess notes the sharing in the file
-        // object, and with that there FsRtl doesn't break a filter oplock, though the file is opened for writing.
-        is_batch_oplock = FsRtlCurrentBatchOplock(fcb_oplock(fileref->fcb));
-
-        if (!is_batch_oplock) {
-            Status = IoCheckShareAccess(*granted_access, IrpSp->Parameters.Create.ShareAccess,
-                                        FileObject, &fileref->fcb->share_access, false);
-
-            if (!NT_SUCCESS(Status) && Status != STATUS_SHARING_VIOLATION) {
-                WARN("IoCheckShareAccess failed, returning %08lx\n", Status);
-                goto end;
-            }
-
-            if (Status == STATUS_SHARING_VIOLATION) {
-                if (fFsRtlCurrentOplockH && !(IrpSp->Parameters.Create.Options & FILE_COMPLETE_IF_OPLOCKED))
-                    is_handle_oplock = fFsRtlCurrentOplockH(fcb_oplock(fileref->fcb));
-
-                if (!is_handle_oplock) {
-                    TRACE("IoCheckShareAccess failed, returned %08lx\n", Status);
-                    goto end;
-                }
-            }
+    for (sf = fileref; sf; sf = sf->parent) {
+        if (sf->delete_on_close || sf->deleted) {
+            Status = STATUS_DELETE_PENDING;
+            goto unlock;
         }
+    }
 
-        ctx = ExAllocatePoolWithTag(NonPagedPool, sizeof(oplock_context), ALLOC_TAG);
-        if (!ctx) {
-            ERR("out of memory\n");
-            Status = STATUS_INSUFFICIENT_RESOURCES;
-            goto end;
+    // Batch and filter oplocks come before the share check. IoCheckShareAccess notes the sharing in the file
+    // object, and with that there FsRtl doesn't break a filter oplock, though the file is opened for writing.
+    is_batch_oplock = FsRtlCurrentBatchOplock(fcb_oplock(fileref->fcb));
+
+    if (!is_batch_oplock) {
+        Status = IoCheckShareAccess(*granted_access, IrpSp->Parameters.Create.ShareAccess,
+                                    FileObject, &fileref->fcb->share_access, false);
+
+        if (Status == STATUS_SHARING_VIOLATION && fFsRtlCurrentOplockH && !(IrpSp->Parameters.Create.Options & FILE_COMPLETE_IF_OPLOCKED))
+            is_handle_oplock = fFsRtlCurrentOplockH(fcb_oplock(fileref->fcb));
+
+        if (!NT_SUCCESS(Status) && !is_handle_oplock) {
+            TRACE("IoCheckShareAccess failed, returning %08lx\n", Status);
+            goto unlock;
         }
+    }
 
-        ctx->Vcb = Vcb;
-        ctx->granted_access = *granted_access;
-        ctx->fileref = fileref;
-        KeInitializeEvent(&ctx->event, NotificationEvent, false);
+    KeInitializeEvent(&ctx->event, NotificationEvent, false);
 
-        if (is_handle_oplock) {
-            Status = fFsRtlOplockBreakH(fcb_oplock(fileref->fcb), Irp, 0, ctx,
-                                        oplock_complete, NULL);
-        } else {
-            PIO_SECURITY_CONTEXT sc = IrpSp->Parameters.Create.SecurityContext;
-            ACCESS_MASK desired = sc->DesiredAccess;
+    if (is_handle_oplock) {
+        Status = fFsRtlOplockBreakH(fcb_oplock(fileref->fcb), Irp, 0, ctx, oplock_complete, NULL);
+    } else {
+        PIO_SECURITY_CONTEXT sc = IrpSp->Parameters.Create.SecurityContext;
+        ACCESS_MASK desired = sc->DesiredAccess;
 
-            // FsRtl goes by the access asked for: an open that empties the file writes, whatever it asks for.
-            // (sc is the I/O manager's, and valid until drv_create returns, also if Irp has been completed.)
-            if (RequestedDisposition == FILE_SUPERSEDE || RequestedDisposition == FILE_OVERWRITE || RequestedDisposition == FILE_OVERWRITE_IF)
-                sc->DesiredAccess |= FILE_WRITE_DATA;
+        // FsRtl goes by the access asked for: an open that empties the file writes, whatever it asks for.
+        if (empties)
+            sc->DesiredAccess |= FILE_WRITE_DATA;
 
-            Status = FsRtlCheckOplock(fcb_oplock(fileref->fcb), Irp, ctx, oplock_complete, NULL);
+        Status = FsRtlCheckOplock(fcb_oplock(fileref->fcb), Irp, ctx, oplock_complete, NULL);
 
-            sc->DesiredAccess = desired;
-        }
+        sc->DesiredAccess = desired;
+    }
 
-        if (Status == STATUS_PENDING) {
-            *opctx = ctx;
-            return Status;
-        }
+    if (Status == STATUS_PENDING) {
+        ExReleaseResourceLite(fileref->fcb->Header.Resource);
+        ctx->fileref = fileref; // (keeps the reference)
+        return Status;
+    }
 
-        ExFreePool(ctx);
+    // FILE_COMPLETE_IF_OPLOCKED: the open doesn't wait for the holder, but the caller is told
+    underway = Status == STATUS_OPLOCK_BREAK_IN_PROGRESS;
 
-        // FILE_COMPLETE_IF_OPLOCKED: the open doesn't wait for the holder, but the caller is told
-        underway = Status == STATUS_OPLOCK_BREAK_IN_PROGRESS;
+    if (!NT_SUCCESS(Status)) {
+        WARN("%s returned %08lx\n", is_handle_oplock ? "FsRtlOplockBreakH" : "FsRtlCheckOplock", Status);
+        goto unlock;
+    }
 
-        if (!NT_SUCCESS(Status)) {
-            if (is_handle_oplock)
-                WARN("FsRtlOplockBreakH returned %08lx\n", Status);
-            else
-                WARN("FsRtlCheckOplock returned %08lx\n", Status);
+    if (is_handle_oplock && underway) {
+        Status = STATUS_SHARING_VIOLATION;
+        goto unlock;
+    }
 
-            goto end;
-        }
+    Status = IoCheckShareAccess(*granted_access, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access, true);
 
-        if (is_batch_oplock || is_handle_oplock) {
-            if (is_handle_oplock && underway) {
-                Status = STATUS_SHARING_VIOLATION;
-                goto end;
-            }
+    if (NT_SUCCESS(Status))
+        InterlockedIncrement(&fileref->open_count);
+    else {
+        TRACE("IoCheckShareAccess failed, returning %08lx\n", Status);
 
-            Status = IoCheckShareAccess(*granted_access, IrpSp->Parameters.Create.ShareAccess,
-                                        FileObject, &fileref->fcb->share_access,
-                                        false);
-            if (!NT_SUCCESS(Status)) {
-                TRACE("IoCheckShareAccess failed, returning %08lx\n", Status);
+        if (underway)
+            Irp->IoStatus.Information = FILE_OPBATCH_BREAK_UNDERWAY;
+    }
 
-                if (underway)
-                    Irp->IoStatus.Information = FILE_OPBATCH_BREAK_UNDERWAY;
+unlock:
+    ExReleaseResourceLite(fileref->fcb->Header.Resource);
 
-                goto end;
-            }
-        }
-
-        IoUpdateShareAccess(FileObject, &fileref->fcb->share_access);
-    } else
-        IoSetShareAccess(*granted_access, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access);
+    if (!NT_SUCCESS(Status))
+        goto end;
 
     Status = open_file3(Vcb, Irp, *granted_access, fileref, rollback);
 
-    if (!NT_SUCCESS(Status))
-        IoRemoveShareAccess(FileObject, &fileref->fcb->share_access);
-    else if (underway)
-        Status = STATUS_OPLOCK_BREAK_IN_PROGRESS;
-    else {
-        Status = reserve_oplock(Irp, fileref);
-
-        if (!NT_SUCCESS(Status)) {
-            clear_rollback(rollback); // the file stays as it is now, overwritten or not
-            undo_open(Vcb, FileObject); // (frees fileref)
-            return Status;
-        }
+    if (!NT_SUCCESS(Status)) {
+        unshare_file(FileObject, fileref, ctx); // (frees fileref)
+        return Status;
     }
+
+    if (underway)
+        return STATUS_OPLOCK_BREAK_IN_PROGRESS;
+
+    Status = reserve_oplock(Irp, fileref);
+
+    if (!NT_SUCCESS(Status)) {
+        clear_rollback(rollback); // the file stays as it is now, overwritten or not
+        undo_open(Vcb, FileObject, ctx); // (frees fileref)
+    }
+
+    return Status;
 
 end:
     if (!NT_SUCCESS(Status))
@@ -4730,7 +4629,7 @@ NTSTATUS open_fileref_by_inode(_Requires_exclusive_lock_held_(_Curr_->fcb_lock) 
 }
 
 static NTSTATUS open_file(PDEVICE_OBJECT DeviceObject, _Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, PIRP Irp,
-                          LIST_ENTRY* rollback, oplock_context** opctx) {
+                          LIST_ENTRY* rollback, open_context* ctx) {
     PFILE_OBJECT FileObject = NULL;
     ULONG RequestedDisposition;
     ULONG options;
@@ -4966,11 +4865,11 @@ loaded:
 
     if (NT_SUCCESS(Status)) { // file already exists
         Status = open_file2(Vcb, RequestedDisposition, fileref, &granted_access, FileObject, &fn,
-                            options, Irp, rollback, opctx);
+                            options, Irp, rollback, ctx);
     } else {
         file_ref* existing_file = NULL;
 
-        Status = file_create(Irp, Vcb, FileObject, related, loaded_related, &fn, RequestedDisposition, options, &existing_file, rollback);
+        Status = file_create(Irp, Vcb, FileObject, related, loaded_related, &fn, RequestedDisposition, options, &existing_file, rollback, ctx);
 
         if (Status == STATUS_OBJECT_NAME_COLLISION && RequestedDisposition == FILE_CREATE)
             free_fileref(existing_file);
@@ -4978,14 +4877,14 @@ loaded:
             fileref = existing_file;
 
             Status = open_file2(Vcb, RequestedDisposition, fileref, &granted_access, FileObject, &fn,
-                                options, Irp, rollback, opctx);
+                                options, Irp, rollback, ctx);
         } else {
             if (NT_SUCCESS(Status)) {
                 Status = reserve_oplock(Irp, ((struct _ccb*)FileObject->FsContext2)->fileref);
 
                 if (!NT_SUCCESS(Status)) {
                     clear_rollback(rollback); // the new file stays
-                    undo_open(Vcb, FileObject);
+                    undo_open(Vcb, FileObject, ctx);
                 }
             }
 
@@ -5024,7 +4923,7 @@ exit:
         ExReleaseResourceLite(fcb2->Header.Resource);
 
         if (!NT_SUCCESS(Status2)) {
-            undo_open(Vcb, FileObject);
+            undo_open(Vcb, FileObject, ctx);
             Status = Status2;
         }
     } else if (Status != STATUS_REPARSE && Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_OBJECT_PATH_NOT_FOUND)
@@ -5117,6 +5016,39 @@ static bool has_manage_volume_privilege(ACCESS_STATE* access_state, KPROCESSOR_M
     return SePrivilegeCheck(&privset, &access_state->SubjectSecurityContext, processor_mode) ? true : false;
 }
 
+// deletes a file whose deletion was left to an open that failed: see unshare_file
+static void delete_abandoned(device_extension* Vcb, file_ref* fileref, PIRP Irp) {
+    fcb* fcb = fileref->fcb;
+    bool is_subvol = fileref->parent && fcb->subvol != fileref->parent->fcb->subvol; // (needs tree_lock exclusively)
+
+    ExAcquireResourceExclusiveLite(&Vcb->fileref_lock, true);
+
+    if (fileref->open_count == 0 && !fileref->deleted && !is_subvol && fileref != Vcb->root_fileref &&
+        (fcb->type != BTRFS_FT_DIR || fcb->inode_item.size == 0)) {
+        LIST_ENTRY rollback;
+        NTSTATUS Status;
+
+        InitializeListHead(&rollback);
+
+        if (fcb->ads)
+            send_notification_fileref(fileref->parent, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED, &fileref->dc->name);
+        else
+            send_notification_fileref(fileref, fcb->type == BTRFS_FT_DIR ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED, NULL);
+
+        Status = delete_fileref(fileref, NULL, fcb->inode_item.nlink <= 1 && keep_while_mapped(fcb), Irp, &rollback);
+        if (NT_SUCCESS(Status))
+            clear_rollback(&rollback);
+        else {
+            ERR("delete_fileref returned %08lx\n", Status);
+            do_rollback(Vcb, &rollback);
+        }
+    }
+
+    ExReleaseResourceLite(&Vcb->fileref_lock);
+
+    free_fileref(fileref);
+}
+
 _Dispatch_type_(IRP_MJ_CREATE)
 _Function_class_(DRIVER_DISPATCH)
 NTSTATUS __stdcall drv_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
@@ -5124,7 +5056,7 @@ NTSTATUS __stdcall drv_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     PIO_STACK_LOCATION IrpSp;
     device_extension* Vcb = DeviceObject->DeviceExtension;
     bool top_level, locked = false;
-    oplock_context* opctx = NULL;
+    open_context ctx;
 
     FsRtlEnterFileSystem();
 
@@ -5148,6 +5080,7 @@ NTSTATUS __stdcall drv_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         goto exit;
     }
 
+again:
     if (!(Vcb->Vpb->Flags & VPB_MOUNTED)) {
         Status = STATUS_DEVICE_NOT_READY;
         goto exit;
@@ -5307,7 +5240,8 @@ NTSTATUS __stdcall drv_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         if (IrpSp->Parameters.Create.Options & FILE_WRITE_THROUGH)
             IrpSp->FileObject->Flags |= FO_WRITE_THROUGH;
 
-        Status = open_file(DeviceObject, Vcb, Irp, &rollback, &opctx);
+        ctx.fileref = NULL;
+        Status = open_file(DeviceObject, Vcb, Irp, &rollback, &ctx);
 
         if (!NT_SUCCESS(Status))
             do_rollback(Vcb, &rollback);
@@ -5316,8 +5250,44 @@ NTSTATUS __stdcall drv_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
 
         ExReleaseResourceLite(&Vcb->fileref_lock);
 
+        if (ctx.fileref && Status != STATUS_PENDING)
+            delete_abandoned(Vcb, ctx.fileref, Irp);
+
         if (!skip_lock)
             ExReleaseResourceLite(&Vcb->tree_lock);
+
+        // Someone has an oplock on the file: the open starts over, without locks, when they have answered. What the
+        // file is then, whether it's still there and who else has it open is all looked up again.
+        if (Status == STATUS_PENDING) {
+            bool removing;
+
+            InterlockedIncrement(&Vcb->open_files); // so that no close frees the volume meanwhile
+            ExReleaseResourceLite(&Vcb->load_lock);
+            locked = false;
+
+            KeWaitForSingleObject(&ctx.event, Executive, KernelMode, false, NULL);
+
+            IrpSp->Control &= ~SL_PENDING_RETURNED; // (FsRtl's; it's completed here)
+            Irp->IoStatus.Information = 0;
+            Status = ctx.Status;
+
+            if (Vcb->Vpb->Flags & VPB_MOUNTED)
+                free_fileref(ctx.fileref);
+
+            removing = Vcb->removing;
+            if (InterlockedDecrement(&Vcb->open_files) == 0 && Vcb->removing) {
+                removing = true;
+                uninit(Vcb);
+            }
+
+            if (NT_SUCCESS(Status) && removing)
+                Status = STATUS_ACCESS_DENIED;
+
+            if (!NT_SUCCESS(Status))
+                goto exit;
+
+            goto again;
+        }
 
         // a new or emptied file's write-through handle: that is on the disk already when the call returns
         if ((Status == STATUS_SUCCESS || Status == STATUS_OPLOCK_BREAK_IN_PROGRESS) && !skip_lock && top_level &&
@@ -5326,19 +5296,11 @@ NTSTATUS __stdcall drv_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     }
 
 exit:
-    if (Status != STATUS_PENDING) {
-        Irp->IoStatus.Status = Status;
-        IoCompleteRequest(Irp, NT_SUCCESS(Status) ? IO_DISK_INCREMENT : IO_NO_INCREMENT);
-    }
+    Irp->IoStatus.Status = Status;
+    IoCompleteRequest(Irp, NT_SUCCESS(Status) ? IO_DISK_INCREMENT : IO_NO_INCREMENT);
 
     if (locked)
         ExReleaseResourceLite(&Vcb->load_lock);
-
-    if (Status == STATUS_PENDING) {
-        KeWaitForSingleObject(&opctx->event, Executive, KernelMode, false, NULL);
-        Status = opctx->Status;
-        ExFreePool(opctx);
-    }
 
     TRACE("create returning %08lx\n", Status);
 

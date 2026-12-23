@@ -2887,8 +2887,8 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
     Status = STATUS_SUCCESS;
 
 exit:
-    // The handle's oplock ends, or this is its answer to a break. Whoever waits for that goes on at once (an open even
-    // within this call), and must find the handle gone: so it's after the share access and open_count, with no lock held.
+    // The handle's oplock ends, or this is its answer to a break. Whoever waits for that goes on at once,
+    // and must find the handle gone: so it's after the share access and open_count, with no lock held.
     if (handle_closed) {
         FsRtlCheckOplock(fcb_oplock(fcb), Irp, NULL, NULL, NULL);
 
