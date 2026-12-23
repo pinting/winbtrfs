@@ -86,6 +86,7 @@ image after the test.
 | `1d00d311` | Volumes formatted in the same second got the same UUIDs: Windows and Linux took them for one. | The UUIDs were made from the time in seconds. | Code review, B2 |
 | `c2ef68c5` | A program that removed or replaced its own reparse point could remove another's instead, and with it the file's data. | The tag and the GUID that the caller has to name weren't compared with those of the file. | B3 |
 | `f16f25c5`, `cf7180ea` | The Properties page changed what the user hadn't touched: other permissions and flags of several selected files, and owners or groups from 2147483648 on. | A mask was replaced instead of changed; numbers were read as signed. | Code review |
+| `657bebb7` | Shrinking a device after another one had been removed could remove it from the file system as well, or failed with "disk full". | A flag of the removal was still set. | Code review, B18 |
 
 ## Crashes and hangs
 
