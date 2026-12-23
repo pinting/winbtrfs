@@ -5168,6 +5168,7 @@ static NTSTATUS resize_device(device_extension* Vcb, void* data, ULONG len, PIRP
             }
 
             Vcb->balance.paused = false;
+            Vcb->balance.removing = false; // (is still set if a device was removed before)
             Vcb->balance.shrinking = true;
             Vcb->balance.stopping = false;
             Vcb->balance.status = STATUS_SUCCESS;
