@@ -657,13 +657,12 @@ _Function_class_(IO_COMPLETION_ROUTINE)
 static NTSTATUS __stdcall scrub_read_completion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID conptr) {
     scrub_context_stripe* stripe = conptr;
     scrub_context* context = (scrub_context*)stripe->context;
-    ULONG left = InterlockedDecrement(&context->stripes_left);
 
     UNUSED(DeviceObject);
 
-    stripe->iosb = Irp->IoStatus;
+    stripe->iosb = Irp->IoStatus; // first: the last one to count down lets the stripes be freed
 
-    if (left == 0)
+    if (InterlockedDecrement(&context->stripes_left) == 0)
         KeSetEvent(&context->Event, 0, false);
 
     return STATUS_MORE_PROCESSING_REQUIRED;
@@ -1690,13 +1689,12 @@ _Function_class_(IO_COMPLETION_ROUTINE)
 static NTSTATUS __stdcall scrub_read_completion_raid56(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID conptr) {
     scrub_context_raid56_stripe* stripe = conptr;
     scrub_context_raid56* context = (scrub_context_raid56*)stripe->context;
-    LONG left = InterlockedDecrement(&context->stripes_left);
 
     UNUSED(DeviceObject);
 
-    stripe->iosb = Irp->IoStatus;
+    stripe->iosb = Irp->IoStatus; // first: the last one to count down lets the stripes be freed
 
-    if (left == 0)
+    if (InterlockedDecrement(&context->stripes_left) == 0)
         KeSetEvent(&context->Event, 0, false);
 
     return STATUS_MORE_PROCESSING_REQUIRED;
