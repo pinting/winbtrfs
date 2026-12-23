@@ -1365,6 +1365,64 @@ static void remove_orphan(send_context* context) {
     context->lastinode.o = NULL;
 }
 
+/* The current directory may have to go into one that is still inside it, and will be moved out later (a/b becomes b/a).
+ * That one gets a temporary name then. */
+static NTSTATUS break_cycle(send_context* context, send_dir* target) {
+    while (true) {
+        NTSTATUS Status;
+        send_dir *sd = target, *moving = NULL;
+        ref* r;
+
+        while (sd && sd != context->lastinode.sd) {
+            if (!moving && sd->parent && sd->inode != BTRFS_FIRST_FREE_OBJECTID) {
+                struct btrfs_key searchkey;
+                traverse_ptr tp;
+
+                searchkey.objectid = sd->inode;
+                searchkey.type = BTRFS_INODE_REF_KEY;
+                searchkey.offset = 0xffffffffffffffff;
+
+                Status = find_item(context->Vcb, context->root, &tp, &searchkey, false, NULL);
+                if (!NT_SUCCESS(Status)) {
+                    ERR("find_item returned %08lx\n", Status);
+                    return Status;
+                }
+
+                if (tp.item->key.objectid != sd->inode || tp.item->key.type != BTRFS_INODE_REF_KEY || tp.item->key.offset != sd->parent->inode)
+                    moving = sd;
+            }
+
+            sd = sd->parent;
+        }
+
+        if (!sd) // not inside
+            return STATUS_SUCCESS;
+
+        if (!moving) {
+            ERR("directory %I64x would have to be moved into itself\n", context->lastinode.inode);
+            return STATUS_INTERNAL_ERROR;
+        }
+
+        r = ExAllocatePoolWithTag(PagedPool, offsetof(ref, name[0]) + moving->namelen, ALLOC_TAG);
+        if (!r) {
+            ERR("out of memory\n");
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        r->sd = moving->parent;
+        r->namelen = moving->namelen;
+        RtlCopyMemory(r->name, moving->name, moving->namelen);
+
+        Status = make_file_orphan(context, moving->inode, true, r);
+        ExFreePool(r);
+
+        if (!NT_SUCCESS(Status)) {
+            ERR("make_file_orphan returned %08lx\n", Status);
+            return Status;
+        }
+    }
+}
+
 static NTSTATUS flush_refs(send_context* context) {
     NTSTATUS Status;
     LIST_ENTRY* le;
@@ -1418,6 +1476,21 @@ static NTSTATUS flush_refs(send_context* context) {
         }
 
         if (r && or) {
+            Status = break_cycle(context, r->sd);
+            if (!NT_SUCCESS(Status)) {
+                ERR("break_cycle returned %08lx\n", Status);
+                return Status;
+            }
+
+            // (that may have changed where this one is)
+            if (!context->lastinode.o) {
+                Status = set_path(context, or->sd, or->name, or->namelen);
+                if (!NT_SUCCESS(Status)) {
+                    ERR("set_path returned %08lx\n", Status);
+                    return Status;
+                }
+            }
+
             if (context->lastinode.o) {
                 Status = found_path(context, r->sd, r->name, r->namelen);
                 if (!NT_SUCCESS(Status)) {
