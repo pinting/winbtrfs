@@ -2081,7 +2081,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
         tree_data *td, *listhead;
         int cmp;
         tree* t;
-        bool ignore = false;
+        bool ignore = false, exists;
 
         TRACE("(%I64x,%x,%I64x)\n", bi->key.objectid, bi->key.type, bi->key.offset);
 
@@ -2317,6 +2317,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
             }
 
             cmp = keycmp(bi->key, tp.item->key);
+            exists = cmp == 0 && !tp.item->ignore;
 
             if (cmp == -1) { // very first key in root
                 if (td) {
@@ -2353,7 +2354,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                 InsertHeadList(&tp.item->list_entry, &td->list_entry);
             }
 
-            if (bi->operation == Batch_DeleteInodeRef && cmp != 0 && Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_EXTENDED_IREF) {
+            if (bi->operation == Batch_DeleteInodeRef && !exists && Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_EXTENDED_IREF) {
                 Status = add_delete_inode_extref(Vcb, bi, &items);
                 if (!NT_SUCCESS(Status)) {
                     ERR("add_delete_inode_extref returned %08lx\n", Status);
