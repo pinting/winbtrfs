@@ -2862,7 +2862,7 @@ end4:
 
         if (!NT_SUCCESS(Status))
             break;
-    } while (stripe < stripe_end);
+    } while (stripe <= stripe_end);
 
     chunk_unlock_range(Vcb, c, run_start, run_end - run_start);
 
