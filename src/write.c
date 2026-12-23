@@ -2580,6 +2580,13 @@ NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads
         allowed_missing = c->chunk_item->num_stripes - 1;
     }
 
+    if (c->chunk_item->type & (BTRFS_BLOCK_GROUP_RAID0 | BTRFS_BLOCK_GROUP_RAID10 | BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6)) {
+        for (i = 0; i < c->chunk_item->num_stripes; i++) {
+            if (stripes[i].mdl)
+                stripes[i].mdl->MdlFlags |= MDL_PARTIAL; // IoFreeMdl unmaps it, if the device mapped it
+        }
+    }
+
     missing = 0;
     for (i = 0; i < c->chunk_item->num_stripes; i++) {
         if (!c->devices[i]->devobj)
@@ -2876,6 +2883,26 @@ void free_write_data_stripes(write_data_context* wtc) {
     LIST_ENTRY* le;
     PMDL last_mdl = NULL;
 
+    // the stripes' first: they describe pages of the others
+    le = wtc->stripes.Flink;
+    while (le != &wtc->stripes) {
+        write_data_stripe* stripe = CONTAINING_RECORD(le, write_data_stripe, list_entry);
+
+        if (stripe->mdl && stripe->mdl != last_mdl) {
+            if (stripe->mdl->MdlFlags & MDL_PAGES_LOCKED)
+                MmUnlockPages(stripe->mdl);
+
+            IoFreeMdl(stripe->mdl);
+        }
+
+        last_mdl = stripe->mdl;
+
+        if (stripe->Irp)
+            IoFreeIrp(stripe->Irp);
+
+        le = le->Flink;
+    }
+
     if (wtc->parity1_mdl) {
         if (wtc->parity1_mdl->MdlFlags & MDL_PAGES_LOCKED)
             MmUnlockPages(wtc->parity1_mdl);
@@ -2914,25 +2941,6 @@ void free_write_data_stripes(write_data_context* wtc) {
     if (wtc->scratch) {
         ExFreePool(wtc->scratch);
         wtc->scratch = NULL;
-    }
-
-    le = wtc->stripes.Flink;
-    while (le != &wtc->stripes) {
-        write_data_stripe* stripe = CONTAINING_RECORD(le, write_data_stripe, list_entry);
-
-        if (stripe->mdl && stripe->mdl != last_mdl) {
-            if (stripe->mdl->MdlFlags & MDL_PAGES_LOCKED)
-                MmUnlockPages(stripe->mdl);
-
-            IoFreeMdl(stripe->mdl);
-        }
-
-        last_mdl = stripe->mdl;
-
-        if (stripe->Irp)
-            IoFreeIrp(stripe->Irp);
-
-        le = le->Flink;
     }
 
     while (!IsListEmpty(&wtc->stripes)) {
