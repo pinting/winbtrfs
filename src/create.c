@@ -3744,6 +3744,68 @@ fail:
     return Status;
 }
 
+// Empties a file that others may have open, so with its lock: they may be writing. The cache has to hear of it as well,
+// or what the file held before would be there again when it grows.
+static NTSTATUS empty_file(device_extension* Vcb, PIRP Irp, file_ref* fileref, LIST_ENTRY* rollback) {
+    NTSTATUS Status;
+    fcb* fcb = fileref->fcb;
+    PFILE_OBJECT FileObject = IoGetCurrentIrpStackLocation(Irp)->FileObject;
+
+    ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+    if (fcb->ads) {
+        Status = stream_set_end_of_file_information(Vcb, 0, fcb, fileref, false);
+        if (!NT_SUCCESS(Status)) {
+            ERR("stream_set_end_of_file_information returned %08lx\n", Status);
+            goto end;
+        }
+    } else {
+        if (fcb->type == BTRFS_FT_SYMLINK)
+            symlink_to_file(fcb, fileref, NULL);
+
+        Status = truncate_file(fcb, 0, Irp, rollback);
+        if (!NT_SUCCESS(Status)) {
+            ERR("truncate_file returned %08lx\n", Status);
+            goto end;
+        }
+    }
+
+    if (Irp->Overlay.AllocationSize.QuadPart > 0) {
+        Status = extend_file(fcb, fileref, Irp->Overlay.AllocationSize.QuadPart, true, NULL, rollback);
+
+        if (!NT_SUCCESS(Status)) {
+            ERR("extend_file returned %08lx\n", Status);
+            goto end;
+        }
+    }
+
+    if (fcb->nonpaged->segment_object.DataSectionObject) {
+        CC_FILE_SIZES ccfs;
+
+        ccfs.AllocationSize = fcb->Header.AllocationSize;
+        ccfs.FileSize = fcb->Header.FileSize;
+        ccfs.ValidDataLength = fcb->Header.ValidDataLength;
+
+        FileObject->SectionObjectPointer = &fcb->nonpaged->segment_object;
+
+        try {
+            CcSetFileSizes(FileObject, &ccfs);
+        } except (EXCEPTION_EXECUTE_HANDLER) {
+            Status = GetExceptionCode();
+        }
+
+        FileObject->SectionObjectPointer = NULL; // (until it's open)
+
+        if (!NT_SUCCESS(Status))
+            ERR("CcSetFileSizes threw exception %08lx\n", Status);
+    }
+
+end:
+    ExReleaseResourceLite(fcb->Header.Resource);
+
+    return Status;
+}
+
 static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_access, file_ref* fileref, LIST_ENTRY* rollback) {
     NTSTATUS Status;
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
@@ -3767,31 +3829,9 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
         if (!fileref->fcb->ads && fileref->fcb->atts & ~IrpSp->Parameters.Create.FileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))
             return STATUS_ACCESS_DENIED;
 
-        if (fileref->fcb->ads) {
-            Status = stream_set_end_of_file_information(Vcb, 0, fileref->fcb, fileref, false);
-            if (!NT_SUCCESS(Status)) {
-                ERR("stream_set_end_of_file_information returned %08lx\n", Status);
-                return Status;
-            }
-        } else {
-            if (fileref->fcb->type == BTRFS_FT_SYMLINK)
-                symlink_to_file(fileref->fcb, fileref, NULL);
-
-            Status = truncate_file(fileref->fcb, 0, Irp, rollback);
-            if (!NT_SUCCESS(Status)) {
-                ERR("truncate_file returned %08lx\n", Status);
-                return Status;
-            }
-        }
-
-        if (Irp->Overlay.AllocationSize.QuadPart > 0) {
-            Status = extend_file(fileref->fcb, fileref, Irp->Overlay.AllocationSize.QuadPart, true, NULL, rollback);
-
-            if (!NT_SUCCESS(Status)) {
-                ERR("extend_file returned %08lx\n", Status);
-                return Status;
-            }
-        }
+        Status = empty_file(Vcb, Irp, fileref, rollback);
+        if (!NT_SUCCESS(Status))
+            return Status;
 
         if (!fileref->fcb->ads) {
             LIST_ENTRY* le;
@@ -4056,8 +4096,6 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
 
     if (empties) {
-        LARGE_INTEGER zero;
-
         if (fileref->fcb->type == BTRFS_FT_DIR || is_subvol_readonly(fileref->fcb->subvol, Irp)) {
             Status = STATUS_ACCESS_DENIED;
             goto end;
@@ -4065,12 +4103,6 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
 
         if (Vcb->readonly) {
             Status = STATUS_MEDIA_WRITE_PROTECTED;
-            goto end;
-        }
-
-        zero.QuadPart = 0;
-        if (!MmCanFileBeTruncated(&fileref->fcb->nonpaged->segment_object, &zero)) {
-            Status = STATUS_USER_MAPPED_FILE;
             goto end;
         }
     }
@@ -4253,6 +4285,17 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
     if (is_handle_oplock && underway) {
         Status = STATUS_SHARING_VIOLATION;
         goto unlock;
+    }
+
+    // (with the lock: while someone purges the file's cache, it can't be truncated either)
+    if (empties && fileref->fcb->Header.FileSize.QuadPart > 0) {
+        LARGE_INTEGER zero;
+
+        zero.QuadPart = 0;
+        if (!MmCanFileBeTruncated(&fileref->fcb->nonpaged->segment_object, &zero)) {
+            Status = STATUS_USER_MAPPED_FILE;
+            goto unlock;
+        }
     }
 
     Status = IoCheckShareAccess(*granted_access, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access, true);
