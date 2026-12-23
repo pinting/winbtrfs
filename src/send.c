@@ -79,6 +79,10 @@ typedef struct {
     KEVENT buffer_event;
     send_dir* root_dir;
     send_info* send;
+    traverse_ptr tp;  // where we are in root...
+    traverse_ptr tp2; // ...and in parent
+    bool ended1;
+    bool ended2;
 
     struct {
         uint64_t inode;
@@ -112,7 +116,7 @@ typedef struct {
 #define SEND_BUFFER_LENGTH 0x100000 // 1 MB
 
 static NTSTATUS find_send_dir(send_context* context, uint64_t dir, uint64_t generation, send_dir** psd, bool* added_dummy);
-static NTSTATUS wait_for_flush(send_context* context, traverse_ptr* tp1, traverse_ptr* tp2);
+static NTSTATUS wait_for_flush(send_context* context);
 
 static void send_command(send_context* context, uint16_t cmd) {
     struct btrfs_cmd_header* bsc = (struct btrfs_cmd_header*)&context->data[context->datalen];
@@ -1330,7 +1334,7 @@ static void remove_orphan(send_context* context) {
     context->lastinode.o = NULL;
 }
 
-static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_ptr* tp2) {
+static NTSTATUS flush_refs(send_context* context) {
     NTSTATUS Status;
     LIST_ENTRY* le;
     ref* newref = NULL;
@@ -1601,7 +1605,7 @@ static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_pt
             }
 
             if (context->datalen > SEND_BUFFER_LENGTH) {
-                Status = wait_for_flush(context, tp1, tp2);
+                Status = wait_for_flush(context);
                 if (!NT_SUCCESS(Status)) {
                     ERR("wait_for_flush returned %08lx\n", Status);
                     return Status;
@@ -1635,7 +1639,7 @@ static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_pt
                 ExFreePool(dc);
             } else {
                 if (context->datalen > SEND_BUFFER_LENGTH) {
-                    Status = wait_for_flush(context, tp1, tp2);
+                    Status = wait_for_flush(context);
                     if (!NT_SUCCESS(Status)) {
                         ERR("wait_for_flush returned %08lx\n", Status);
                         return Status;
@@ -1715,7 +1719,7 @@ static NTSTATUS load_names(send_context* context, bool tree2) {
 /* Brings the current inode's names up to date and sets lastinode.path, if that hasn't been done yet. The names are
  * looked up here, not collected on the way: the comparison skips tree nodes that both subvolumes share, and with
  * them any names that are the same in both. */
-static NTSTATUS find_current_path(send_context* context, traverse_ptr* tp1, traverse_ptr* tp2) {
+static NTSTATUS find_current_path(send_context* context) {
     NTSTATUS Status;
 
     if (context->lastinode.names_done || context->lastinode.inode == 0 || context->lastinode.inode == BTRFS_FIRST_FREE_OBJECTID)
@@ -1744,22 +1748,23 @@ static NTSTATUS find_current_path(send_context* context, traverse_ptr* tp1, trav
         return STATUS_INTERNAL_ERROR;
     }
 
-    Status = flush_refs(context, tp1, tp2);
+    Status = flush_refs(context);
     if (!NT_SUCCESS(Status))
         ERR("flush_refs returned %08lx\n", Status);
 
     return Status;
 }
 
-static NTSTATUS wait_for_flush(send_context* context, traverse_ptr* tp1, traverse_ptr* tp2) {
+// Waits until the buffer has been read. The tree nodes may be freed meanwhile, so the positions in both trees are looked up again.
+static NTSTATUS wait_for_flush(send_context* context) {
     NTSTATUS Status;
     struct btrfs_key key1, key2;
 
-    if (tp1)
-        key1 = tp1->item->key;
+    if (!context->ended1)
+        key1 = context->tp.item->key;
 
-    if (tp2)
-        key2 = tp2->item->key;
+    if (!context->ended2)
+        key2 = context->tp2.item->key;
 
     ExReleaseResourceLite(&context->Vcb->tree_lock);
 
@@ -1772,27 +1777,27 @@ static NTSTATUS wait_for_flush(send_context* context, traverse_ptr* tp1, travers
     if (context->send->cancelling)
         return STATUS_SUCCESS;
 
-    if (tp1) {
-        Status = find_item(context->Vcb, context->root, tp1, &key1, false, NULL);
+    if (!context->ended1) {
+        Status = find_item(context->Vcb, context->root, &context->tp, &key1, false, NULL);
         if (!NT_SUCCESS(Status)) {
             ERR("find_item returned %08lx\n", Status);
             return Status;
         }
 
-        if (keycmp(tp1->item->key, key1)) {
+        if (keycmp(context->tp.item->key, key1)) {
             ERR("readonly subvolume changed\n");
             return STATUS_INTERNAL_ERROR;
         }
     }
 
-    if (tp2) {
-        Status = find_item(context->Vcb, context->parent, tp2, &key2, false, NULL);
+    if (!context->ended2) {
+        Status = find_item(context->Vcb, context->parent, &context->tp2, &key2, false, NULL);
         if (!NT_SUCCESS(Status)) {
             ERR("find_item returned %08lx\n", Status);
             return Status;
         }
 
-        if (keycmp(tp2->item->key, key2)) {
+        if (keycmp(context->tp2.item->key, key2)) {
             ERR("readonly subvolume changed\n");
             return STATUS_INTERNAL_ERROR;
         }
@@ -2304,7 +2309,7 @@ static bool try_clone(send_context* context, send_ext* se) {
     return false;
 }
 
-static NTSTATUS flush_extents(send_context* context, traverse_ptr* tp1, traverse_ptr* tp2) {
+static NTSTATUS flush_extents(send_context* context) {
     NTSTATUS Status;
 
     if ((IsListEmpty(&context->lastinode.exts) && IsListEmpty(&context->lastinode.oldexts)) || context->lastinode.size == 0)
@@ -2384,7 +2389,7 @@ static NTSTATUS flush_extents(send_context* context, traverse_ptr* tp1, traverse
                 uint16_t length = (uint16_t)min(min(se->data.offset + se->data.num_bytes - off, MAX_SEND_WRITE), context->lastinode.size - (se->offset + off - se->data.offset));
 
                 if (context->datalen > SEND_BUFFER_LENGTH) {
-                    Status = wait_for_flush(context, tp1, tp2);
+                    Status = wait_for_flush(context);
                     if (!NT_SUCCESS(Status)) {
                         ERR("wait_for_flush returned %08lx\n", Status);
                         ExFreePool(se);
@@ -2432,7 +2437,7 @@ static NTSTATUS flush_extents(send_context* context, traverse_ptr* tp1, traverse
                 void* csum;
 
                 if (context->datalen > SEND_BUFFER_LENGTH) {
-                    Status = wait_for_flush(context, tp1, tp2);
+                    Status = wait_for_flush(context);
                     if (!NT_SUCCESS(Status)) {
                         ERR("wait_for_flush returned %08lx\n", Status);
                         ExFreePool(buf);
@@ -2613,7 +2618,7 @@ static NTSTATUS flush_extents(send_context* context, traverse_ptr* tp1, traverse
                 uint64_t offset;
 
                 if (context->datalen > SEND_BUFFER_LENGTH) {
-                    Status = wait_for_flush(context, tp1, tp2);
+                    Status = wait_for_flush(context);
                     if (!NT_SUCCESS(Status)) {
                         ERR("wait_for_flush returned %08lx\n", Status);
                         ExFreePool(buf);
@@ -2655,10 +2660,10 @@ static NTSTATUS flush_extents(send_context* context, traverse_ptr* tp1, traverse
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS finish_inode(send_context* context, traverse_ptr* tp1, traverse_ptr* tp2) {
+static NTSTATUS finish_inode(send_context* context) {
     LIST_ENTRY* le;
 
-    NTSTATUS Status = find_current_path(context, tp1, tp2);
+    NTSTATUS Status = find_current_path(context);
 
     if (!NT_SUCCESS(Status)) {
         ERR("find_current_path returned %08lx\n", Status);
@@ -2670,7 +2675,7 @@ static NTSTATUS finish_inode(send_context* context, traverse_ptr* tp1, traverse_
 
     if (!context->lastinode.deleting) {
         if (context->lastinode.file) {
-            Status = flush_extents(context, tp1, tp2);
+            Status = flush_extents(context);
             if (!NT_SUCCESS(Status)) {
                 ERR("flush_extents returned %08lx\n", Status);
                 return Status;
@@ -2867,7 +2872,7 @@ static NTSTATUS send_extent_data(send_context* context, traverse_ptr* tp, traver
     if (tp && tp2 && tp->item->size == tp2->item->size && RtlCompareMemory(tp->item->data, tp2->item->data, tp->item->size) == tp->item->size)
         return STATUS_SUCCESS;
 
-    Status = find_current_path(context, tp, tp2);
+    Status = find_current_path(context);
     if (!NT_SUCCESS(Status)) {
         ERR("find_current_path returned %08lx\n", Status);
         return Status;
@@ -2917,7 +2922,7 @@ static NTSTATUS send_xattr(send_context* context, traverse_ptr* tp, traverse_ptr
     if (tp && tp2 && tp->item->size == tp2->item->size && RtlCompareMemory(tp->item->data, tp2->item->data, tp->item->size) == tp->item->size)
         return STATUS_SUCCESS;
 
-    Status = find_current_path(context, tp, tp2);
+    Status = find_current_path(context);
     if (!NT_SUCCESS(Status)) {
         ERR("find_current_path returned %08lx\n", Status);
         return Status;
@@ -3153,7 +3158,6 @@ static void __stdcall send_thread(void* ctx) {
     send_context* context = (send_context*)ctx;
     NTSTATUS Status;
     struct btrfs_key searchkey;
-    traverse_ptr tp, tp2;
 
     InterlockedIncrement(&context->root->send_ops);
 
@@ -3197,10 +3201,13 @@ static void __stdcall send_thread(void* ctx) {
         goto end;
     }
 
+    context->ended1 = false;
+    context->ended2 = !context->parent;
+
     searchkey.objectid = searchkey.offset = 0;
     searchkey.type = 0;
 
-    Status = find_item(context->Vcb, context->root, &tp, &searchkey, false, NULL);
+    Status = find_item(context->Vcb, context->root, &context->tp, &searchkey, false, NULL);
     if (!NT_SUCCESS(Status)) {
         ERR("find_item returned %08lx\n", Status);
         ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3208,8 +3215,7 @@ static void __stdcall send_thread(void* ctx) {
     }
 
     if (context->parent) {
-        bool ended1 = false, ended2 = false;
-        Status = find_item(context->Vcb, context->parent, &tp2, &searchkey, false, NULL);
+        Status = find_item(context->Vcb, context->parent, &context->tp2, &searchkey, false, NULL);
         if (!NT_SUCCESS(Status)) {
             ERR("find_item returned %08lx\n", Status);
             ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3220,61 +3226,21 @@ static void __stdcall send_thread(void* ctx) {
             traverse_ptr next_tp;
 
             if (context->datalen > SEND_BUFFER_LENGTH) {
-                struct btrfs_key key1, key2;
-
-                // (an item of a subvolume whose end has been reached may not exist any more)
-                if (!ended1)
-                    key1 = tp.item->key;
-
-                if (!ended2)
-                    key2 = tp2.item->key;
-
-                ExReleaseResourceLite(&context->Vcb->tree_lock);
-
-                KeClearEvent(&context->send->cleared_event);
-                KeSetEvent(&context->buffer_event, 0, true);
-                KeWaitForSingleObject(&context->send->cleared_event, Executive, KernelMode, false, NULL);
-
-                if (context->send->cancelling)
+                Status = wait_for_flush(context);
+                if (!NT_SUCCESS(Status)) {
+                    ERR("wait_for_flush returned %08lx\n", Status);
+                    ExReleaseResourceLite(&context->Vcb->tree_lock);
                     goto end;
-
-                ExAcquireResourceSharedLite(&context->Vcb->tree_lock, true);
-
-                if (!ended1) {
-                    Status = find_item(context->Vcb, context->root, &tp, &key1, false, NULL);
-                    if (!NT_SUCCESS(Status)) {
-                        ERR("find_item returned %08lx\n", Status);
-                        ExReleaseResourceLite(&context->Vcb->tree_lock);
-                        goto end;
-                    }
-
-                    if (keycmp(tp.item->key, key1)) {
-                        ERR("readonly subvolume changed\n");
-                        ExReleaseResourceLite(&context->Vcb->tree_lock);
-                        Status = STATUS_INTERNAL_ERROR;
-                        goto end;
-                    }
                 }
 
-                if (!ended2) {
-                    Status = find_item(context->Vcb, context->parent, &tp2, &key2, false, NULL);
-                    if (!NT_SUCCESS(Status)) {
-                        ERR("find_item returned %08lx\n", Status);
-                        ExReleaseResourceLite(&context->Vcb->tree_lock);
-                        goto end;
-                    }
-
-                    if (keycmp(tp2.item->key, key2)) {
-                        ERR("readonly subvolume changed\n");
-                        ExReleaseResourceLite(&context->Vcb->tree_lock);
-                        Status = STATUS_INTERNAL_ERROR;
-                        goto end;
-                    }
+                if (context->send->cancelling) {
+                    ExReleaseResourceLite(&context->Vcb->tree_lock);
+                    goto end;
                 }
             }
 
-            while (!ended1 && !ended2 && tp.tree->header.bytenr == tp2.tree->header.bytenr) {
-                Status = skip_to_difference(context->Vcb, &tp, &tp2, &ended1, &ended2);
+            while (!context->ended1 && !context->ended2 && context->tp.tree->header.bytenr == context->tp2.tree->header.bytenr) {
+                Status = skip_to_difference(context->Vcb, &context->tp, &context->tp2, &context->ended1, &context->ended2);
                 if (!NT_SUCCESS(Status)) {
                     ERR("skip_to_difference returned %08lx\n", Status);
                     ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3282,16 +3248,16 @@ static void __stdcall send_thread(void* ctx) {
                 }
             }
 
-            if (ended1 && ended2) // the last tree nodes are the same
+            if (context->ended1 && context->ended2) // the last tree nodes are the same
                 break;
 
-            if (!ended1 && !ended2 && !keycmp(tp.item->key, tp2.item->key)) {
+            if (!context->ended1 && !context->ended2 && !keycmp(context->tp.item->key, context->tp2.item->key)) {
                 bool no_next = false, no_next2 = false;
 
-                TRACE("~ %I64x,%x,%I64x\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset);
+                TRACE("~ %I64x,%x,%I64x\n", context->tp.item->key.objectid, context->tp.item->key.type, context->tp.item->key.offset);
 
-                if (context->lastinode.inode != 0 && tp.item->key.objectid > context->lastinode.inode) {
-                    Status = finish_inode(context, ended1 ? NULL : &tp, ended2 ? NULL : &tp2);
+                if (context->lastinode.inode != 0 && context->tp.item->key.objectid > context->lastinode.inode) {
+                    Status = finish_inode(context);
                     if (!NT_SUCCESS(Status)) {
                         ERR("finish_inode returned %08lx\n", Status);
                         ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3304,39 +3270,39 @@ static void __stdcall send_thread(void* ctx) {
                     }
                 }
 
-                if (tp.item->key.type == BTRFS_INODE_ITEM_KEY) {
-                    if (tp.item->size == tp2.item->size && tp.item->size > 0 && RtlCompareMemory(tp.item->data, tp2.item->data, tp.item->size) == tp.item->size) {
-                        uint64_t inode = tp.item->key.objectid;
+                if (context->tp.item->key.type == BTRFS_INODE_ITEM_KEY) {
+                    if (context->tp.item->size == context->tp2.item->size && context->tp.item->size > 0 && RtlCompareMemory(context->tp.item->data, context->tp2.item->data, context->tp.item->size) == context->tp.item->size) {
+                        uint64_t inode = context->tp.item->key.objectid;
 
                         while (true) {
-                            if (!find_next_item(context->Vcb, &tp, &next_tp, false, NULL)) {
-                                ended1 = true;
+                            if (!find_next_item(context->Vcb, &context->tp, &next_tp, false, NULL)) {
+                                context->ended1 = true;
                                 break;
                             }
 
-                            tp = next_tp;
+                            context->tp = next_tp;
 
-                            if (tp.item->key.objectid != inode)
+                            if (context->tp.item->key.objectid != inode)
                                 break;
                         }
 
                         while (true) {
-                            if (!find_next_item(context->Vcb, &tp2, &next_tp, false, NULL)) {
-                                ended2 = true;
+                            if (!find_next_item(context->Vcb, &context->tp2, &next_tp, false, NULL)) {
+                                context->ended2 = true;
                                 break;
                             }
 
-                            tp2 = next_tp;
+                            context->tp2 = next_tp;
 
-                            if (tp2.item->key.objectid != inode)
+                            if (context->tp2.item->key.objectid != inode)
                                 break;
                         }
 
                         no_next = true;
-                    } else if (tp.item->size > sizeof(uint64_t) && tp2.item->size > sizeof(uint64_t) && *(uint64_t*)tp.item->data != *(uint64_t*)tp2.item->data) {
-                        uint64_t inode = tp.item->key.objectid;
+                    } else if (context->tp.item->size > sizeof(uint64_t) && context->tp2.item->size > sizeof(uint64_t) && *(uint64_t*)context->tp.item->data != *(uint64_t*)context->tp2.item->data) {
+                        uint64_t inode = context->tp.item->key.objectid;
 
-                        Status = send_inode(context, NULL, &tp2);
+                        Status = send_inode(context, NULL, &context->tp2);
                         if (!NT_SUCCESS(Status)) {
                             ERR("send_inode returned %08lx\n", Status);
                             ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3344,18 +3310,18 @@ static void __stdcall send_thread(void* ctx) {
                         }
 
                         while (true) {
-                            if (!find_next_item(context->Vcb, &tp2, &next_tp, false, NULL)) {
-                                ended2 = true;
+                            if (!find_next_item(context->Vcb, &context->tp2, &next_tp, false, NULL)) {
+                                context->ended2 = true;
                                 break;
                             }
 
-                            tp2 = next_tp;
+                            context->tp2 = next_tp;
 
-                            if (tp2.item->key.objectid != inode)
+                            if (context->tp2.item->key.objectid != inode)
                                 break;
                         }
 
-                        Status = finish_inode(context, ended1 ? NULL : &tp, ended2 ? NULL : &tp2);
+                        Status = finish_inode(context);
                         if (!NT_SUCCESS(Status)) {
                             ERR("finish_inode returned %08lx\n", Status);
                             ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3369,22 +3335,22 @@ static void __stdcall send_thread(void* ctx) {
 
                         no_next2 = true;
 
-                        Status = send_inode(context, &tp, NULL);
+                        Status = send_inode(context, &context->tp, NULL);
                         if (!NT_SUCCESS(Status)) {
                             ERR("send_inode returned %08lx\n", Status);
                             ExReleaseResourceLite(&context->Vcb->tree_lock);
                             goto end;
                         }
                     } else {
-                        Status = send_inode(context, &tp, &tp2);
+                        Status = send_inode(context, &context->tp, &context->tp2);
                         if (!NT_SUCCESS(Status)) {
                             ERR("send_inode returned %08lx\n", Status);
                             ExReleaseResourceLite(&context->Vcb->tree_lock);
                             goto end;
                         }
                     }
-                } else if (tp.item->key.type == BTRFS_EXTENT_DATA_KEY) {
-                    Status = send_extent_data(context, &tp, &tp2);
+                } else if (context->tp.item->key.type == BTRFS_EXTENT_DATA_KEY) {
+                    Status = send_extent_data(context, &context->tp, &context->tp2);
                     if (!NT_SUCCESS(Status)) {
                         ERR("send_extent_data returned %08lx\n", Status);
                         ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3395,8 +3361,8 @@ static void __stdcall send_thread(void* ctx) {
                         ExReleaseResourceLite(&context->Vcb->tree_lock);
                         goto end;
                     }
-                } else if (tp.item->key.type == BTRFS_XATTR_ITEM_KEY) {
-                    Status = send_xattr(context, &tp, &tp2);
+                } else if (context->tp.item->key.type == BTRFS_XATTR_ITEM_KEY) {
+                    Status = send_xattr(context, &context->tp, &context->tp2);
                     if (!NT_SUCCESS(Status)) {
                         ERR("send_xattr returned %08lx\n", Status);
                         ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3410,23 +3376,23 @@ static void __stdcall send_thread(void* ctx) {
                 }
 
                 if (!no_next) {
-                    if (find_next_item(context->Vcb, &tp, &next_tp, false, NULL))
-                        tp = next_tp;
+                    if (find_next_item(context->Vcb, &context->tp, &next_tp, false, NULL))
+                        context->tp = next_tp;
                     else
-                        ended1 = true;
+                        context->ended1 = true;
 
                     if (!no_next2) {
-                        if (find_next_item(context->Vcb, &tp2, &next_tp, false, NULL))
-                            tp2 = next_tp;
+                        if (find_next_item(context->Vcb, &context->tp2, &next_tp, false, NULL))
+                            context->tp2 = next_tp;
                         else
-                            ended2 = true;
+                            context->ended2 = true;
                     }
                 }
-            } else if (ended2 || (!ended1 && !ended2 && keycmp(tp.item->key, tp2.item->key) == -1)) {
-                TRACE("A %I64x,%x,%I64x\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset);
+            } else if (context->ended2 || (!context->ended1 && !context->ended2 && keycmp(context->tp.item->key, context->tp2.item->key) == -1)) {
+                TRACE("A %I64x,%x,%I64x\n", context->tp.item->key.objectid, context->tp.item->key.type, context->tp.item->key.offset);
 
-                if (context->lastinode.inode != 0 && tp.item->key.objectid > context->lastinode.inode) {
-                    Status = finish_inode(context, ended1 ? NULL : &tp, ended2 ? NULL : &tp2);
+                if (context->lastinode.inode != 0 && context->tp.item->key.objectid > context->lastinode.inode) {
+                    Status = finish_inode(context);
                     if (!NT_SUCCESS(Status)) {
                         ERR("finish_inode returned %08lx\n", Status);
                         ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3439,15 +3405,15 @@ static void __stdcall send_thread(void* ctx) {
                     }
                 }
 
-                if (tp.item->key.type == BTRFS_INODE_ITEM_KEY) {
-                    Status = send_inode(context, &tp, NULL);
+                if (context->tp.item->key.type == BTRFS_INODE_ITEM_KEY) {
+                    Status = send_inode(context, &context->tp, NULL);
                     if (!NT_SUCCESS(Status)) {
                         ERR("send_inode returned %08lx\n", Status);
                         ExReleaseResourceLite(&context->Vcb->tree_lock);
                         goto end;
                     }
-                } else if (tp.item->key.type == BTRFS_EXTENT_DATA_KEY) {
-                    Status = send_extent_data(context, &tp, NULL);
+                } else if (context->tp.item->key.type == BTRFS_EXTENT_DATA_KEY) {
+                    Status = send_extent_data(context, &context->tp, NULL);
                     if (!NT_SUCCESS(Status)) {
                         ERR("send_extent_data returned %08lx\n", Status);
                         ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3458,8 +3424,8 @@ static void __stdcall send_thread(void* ctx) {
                         ExReleaseResourceLite(&context->Vcb->tree_lock);
                         goto end;
                     }
-                } else if (tp.item->key.type == BTRFS_XATTR_ITEM_KEY) {
-                    Status = send_xattr(context, &tp, NULL);
+                } else if (context->tp.item->key.type == BTRFS_XATTR_ITEM_KEY) {
+                    Status = send_xattr(context, &context->tp, NULL);
                     if (!NT_SUCCESS(Status)) {
                         ERR("send_xattr returned %08lx\n", Status);
                         ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3472,15 +3438,15 @@ static void __stdcall send_thread(void* ctx) {
                     }
                 }
 
-                if (find_next_item(context->Vcb, &tp, &next_tp, false, NULL))
-                    tp = next_tp;
+                if (find_next_item(context->Vcb, &context->tp, &next_tp, false, NULL))
+                    context->tp = next_tp;
                 else
-                    ended1 = true;
-            } else if (ended1 || (!ended1 && !ended2 && keycmp(tp.item->key, tp2.item->key) == 1)) {
-                TRACE("B %I64x,%x,%I64x\n", tp2.item->key.objectid, tp2.item->key.type, tp2.item->key.offset);
+                    context->ended1 = true;
+            } else if (context->ended1 || (!context->ended1 && !context->ended2 && keycmp(context->tp.item->key, context->tp2.item->key) == 1)) {
+                TRACE("B %I64x,%x,%I64x\n", context->tp2.item->key.objectid, context->tp2.item->key.type, context->tp2.item->key.offset);
 
-                if (context->lastinode.inode != 0 && tp2.item->key.objectid > context->lastinode.inode) {
-                    Status = finish_inode(context, ended1 ? NULL : &tp, ended2 ? NULL : &tp2);
+                if (context->lastinode.inode != 0 && context->tp2.item->key.objectid > context->lastinode.inode) {
+                    Status = finish_inode(context);
                     if (!NT_SUCCESS(Status)) {
                         ERR("finish_inode returned %08lx\n", Status);
                         ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3493,15 +3459,15 @@ static void __stdcall send_thread(void* ctx) {
                     }
                 }
 
-                if (tp2.item->key.type == BTRFS_INODE_ITEM_KEY) {
-                    Status = send_inode(context, NULL, &tp2);
+                if (context->tp2.item->key.type == BTRFS_INODE_ITEM_KEY) {
+                    Status = send_inode(context, NULL, &context->tp2);
                     if (!NT_SUCCESS(Status)) {
                         ERR("send_inode returned %08lx\n", Status);
                         ExReleaseResourceLite(&context->Vcb->tree_lock);
                         goto end;
                     }
-                } else if (tp2.item->key.type == BTRFS_EXTENT_DATA_KEY && !context->lastinode.deleting) {
-                    Status = send_extent_data(context, NULL, &tp2);
+                } else if (context->tp2.item->key.type == BTRFS_EXTENT_DATA_KEY && !context->lastinode.deleting) {
+                    Status = send_extent_data(context, NULL, &context->tp2);
                     if (!NT_SUCCESS(Status)) {
                         ERR("send_extent_data returned %08lx\n", Status);
                         ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3512,8 +3478,8 @@ static void __stdcall send_thread(void* ctx) {
                         ExReleaseResourceLite(&context->Vcb->tree_lock);
                         goto end;
                     }
-                } else if (tp2.item->key.type == BTRFS_XATTR_ITEM_KEY && !context->lastinode.deleting) {
-                    Status = send_xattr(context, NULL, &tp2);
+                } else if (context->tp2.item->key.type == BTRFS_XATTR_ITEM_KEY && !context->lastinode.deleting) {
+                    Status = send_xattr(context, NULL, &context->tp2);
                     if (!NT_SUCCESS(Status)) {
                         ERR("send_xattr returned %08lx\n", Status);
                         ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3526,47 +3492,32 @@ static void __stdcall send_thread(void* ctx) {
                     }
                 }
 
-                if (find_next_item(context->Vcb, &tp2, &next_tp, false, NULL))
-                    tp2 = next_tp;
+                if (find_next_item(context->Vcb, &context->tp2, &next_tp, false, NULL))
+                    context->tp2 = next_tp;
                 else
-                    ended2 = true;
+                    context->ended2 = true;
             }
-        } while (!ended1 || !ended2);
+        } while (!context->ended1 || !context->ended2);
     } else {
         do {
             traverse_ptr next_tp;
 
             if (context->datalen > SEND_BUFFER_LENGTH) {
-                struct btrfs_key key = tp.item->key;
-
-                ExReleaseResourceLite(&context->Vcb->tree_lock);
-
-                KeClearEvent(&context->send->cleared_event);
-                KeSetEvent(&context->buffer_event, 0, true);
-                KeWaitForSingleObject(&context->send->cleared_event, Executive, KernelMode, false, NULL);
-
-                if (context->send->cancelling)
-                    goto end;
-
-                ExAcquireResourceSharedLite(&context->Vcb->tree_lock, true);
-
-                Status = find_item(context->Vcb, context->root, &tp, &key, false, NULL);
+                Status = wait_for_flush(context);
                 if (!NT_SUCCESS(Status)) {
-                    ERR("find_item returned %08lx\n", Status);
+                    ERR("wait_for_flush returned %08lx\n", Status);
                     ExReleaseResourceLite(&context->Vcb->tree_lock);
                     goto end;
                 }
 
-                if (keycmp(tp.item->key, key)) {
-                    ERR("readonly subvolume changed\n");
+                if (context->send->cancelling) {
                     ExReleaseResourceLite(&context->Vcb->tree_lock);
-                    Status = STATUS_INTERNAL_ERROR;
                     goto end;
                 }
             }
 
-            if (context->lastinode.inode != 0 && tp.item->key.objectid > context->lastinode.inode) {
-                Status = finish_inode(context, &tp, NULL);
+            if (context->lastinode.inode != 0 && context->tp.item->key.objectid > context->lastinode.inode) {
+                Status = finish_inode(context);
                 if (!NT_SUCCESS(Status)) {
                     ERR("finish_inode returned %08lx\n", Status);
                     ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3579,15 +3530,15 @@ static void __stdcall send_thread(void* ctx) {
                 }
             }
 
-            if (tp.item->key.type == BTRFS_INODE_ITEM_KEY) {
-                Status = send_inode(context, &tp, NULL);
+            if (context->tp.item->key.type == BTRFS_INODE_ITEM_KEY) {
+                Status = send_inode(context, &context->tp, NULL);
                 if (!NT_SUCCESS(Status)) {
                     ERR("send_inode returned %08lx\n", Status);
                     ExReleaseResourceLite(&context->Vcb->tree_lock);
                     goto end;
                 }
-            } else if (tp.item->key.type == BTRFS_EXTENT_DATA_KEY) {
-                Status = send_extent_data(context, &tp, NULL);
+            } else if (context->tp.item->key.type == BTRFS_EXTENT_DATA_KEY) {
+                Status = send_extent_data(context, &context->tp, NULL);
                 if (!NT_SUCCESS(Status)) {
                     ERR("send_extent_data returned %08lx\n", Status);
                     ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3598,8 +3549,8 @@ static void __stdcall send_thread(void* ctx) {
                     ExReleaseResourceLite(&context->Vcb->tree_lock);
                     goto end;
                 }
-            } else if (tp.item->key.type == BTRFS_XATTR_ITEM_KEY) {
-                Status = send_xattr(context, &tp, NULL);
+            } else if (context->tp.item->key.type == BTRFS_XATTR_ITEM_KEY) {
+                Status = send_xattr(context, &context->tp, NULL);
                 if (!NT_SUCCESS(Status)) {
                     ERR("send_xattr returned %08lx\n", Status);
                     ExReleaseResourceLite(&context->Vcb->tree_lock);
@@ -3612,15 +3563,15 @@ static void __stdcall send_thread(void* ctx) {
                 }
             }
 
-            if (find_next_item(context->Vcb, &tp, &next_tp, false, NULL))
-                tp = next_tp;
+            if (find_next_item(context->Vcb, &context->tp, &next_tp, false, NULL))
+                context->tp = next_tp;
             else
-                break;
-        } while (true);
+                context->ended1 = true;
+        } while (!context->ended1);
     }
 
     if (context->lastinode.inode != 0) {
-        Status = finish_inode(context, NULL, NULL);
+        Status = finish_inode(context);
         if (!NT_SUCCESS(Status)) {
             ERR("finish_inode returned %08lx\n", Status);
             ExReleaseResourceLite(&context->Vcb->tree_lock);
