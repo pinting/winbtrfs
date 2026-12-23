@@ -5610,7 +5610,7 @@ static NTSTATUS get_csum_info(device_extension* Vcb, PFILE_OBJECT FileObject, bt
     try {
         LIST_ENTRY* le;
         uint8_t* ptr;
-        uint64_t last_off;
+        uint64_t done; // sectors whose checksums are in buf
         uint8_t sparse_hash[MAX_HASH_SIZE];
         bool sparse_hash_found = false;
 
@@ -5660,7 +5660,7 @@ static NTSTATUS get_csum_info(device_extension* Vcb, PFILE_OBJECT FileObject, bt
         }
 
         ptr = buf->data;
-        last_off = 0;
+        done = 0;
 
         le = fcb->extents.Flink;
         while (le != &fcb->extents) {
@@ -5671,33 +5671,42 @@ static NTSTATUS get_csum_info(device_extension* Vcb, PFILE_OBJECT FileObject, bt
                 continue;
             }
 
-            if (ext->offset > last_off) {
-                uint64_t sparse_extents = (ext->offset - last_off) >> Vcb->sector_shift;
+            uint64_t first = ext->offset >> Vcb->sector_shift;
+            uint64_t end = (ext->offset + ext->extent_data.num_bytes) >> Vcb->sector_shift;
 
-                add_csum_sparse_extents(Vcb, sparse_extents, &ptr, sparse_hash_found, sparse_hash);
+            // space can be preallocated behind the file's end
+            first = min(first, buf->num_sectors);
+            end = min(end, buf->num_sectors);
+
+            if (first > done) {
+                Status = add_csum_sparse_extents(Vcb, first - done, &ptr, sparse_hash_found, sparse_hash);
+                if (!NT_SUCCESS(Status))
+                    leave;
+
                 sparse_hash_found = true;
+                done = first;
             }
 
-            if (ext->extent_data.compression != BTRFS_COMPRESS_NONE)
-                memset(ptr, 0, (ext->extent_data.num_bytes >> Vcb->sector_shift) * Vcb->csum_size); // dummy value for compressed extents
-            else {
-                if (ext->csum)
-                    memcpy(ptr, ext->csum, (ext->extent_data.num_bytes >> Vcb->sector_shift) * Vcb->csum_size);
+            if (end > done) {
+                ULONG len = (ULONG)((end - done) * Vcb->csum_size);
+
+                // zeros stand for those of compressed extents, which are of what's on the disk
+                if (ext->extent_data.compression == BTRFS_COMPRESS_NONE && ext->csum)
+                    memcpy(ptr, ext->csum, len);
                 else
-                    memset(ptr, 0, (ext->extent_data.num_bytes >> Vcb->sector_shift) * Vcb->csum_size);
+                    memset(ptr, 0, len);
 
-                ptr += (ext->extent_data.num_bytes >> Vcb->sector_shift) * Vcb->csum_size;
+                ptr += len;
+                done = end;
             }
-
-            last_off = ext->offset + ext->extent_data.num_bytes;
 
             le = le->Flink;
         }
 
-        if (buf->num_sectors > last_off >> Vcb->sector_shift) {
-            uint64_t sparse_extents = buf->num_sectors - (last_off >> Vcb->sector_shift);
-
-            add_csum_sparse_extents(Vcb, sparse_extents, &ptr, sparse_hash_found, sparse_hash);
+        if (buf->num_sectors > done) {
+            Status = add_csum_sparse_extents(Vcb, buf->num_sectors - done, &ptr, sparse_hash_found, sparse_hash);
+            if (!NT_SUCCESS(Status))
+                leave;
         }
 
         *retlen = offsetof(btrfs_csum_info, data[0]) + (buf->csum_length * buf->num_sectors);
