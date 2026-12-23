@@ -29,6 +29,7 @@ typedef struct {
     IO_STATUS_BLOCK iosb;
     uint8_t* buf;
     bool csum_error;
+    bool read_error; // part of buf couldn't be read, and is zeros
     void* bad_csums;
 } scrub_context_stripe;
 
@@ -653,6 +654,43 @@ static void log_error(device_extension* Vcb, uint64_t addr, uint64_t devid, bool
     }
 }
 
+// Whether a read failed because the disk isn't there, rather than for a bad sector.
+static bool is_disk_gone(NTSTATUS Status) {
+    switch (Status) {
+        case STATUS_NO_SUCH_DEVICE:
+        case STATUS_DEVICE_DOES_NOT_EXIST:
+        case STATUS_DEVICE_NOT_CONNECTED:
+        case STATUS_DEVICE_REMOVED:
+        case STATUS_DELETE_PENDING:
+            return true;
+
+        default:
+            return IoIsErrorUserInduced(Status);
+    }
+}
+
+/* A disk fails a whole read for one bad sector. This reads it again, sector by sector: what can't be read becomes
+ * zeros, and its bit is set in bad (if given). Returns how many sectors that was. */
+static ULONG reread_sectors(device_extension* Vcb, device* dev, uint64_t address, uint8_t* buf, uint32_t length, RTL_BITMAP* bad) {
+    ULONG num_bad = 0;
+
+    for (uint32_t off = 0; off < length; off += Vcb->superblock.sectorsize) {
+        NTSTATUS Status = sync_read_phys(dev->devobj, dev->fileobj, address + off, Vcb->superblock.sectorsize, buf + off, false);
+
+        if (!NT_SUCCESS(Status)) {
+            ERR("couldn't read the sector at %I64x of device %I64x (%08lx)\n", address + off, dev->devitem.devid, Status);
+
+            RtlZeroMemory(buf + off, Vcb->superblock.sectorsize);
+            num_bad++;
+
+            if (bad)
+                RtlSetBit(bad, off >> Vcb->sector_shift);
+        }
+    }
+
+    return num_bad;
+}
+
 _Function_class_(IO_COMPLETION_ROUTINE)
 static NTSTATUS __stdcall scrub_read_completion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID conptr) {
     scrub_context_stripe* stripe = conptr;
@@ -668,6 +706,22 @@ static NTSTATUS __stdcall scrub_read_completion(PDEVICE_OBJECT DeviceObject, PIR
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
+// Writes the part of a stripe's buffer that has been repaired.
+static NTSTATUS write_repaired(device_extension* Vcb, chunk* c, ULONG i, scrub_context_stripe* stripe, uint32_t off, uint32_t length) {
+    NTSTATUS Status;
+
+    if (c->devices[i]->readonly)
+        return STATUS_SUCCESS;
+
+    Status = write_data_phys(c->devices[i]->devobj, c->devices[i]->fileobj, c->chunk_item->stripe[i].offset + stripe->start + off, stripe->buf + off, length);
+    if (!NT_SUCCESS(Status)) {
+        ERR("write_data_phys returned %08lx\n", Status);
+        log_device_error(Vcb, c->devices[i], BTRFS_DEV_STAT_WRITE_ERRS);
+    }
+
+    return Status;
+}
+
 static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offset, void* csum, scrub_context* context) {
     NTSTATUS Status;
     bool csum_error = false;
@@ -680,6 +734,12 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
         for (i = 0; i < c->chunk_item->num_stripes; i++) {
             if (c->devices[i]->devobj) {
                 present_devices++;
+
+                if (context->stripes[i].read_error) {
+                    context->stripes[i].csum_error = true;
+                    csum_error = true;
+                    continue;
+                }
 
                 // if first stripe is okay, we only need to check that the others are identical to it
                 if (good_stripe != 0xffffffff) {
@@ -711,6 +771,12 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
 
             if (c->devices[i]->devobj) {
                 present_devices++;
+
+                if (context->stripes[i].read_error) {
+                    context->stripes[i].csum_error = true;
+                    csum_error = true;
+                    continue;
+                }
 
                 // if first stripe is okay, we only need to check that the others are identical to it
                 if (good_stripe != 0xffffffff) {
@@ -829,7 +895,8 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
             return STATUS_SUCCESS;
         }
 
-        // if csum errors on all stripes, check sector by sector
+        // If there are csum errors on all stripes, check sector by sector. Only what has been repaired is written: what
+        // can't be read now may be readable another time.
 
         for (i = 0; i < c->chunk_item->num_stripes; i++) {
             if (c->devices[i]->devobj) {
@@ -849,6 +916,10 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
 
                                     RtlCopyMemory(context->stripes[i].buf + (j << Vcb->sector_shift),
                                                   context->stripes[k].buf + (j << Vcb->sector_shift), Vcb->superblock.sectorsize);
+
+                                    Status = write_repaired(Vcb, c, i, &context->stripes[i], j << Vcb->sector_shift, Vcb->superblock.sectorsize);
+                                    if (!NT_SUCCESS(Status))
+                                        return Status;
 
                                     recovered = true;
                                     break;
@@ -880,6 +951,10 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
 
                                         RtlCopyMemory(th, th2, Vcb->superblock.nodesize);
 
+                                        Status = write_repaired(Vcb, c, i, &context->stripes[i], j * Vcb->superblock.nodesize, Vcb->superblock.nodesize);
+                                        if (!NT_SUCCESS(Status))
+                                            return Status;
+
                                         recovered = true;
                                         break;
                                     }
@@ -892,20 +967,6 @@ static NTSTATUS scrub_extent_dup(device_extension* Vcb, chunk* c, uint64_t offse
                             }
                         }
                     }
-                }
-            }
-        }
-
-        // write good data over bad
-
-        for (i = 0; i < c->chunk_item->num_stripes; i++) {
-            if (c->devices[i]->devobj && !c->devices[i]->readonly) {
-                Status = write_data_phys(c->devices[i]->devobj, c->devices[i]->fileobj, c->chunk_item->stripe[i].offset + offset - c->offset,
-                                         context->stripes[i].buf, context->stripes[i].length);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("write_data_phys returned %08lx\n", Status);
-                    log_device_error(Vcb, c->devices[i], BTRFS_DEV_STAT_CORRUPTION_ERRS);
-                    return Status;
                 }
             }
         }
@@ -1030,6 +1091,12 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
 
             for (k = 0; k < sub_stripes; k++) {
                 if (c->devices[(stripe * sub_stripes) + k]->devobj) {
+                    if (context->stripes[(stripe * sub_stripes) + k].read_error) {
+                        context->stripes[(stripe * sub_stripes) + k].csum_error = true;
+                        csum_error = true;
+                        continue;
+                    }
+
                     // if first stripe is okay, we only need to check that the others are identical to it
                     if (good_stripe != 0xffffffff) {
                         if (RtlCompareMemory(context->stripes[(stripe * sub_stripes) + k].buf + stripeoff[stripe],
@@ -1064,6 +1131,12 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
 
             for (k = 0; k < sub_stripes; k++) {
                 if (c->devices[(stripe * sub_stripes) + k]->devobj) {
+                    if (context->stripes[(stripe * sub_stripes) + k].read_error) {
+                        context->stripes[(stripe * sub_stripes) + k].csum_error = true;
+                        csum_error = true;
+                        continue;
+                    }
+
                     // if first stripe is okay, we only need to check that the others are identical to it
                     if (good_stripe != 0xffffffff) {
                         if (RtlCompareMemory(context->stripes[(stripe * sub_stripes) + k].buf + stripeoff[stripe],
@@ -1200,7 +1273,6 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
                 }
             } else {
                 uint32_t so = 0;
-                bool recovered = false;
 
                 if (csum) {
                     for (k = 0; k < sub_stripes; k++) {
@@ -1280,10 +1352,12 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
 
                                                 log_error(Vcb, addr, c->devices[j + k]->devitem.devid, false, true, false);
 
-                                                recovered = true;
-
                                                 RtlCopyMemory(context->stripes[j + k].buf + so, context->stripes[j + goodstripe].buf + so,
                                                               Vcb->superblock.sectorsize);
+
+                                                Status = write_repaired(Vcb, c, j + k, &context->stripes[j + k], so, Vcb->superblock.sectorsize);
+                                                if (!NT_SUCCESS(Status))
+                                                    goto end;
                                             }
                                         }
                                     } else {
@@ -1321,7 +1395,11 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
 
                                                         RtlCopyMemory(th, th2, Vcb->superblock.nodesize);
 
-                                                        recovered = node_recovered = true;
+                                                        Status = write_repaired(Vcb, c, j + k, &context->stripes[j + k], so, Vcb->superblock.nodesize);
+                                                        if (!NT_SUCCESS(Status))
+                                                            goto end;
+
+                                                        node_recovered = true;
                                                         break;
                                                     } else
                                                         log_device_error(Vcb, c->devices[j + m], BTRFS_DEV_STAT_CORRUPTION_ERRS);
@@ -1342,23 +1420,6 @@ static NTSTATUS scrub_extent_raid10(device_extension* Vcb, chunk* c, uint64_t of
                         pos += readlen;
 
                     stripe = (stripe + 1) % (c->chunk_item->num_stripes / sub_stripes);
-                }
-
-                if (recovered) {
-                    // write good data over bad
-
-                    for (k = 0; k < sub_stripes; k++) {
-                        if (c->devices[j + k]->devobj && !c->devices[j + k]->readonly) {
-                            Status = write_data_phys(c->devices[j + k]->devobj, c->devices[j + k]->fileobj, c->chunk_item->stripe[j + k].offset + context->stripes[j + k].start,
-                                                     context->stripes[j + k].buf, context->stripes[j + k].length);
-
-                            if (!NT_SUCCESS(Status)) {
-                                ERR("write_data_phys returned %08lx\n", Status);
-                                log_device_error(Vcb, c->devices[j + k], BTRFS_DEV_STAT_WRITE_ERRS);
-                                goto end;
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1566,12 +1627,18 @@ static NTSTATUS scrub_extent(device_extension* Vcb, chunk* c, ULONG type, uint64
 
     KeWaitForSingleObject(&context.Event, Executive, KernelMode, false, NULL);
 
-    // return an error if any of the stripes returned an error
+    // a bad sector is damage like any other; without the disk there's nothing to scrub
     for (i = 0; i < c->chunk_item->num_stripes; i++) {
         if (!NT_SUCCESS(context.stripes[i].iosb.Status)) {
             Status = context.stripes[i].iosb.Status;
             log_device_error(Vcb, c->devices[i], BTRFS_DEV_STAT_READ_ERRS);
-            goto end;
+
+            if (is_disk_gone(Status))
+                goto end;
+
+            if (reread_sectors(Vcb, c->devices[i], c->chunk_item->stripe[i].offset + context.stripes[i].start, context.stripes[i].buf,
+                               context.stripes[i].length, NULL) > 0)
+                context.stripes[i].read_error = true;
         }
     }
 
@@ -1667,9 +1734,13 @@ typedef struct {
     void* context;
     IO_STATUS_BLOCK iosb;
     uint64_t offset;
-    bool rewrite, missing;
+    bool missing;
     RTL_BITMAP error;
     ULONG* errorarr;
+    RTL_BITMAP unread; // sectors of buf that couldn't be read, and are zeros
+    ULONG* unreadarr;
+    RTL_BITMAP fixed; // sectors of buf to be written
+    ULONG* fixedarr;
 } scrub_context_raid56_stripe;
 
 typedef struct {
@@ -1704,11 +1775,11 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
                                uint64_t num, uint16_t missing_devices) {
     ULONG sectors_per_stripe = (ULONG)(c->chunk_item->stripe_len >> Vcb->sector_shift), off;
     uint16_t stripe, parity = (bit_start + num + c->chunk_item->num_stripes - 1) % c->chunk_item->num_stripes;
-    uint64_t stripeoff;
+    ULONG stripeoff, node_sectors = Vcb->superblock.nodesize >> Vcb->sector_shift;
 
     stripe = (parity + 1) % c->chunk_item->num_stripes;
     off = (ULONG)(bit_start + num - stripe_start) * sectors_per_stripe * (c->chunk_item->num_stripes - 1);
-    stripeoff = num * sectors_per_stripe;
+    stripeoff = (ULONG)num * sectors_per_stripe;
 
     if (missing_devices == 0)
         RtlCopyMemory(context->parity_scratch, &context->stripes[parity].buf[num * c->chunk_item->stripe_len], (ULONG)c->chunk_item->stripe_len);
@@ -1722,7 +1793,7 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
                     struct btrfs_header* th = (struct btrfs_header*)&context->stripes[stripe].buf[stripeoff << Vcb->sector_shift];
                     uint64_t addr = c->offset + (stripe_start * (c->chunk_item->num_stripes - 1) * c->chunk_item->stripe_len) + (off << Vcb->sector_shift);
 
-                    if (!check_tree_checksum(Vcb, th) || th->bytenr != addr) {
+                    if (!RtlAreBitsClear(&context->stripes[stripe].unread, stripeoff, node_sectors) || !check_tree_checksum(Vcb, th) || th->bytenr != addr) {
                         RtlSetBits(&context->stripes[stripe].error, i, Vcb->superblock.nodesize >> Vcb->sector_shift);
                         log_device_error(Vcb, c->devices[stripe], BTRFS_DEV_STAT_CORRUPTION_ERRS);
 
@@ -1735,8 +1806,8 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
                     i += (Vcb->superblock.nodesize >> Vcb->sector_shift) - 1;
 
                     continue;
-                } else if (RtlCheckBit(&context->has_csum, off)) {
-                    if (!check_sector_csum(Vcb, context->stripes[stripe].buf + (stripeoff << Vcb->sector_shift), (uint8_t*)context->csum + (Vcb->csum_size * off))) {
+                } else if (RtlCheckBit(&context->has_csum, off) || RtlCheckBit(&context->stripes[stripe].unread, stripeoff)) {
+                    if (RtlCheckBit(&context->stripes[stripe].unread, stripeoff) || !check_sector_csum(Vcb, context->stripes[stripe].buf + (stripeoff << Vcb->sector_shift), (uint8_t*)context->csum + (Vcb->csum_size * off))) {
                         RtlSetBit(&context->stripes[stripe].error, i);
                         log_device_error(Vcb, c->devices[stripe], BTRFS_DEV_STAT_CORRUPTION_ERRS);
 
@@ -1757,7 +1828,7 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
             do_xor(context->parity_scratch, &context->stripes[stripe].buf[num * c->chunk_item->stripe_len], (ULONG)c->chunk_item->stripe_len);
 
         stripe = (stripe + 1) % c->chunk_item->num_stripes;
-        stripeoff = num * sectors_per_stripe;
+        stripeoff = (ULONG)num * sectors_per_stripe;
     }
 
     // check parity
@@ -1767,6 +1838,11 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
 
         for (ULONG i = 0; i < sectors_per_stripe; i++) {
             ULONG o, j;
+
+            if (RtlCheckBit(&context->stripes[parity].unread, ((ULONG)num * sectors_per_stripe) + i)) {
+                RtlSetBit(&context->stripes[parity].error, i);
+                continue;
+            }
 
             o = i << Vcb->sector_shift;
             for (j = 0; j < Vcb->superblock.sectorsize; j++) { // FIXME - use SSE
@@ -1781,6 +1857,8 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
 
     // log and fix errors
 
+    stripeoff = (ULONG)num * sectors_per_stripe;
+
     if (missing_devices > 0)
         return;
 
@@ -1793,20 +1871,26 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
         off = (ULONG)((bit_start + num - stripe_start) * sectors_per_stripe * (c->chunk_item->num_stripes - 1)) + i;
 
         while (stripe != parity) {
+            bool lost = RtlCheckBit(&context->stripes[stripe].unread, stripeoff + i);
+
             if (RtlCheckBit(&context->alloc, off)) {
                 alloc = true;
 
                 if (RtlCheckBit(&context->unknown, off) && !RtlCheckBit(&context->has_csum, off))
                     unknown = true;
 
-                if (RtlCheckBit(&context->stripes[stripe].error, i)) {
-                    bad_stripe = stripe;
-                    bad_off = off;
-                    num_errors++;
+                if (RtlCheckBit(&context->stripes[stripe].error, i))
+                    lost = true;
+            }
 
-                    if (RtlCheckBit(&context->is_tree, off))
-                        bad_node = true;
-                }
+            // The parity covers free space too: what's missing there has to be rebuilt along with the rest.
+            if (lost) {
+                bad_stripe = stripe;
+                bad_off = off;
+                num_errors++;
+
+                if (RtlCheckBit(&context->is_tree, off))
+                    bad_node = true;
             }
 
             off += sectors_per_stripe;
@@ -1832,7 +1916,7 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
             bad_off = (ULONG)((bit_start + num - stripe_start) * sectors_per_stripe * (c->chunk_item->num_stripes - 1)) + i;
             addr = c->offset + (stripe_start * (c->chunk_item->num_stripes - 1) * c->chunk_item->stripe_len) + (bad_off << Vcb->sector_shift);
 
-            context->stripes[parity].rewrite = true;
+            RtlSetBits(&context->stripes[parity].fixed, stripeoff + i, 1);
 
             log_error(Vcb, addr, c->devices[parity]->devitem.devid, false, true, true);
             log_device_error(Vcb, c->devices[parity], BTRFS_DEV_STAT_CORRUPTION_ERRS);
@@ -1852,7 +1936,7 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
                     RtlCopyMemory(&context->stripes[bad_stripe].buf[(num * c->chunk_item->stripe_len) + (i << Vcb->sector_shift)],
                                   &context->parity_scratch[i << Vcb->sector_shift], Vcb->superblock.nodesize);
 
-                    context->stripes[bad_stripe].rewrite = true;
+                    RtlSetBits(&context->stripes[bad_stripe].fixed, stripeoff + i, node_sectors);
 
                     log_error(Vcb, addr, c->devices[bad_stripe]->devitem.devid, true, true, false);
                 } else
@@ -1866,15 +1950,20 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
 
                 get_sector_csum(Vcb, &context->parity_scratch[i << Vcb->sector_shift], hash);
 
-                if (RtlCompareMemory(hash, (uint8_t*)context->csum + (Vcb->csum_size * bad_off), Vcb->csum_size) == Vcb->csum_size) {
+                // (without a checksum, it's here because it couldn't be read)
+                if (RtlCheckBit(&context->has_csum, bad_off) ?
+                    RtlCompareMemory(hash, (uint8_t*)context->csum + (Vcb->csum_size * bad_off), Vcb->csum_size) == Vcb->csum_size :
+                    !RtlCheckBit(&context->unknown, bad_off) && !RtlCheckBit(&context->stripes[parity].unread, stripeoff + i)) {
                     RtlCopyMemory(&context->stripes[bad_stripe].buf[(num * c->chunk_item->stripe_len) + (i << Vcb->sector_shift)],
                                   &context->parity_scratch[i << Vcb->sector_shift], Vcb->superblock.sectorsize);
 
-                    context->stripes[bad_stripe].rewrite = true;
+                    RtlSetBits(&context->stripes[bad_stripe].fixed, stripeoff + i, 1);
 
-                    log_error(Vcb, addr, c->devices[bad_stripe]->devitem.devid, false, true, false);
+                    if (RtlCheckBit(&context->alloc, bad_off))
+                        log_error(Vcb, addr, c->devices[bad_stripe]->devitem.devid, false, true, false);
                 } else
-                    log_error(Vcb, addr, c->devices[bad_stripe]->devitem.devid, false, false, false);
+                    if (RtlCheckBit(&context->alloc, bad_off))
+                        log_error(Vcb, addr, c->devices[bad_stripe]->devitem.devid, false, false, false);
             }
         } else {
             stripe = (parity + 1) % c->chunk_item->num_stripes;
@@ -1896,7 +1985,7 @@ static void scrub_raid5_stripe(device_extension* Vcb, chunk* c, scrub_context_ra
 
         // A tree node has been dealt with as a whole, repaired or not, and so has its parity.
         if (bad_node)
-            i += (Vcb->superblock.nodesize >> Vcb->sector_shift) - 1;
+            i += node_sectors - 1;
     }
 }
 
@@ -1906,11 +1995,11 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
     ULONG sectors_per_stripe = (ULONG)(c->chunk_item->stripe_len >> Vcb->sector_shift), off;
     uint16_t stripe, parity1 = (bit_start + num + c->chunk_item->num_stripes - 2) % c->chunk_item->num_stripes;
     uint16_t parity2 = (parity1 + 1) % c->chunk_item->num_stripes;
-    uint64_t stripeoff;
+    ULONG stripeoff, node_sectors = Vcb->superblock.nodesize >> Vcb->sector_shift;
 
     stripe = (parity1 + 2) % c->chunk_item->num_stripes;
     off = (ULONG)(bit_start + num - stripe_start) * sectors_per_stripe * (c->chunk_item->num_stripes - 2);
-    stripeoff = num * sectors_per_stripe;
+    stripeoff = (ULONG)num * sectors_per_stripe;
 
     if (c->devices[parity1]->devobj)
         RtlCopyMemory(context->parity_scratch, &context->stripes[parity1].buf[num * c->chunk_item->stripe_len], (ULONG)c->chunk_item->stripe_len);
@@ -1927,7 +2016,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                     struct btrfs_header* th = (struct btrfs_header*)&context->stripes[stripe].buf[stripeoff << Vcb->sector_shift];
                     uint64_t addr = c->offset + (stripe_start * (c->chunk_item->num_stripes - 2) * c->chunk_item->stripe_len) + (off << Vcb->sector_shift);
 
-                    if (!check_tree_checksum(Vcb, th) || th->bytenr != addr) {
+                    if (!RtlAreBitsClear(&context->stripes[stripe].unread, stripeoff, node_sectors) || !check_tree_checksum(Vcb, th) || th->bytenr != addr) {
                         RtlSetBits(&context->stripes[stripe].error, i, Vcb->superblock.nodesize >> Vcb->sector_shift);
                         log_device_error(Vcb, c->devices[stripe], BTRFS_DEV_STAT_CORRUPTION_ERRS);
 
@@ -1940,12 +2029,8 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                     i += (Vcb->superblock.nodesize >> Vcb->sector_shift) - 1;
 
                     continue;
-                } else if (RtlCheckBit(&context->has_csum, off)) {
-                    uint8_t hash[MAX_HASH_SIZE];
-
-                    get_sector_csum(Vcb, context->stripes[stripe].buf + (stripeoff << Vcb->sector_shift), hash);
-
-                    if (RtlCompareMemory(hash, (uint8_t*)context->csum + (Vcb->csum_size * off), Vcb->csum_size) != Vcb->csum_size) {
+                } else if (RtlCheckBit(&context->has_csum, off) || RtlCheckBit(&context->stripes[stripe].unread, stripeoff)) {
+                    if (RtlCheckBit(&context->stripes[stripe].unread, stripeoff) || !check_sector_csum(Vcb, context->stripes[stripe].buf + (stripeoff << Vcb->sector_shift), (uint8_t*)context->csum + (Vcb->csum_size * off))) {
                         uint64_t addr = c->offset + (stripe_start * (c->chunk_item->num_stripes - 2) * c->chunk_item->stripe_len) + (off << Vcb->sector_shift);
 
                         RtlSetBit(&context->stripes[stripe].error, i);
@@ -1965,7 +2050,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
             do_xor(context->parity_scratch, &context->stripes[stripe].buf[num * c->chunk_item->stripe_len], (uint32_t)c->chunk_item->stripe_len);
 
         stripe = (stripe + 1) % c->chunk_item->num_stripes;
-        stripeoff = num * sectors_per_stripe;
+        stripeoff = (ULONG)num * sectors_per_stripe;
     }
 
     RtlClearAllBits(&context->stripes[parity1].error);
@@ -1975,6 +2060,11 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
 
         for (ULONG i = 0; i < sectors_per_stripe; i++) {
             ULONG o, j;
+
+            if (RtlCheckBit(&context->stripes[parity1].unread, ((ULONG)num * sectors_per_stripe) + i)) {
+                RtlSetBit(&context->stripes[parity1].error, i);
+                continue;
+            }
 
             o = i << Vcb->sector_shift;
             for (j = 0; j < Vcb->superblock.sectorsize; j++) { // FIXME - use SSE
@@ -2002,7 +2092,8 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
         }
 
         for (ULONG i = 0; i < sectors_per_stripe; i++) {
-            if (RtlCompareMemory(&context->stripes[parity2].buf[(num * c->chunk_item->stripe_len) + (i << Vcb->sector_shift)],
+            if (RtlCheckBit(&context->stripes[parity2].unread, ((ULONG)num * sectors_per_stripe) + i) ||
+                RtlCompareMemory(&context->stripes[parity2].buf[(num * c->chunk_item->stripe_len) + (i << Vcb->sector_shift)],
                                  &context->parity_scratch2[i << Vcb->sector_shift], Vcb->superblock.sectorsize) != Vcb->superblock.sectorsize)
                 RtlSetBit(&context->stripes[parity2].error, i);
         }
@@ -2012,6 +2103,8 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
         return STATUS_SUCCESS;
 
     // log and fix errors
+
+    stripeoff = (ULONG)num * sectors_per_stripe;
 
     for (ULONG i = 0; i < sectors_per_stripe; i++) {
         ULONG num_errors = 0;
@@ -2023,29 +2116,53 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
         off = (ULONG)((bit_start + num - stripe_start) * sectors_per_stripe * (c->chunk_item->num_stripes - 2)) + i;
 
         while (stripe != parity1) {
+            bool lost = !c->devices[stripe]->devobj || RtlCheckBit(&context->stripes[stripe].unread, stripeoff + i);
+
             if (RtlCheckBit(&context->alloc, off)) {
                 alloc = true;
 
                 if (RtlCheckBit(&context->unknown, off) && !RtlCheckBit(&context->has_csum, off))
                     unknown = true;
 
-                if (!c->devices[stripe]->devobj || RtlCheckBit(&context->stripes[stripe].error, i)) {
-                    if (num_errors == 0) {
-                        bad_stripe1 = stripe;
-                        bad_off1 = off;
-                    } else if (num_errors == 1) {
-                        bad_stripe2 = stripe;
-                        bad_off2 = off;
-                    }
-                    num_errors++;
+                if (RtlCheckBit(&context->stripes[stripe].error, i))
+                    lost = true;
+            }
 
-                    if (RtlCheckBit(&context->is_tree, off))
-                        bad_node = true;
+            // The parity covers free space too: what's missing there has to be rebuilt along with the rest.
+            if (lost) {
+                if (num_errors == 0) {
+                    bad_stripe1 = stripe;
+                    bad_off1 = off;
+                } else if (num_errors == 1) {
+                    bad_stripe2 = stripe;
+                    bad_off2 = off;
                 }
+                num_errors++;
+
+                if (RtlCheckBit(&context->is_tree, off))
+                    bad_node = true;
             }
 
             off += sectors_per_stripe;
             stripe = (stripe + 1) % c->chunk_item->num_stripes;
+        }
+
+        // A tree node is rebuilt as a whole, and free space beside it may be unreadable further on.
+        if (bad_node && num_errors == 1) {
+            stripe = (parity1 + 2) % c->chunk_item->num_stripes;
+            off = (ULONG)((bit_start + num - stripe_start) * sectors_per_stripe * (c->chunk_item->num_stripes - 2)) + i;
+
+            while (stripe != parity1) {
+                if (stripe != bad_stripe1 && !RtlCheckBit(&context->alloc, off) &&
+                    !RtlAreBitsClear(&context->stripes[stripe].unread, stripeoff + i, node_sectors)) {
+                    bad_stripe2 = stripe;
+                    bad_off2 = off;
+                    num_errors++;
+                }
+
+                off += sectors_per_stripe;
+                stripe = (stripe + 1) % c->chunk_item->num_stripes;
+            }
         }
 
         if (!alloc)
@@ -2068,7 +2185,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                 bad_off1 = (ULONG)((bit_start + num - stripe_start) * sectors_per_stripe * (c->chunk_item->num_stripes - 2)) + i;
                 addr = c->offset + (stripe_start * (c->chunk_item->num_stripes - 2) * c->chunk_item->stripe_len) + (bad_off1 << Vcb->sector_shift);
 
-                context->stripes[parity1].rewrite = true;
+                RtlSetBits(&context->stripes[parity1].fixed, stripeoff + i, 1);
 
                 log_error(Vcb, addr, c->devices[parity1]->devitem.devid, false, true, true);
                 log_device_error(Vcb, c->devices[parity1], BTRFS_DEV_STAT_CORRUPTION_ERRS);
@@ -2082,7 +2199,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                 bad_off1 = (ULONG)((bit_start + num - stripe_start) * sectors_per_stripe * (c->chunk_item->num_stripes - 2)) + i;
                 addr = c->offset + (stripe_start * (c->chunk_item->num_stripes - 2) * c->chunk_item->stripe_len) + (bad_off1 << Vcb->sector_shift);
 
-                context->stripes[parity2].rewrite = true;
+                RtlSetBits(&context->stripes[parity2].fixed, stripeoff + i, 1);
 
                 log_error(Vcb, addr, c->devices[parity2]->devitem.devid, false, true, true);
                 log_device_error(Vcb, c->devices[parity2], BTRFS_DEV_STAT_CORRUPTION_ERRS);
@@ -2169,7 +2286,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                                 stripe = (stripe + 1) % c->chunk_item->num_stripes;
                             }
 
-                            context->stripes[parity1].rewrite = true;
+                            RtlSetBits(&context->stripes[parity1].fixed, stripeoff + i, node_sectors);
 
                             log_error(Vcb, addr, c->devices[parity1]->devitem.devid, false, true, true);
                             log_device_error(Vcb, c->devices[parity1], BTRFS_DEV_STAT_CORRUPTION_ERRS);
@@ -2199,7 +2316,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                                     stripe = stripe == 0 ? (c->chunk_item->num_stripes - 1) : (stripe - 1);
                                 }
 
-                                context->stripes[parity2].rewrite = true;
+                                RtlSetBits(&context->stripes[parity2].fixed, stripeoff + i, node_sectors);
 
                                 log_error(Vcb, addr, c->devices[parity2]->devitem.devid, false, true, true);
                                 log_device_error(Vcb, c->devices[parity2], BTRFS_DEV_STAT_CORRUPTION_ERRS);
@@ -2207,28 +2324,45 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                         }
                     }
 
-                    context->stripes[bad_stripe1].rewrite = true;
+                    RtlSetBits(&context->stripes[bad_stripe1].fixed, stripeoff + i, node_sectors);
 
                     log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, true, true, false);
                 } else
                     log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, true, false, false);
             } else {
-                uint8_t hash1[MAX_HASH_SIZE];
-                uint8_t hash2[MAX_HASH_SIZE];
+                bool has_csum = RtlCheckBit(&context->has_csum, bad_off1);
+                bool good1 = false, good2 = false;
 
-                if (c->devices[parity1]->devobj)
-                    get_sector_csum(Vcb, &context->parity_scratch[i << Vcb->sector_shift], hash1);
+                // Without a checksum, the sector is here because it couldn't be read or its disk is missing.
+                if (c->devices[parity1]->devobj) {
+                    if (has_csum)
+                        good1 = check_sector_csum(Vcb, &context->parity_scratch[i << Vcb->sector_shift], (uint8_t*)context->csum + (bad_off1 * Vcb->csum_size));
+                    else
+                        good1 = !RtlCheckBit(&context->unknown, bad_off1) && !RtlCheckBit(&context->stripes[parity1].unread, stripeoff + i);
+                }
 
-                if (c->devices[parity2]->devobj)
-                    get_sector_csum(Vcb, scratch, hash2);
+                if (c->devices[parity2]->devobj) {
+                    if (has_csum)
+                        good2 = check_sector_csum(Vcb, scratch, (uint8_t*)context->csum + (bad_off1 * Vcb->csum_size));
+                    else
+                        good2 = !RtlCheckBit(&context->unknown, bad_off1) && !RtlCheckBit(&context->stripes[parity2].unread, stripeoff + i);
+                }
 
-                if ((c->devices[parity1]->devobj && RtlCompareMemory(hash1, (uint8_t*)context->csum + (bad_off1 * Vcb->csum_size), Vcb->csum_size) == Vcb->csum_size) ||
-                    (c->devices[parity2]->devobj && RtlCompareMemory(hash2, (uint8_t*)context->csum + (bad_off1 * Vcb->csum_size), Vcb->csum_size) == Vcb->csum_size)) {
-                    if (c->devices[parity2]->devobj && RtlCompareMemory(hash2, (uint8_t*)context->csum + (bad_off1 * Vcb->csum_size), Vcb->csum_size) == Vcb->csum_size) {
+                if (!has_csum && good1 && good2 &&
+                    RtlCompareMemory(&context->parity_scratch[i << Vcb->sector_shift], scratch, Vcb->superblock.sectorsize) != Vcb->superblock.sectorsize) {
+                    // The parities disagree. It can't be told which is right, but for free space it's enough that they agree again.
+                    good1 = false;
+
+                    if (RtlCheckBit(&context->alloc, bad_off1))
+                        good2 = false;
+                }
+
+                if (good1 || good2) {
+                    if (good2) {
                         RtlCopyMemory(&context->stripes[bad_stripe1].buf[(num * c->chunk_item->stripe_len) + (i << Vcb->sector_shift)],
                                       scratch, Vcb->superblock.sectorsize);
 
-                        if (c->devices[parity1]->devobj && RtlCompareMemory(hash1, (uint8_t*)context->csum + (bad_off1 * Vcb->csum_size), Vcb->csum_size) != Vcb->csum_size) {
+                        if (c->devices[parity1]->devobj && !good1) {
                             // fix parity 1
 
                             stripe = (parity1 + 2) % c->chunk_item->num_stripes;
@@ -2247,7 +2381,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                                 stripe = (stripe + 1) % c->chunk_item->num_stripes;
                             }
 
-                            context->stripes[parity1].rewrite = true;
+                            RtlSetBits(&context->stripes[parity1].fixed, stripeoff + i, 1);
 
                             log_error(Vcb, addr, c->devices[parity1]->devitem.devid, false, true, true);
                             log_device_error(Vcb, c->devices[parity1], BTRFS_DEV_STAT_CORRUPTION_ERRS);
@@ -2256,7 +2390,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                         RtlCopyMemory(&context->stripes[bad_stripe1].buf[(num * c->chunk_item->stripe_len) + (i << Vcb->sector_shift)],
                                       &context->parity_scratch[i << Vcb->sector_shift], Vcb->superblock.sectorsize);
 
-                        if (c->devices[parity2]->devobj && RtlCompareMemory(hash2, (uint8_t*)context->csum + (bad_off1 * Vcb->csum_size), Vcb->csum_size) != Vcb->csum_size) {
+                        if (c->devices[parity2]->devobj && !good2) {
                             // fix parity 2
                             stripe = parity1 == 0 ? (c->chunk_item->num_stripes - 1) : (parity1 - 1);
 
@@ -2276,18 +2410,20 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                                 stripe = stripe == 0 ? (c->chunk_item->num_stripes - 1) : (stripe - 1);
                             }
 
-                            context->stripes[parity2].rewrite = true;
+                            RtlSetBits(&context->stripes[parity2].fixed, stripeoff + i, 1);
 
                             log_error(Vcb, addr, c->devices[parity2]->devitem.devid, false, true, true);
                             log_device_error(Vcb, c->devices[parity2], BTRFS_DEV_STAT_CORRUPTION_ERRS);
                         }
                     }
 
-                    context->stripes[bad_stripe1].rewrite = true;
+                    RtlSetBits(&context->stripes[bad_stripe1].fixed, stripeoff + i, 1);
 
-                    log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, false, true, false);
+                    if (RtlCheckBit(&context->alloc, bad_off1))
+                        log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, false, true, false);
                 } else
-                    log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, false, false, false);
+                    if (RtlCheckBit(&context->alloc, bad_off1))
+                        log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, false, false, false);
             }
 
             ExFreePool(scratch);
@@ -2296,6 +2432,9 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
             uint64_t addr;
             uint32_t len = (RtlCheckBit(&context->is_tree, bad_off1) || RtlCheckBit(&context->is_tree, bad_off2)) ? Vcb->superblock.nodesize : Vcb->superblock.sectorsize;
             uint8_t gyx, gx, denom, a, b, *p, *q, *pxy, *qxy;
+            ULONG len_sectors = len >> Vcb->sector_shift;
+            bool parities_read = RtlAreBitsClear(&context->stripes[parity1].unread, stripeoff + i, len_sectors) &&
+                                 RtlAreBitsClear(&context->stripes[parity2].unread, stripeoff + i, len_sectors);
             uint32_t j;
 
             stripe = parity1 == 0 ? (c->chunk_item->num_stripes - 1) : (parity1 - 1);
@@ -2372,21 +2511,32 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                     RtlCopyMemory(&context->stripes[bad_stripe1].buf[(num * c->chunk_item->stripe_len) + (i << Vcb->sector_shift)],
                                   &context->parity_scratch[i << Vcb->sector_shift], Vcb->superblock.nodesize);
 
-                    context->stripes[bad_stripe1].rewrite = true;
+                    RtlSetBits(&context->stripes[bad_stripe1].fixed, stripeoff + i, node_sectors);
 
                     log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, true, true, false);
                 } else
                     log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, true, false, false);
             } else {
-                if (check_sector_csum(Vcb, &context->parity_scratch[i << Vcb->sector_shift], (uint8_t*)context->csum + (Vcb->csum_size * bad_off1))) {
-                    RtlCopyMemory(&context->stripes[bad_stripe1].buf[(num * c->chunk_item->stripe_len) + (i << Vcb->sector_shift)],
-                                  &context->parity_scratch[i << Vcb->sector_shift], Vcb->superblock.sectorsize);
+                if (RtlCheckBit(&context->has_csum, bad_off1) ?
+                    check_sector_csum(Vcb, &context->parity_scratch[i << Vcb->sector_shift], (uint8_t*)context->csum + (Vcb->csum_size * bad_off1)) :
+                    parities_read && !RtlCheckBit(&context->unknown, bad_off1)) {
+                    bool is_alloc = RtlCheckBit(&context->alloc, bad_off1);
 
-                    context->stripes[bad_stripe1].rewrite = true;
+                    // Free space beside a tree node is rebuilt with it, but only what couldn't be read: it may hold new data already.
+                    for (j = 0; j < (is_alloc ? 1 : len_sectors); j++) {
+                        if (is_alloc || RtlCheckBit(&context->stripes[bad_stripe1].unread, stripeoff + i + j)) {
+                            RtlCopyMemory(&context->stripes[bad_stripe1].buf[(num * c->chunk_item->stripe_len) + ((i + j) << Vcb->sector_shift)],
+                                          &context->parity_scratch[(i + j) << Vcb->sector_shift], Vcb->superblock.sectorsize);
 
-                    log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, false, true, false);
+                            RtlSetBit(&context->stripes[bad_stripe1].fixed, stripeoff + i + j);
+                        }
+                    }
+
+                    if (RtlCheckBit(&context->alloc, bad_off1))
+                        log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, false, true, false);
                 } else
-                    log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, false, false, false);
+                    if (RtlCheckBit(&context->alloc, bad_off1))
+                        log_error(Vcb, addr, c->devices[bad_stripe1]->devitem.devid, false, false, false);
             }
 
             addr = c->offset + (stripe_start * (c->chunk_item->num_stripes - 2) * c->chunk_item->stripe_len) + (bad_off2 << Vcb->sector_shift);
@@ -2398,21 +2548,32 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
                     RtlCopyMemory(&context->stripes[bad_stripe2].buf[(num * c->chunk_item->stripe_len) + (i << Vcb->sector_shift)],
                                   &context->parity_scratch2[i << Vcb->sector_shift], Vcb->superblock.nodesize);
 
-                    context->stripes[bad_stripe2].rewrite = true;
+                    RtlSetBits(&context->stripes[bad_stripe2].fixed, stripeoff + i, node_sectors);
 
                     log_error(Vcb, addr, c->devices[bad_stripe2]->devitem.devid, true, true, false);
                 } else
                     log_error(Vcb, addr, c->devices[bad_stripe2]->devitem.devid, true, false, false);
             } else {
-                if (check_sector_csum(Vcb, &context->parity_scratch2[i << Vcb->sector_shift], (uint8_t*)context->csum + (Vcb->csum_size * bad_off2))) {
-                    RtlCopyMemory(&context->stripes[bad_stripe2].buf[(num * c->chunk_item->stripe_len) + (i << Vcb->sector_shift)],
-                                  &context->parity_scratch2[i << Vcb->sector_shift], Vcb->superblock.sectorsize);
+                if (RtlCheckBit(&context->has_csum, bad_off2) ?
+                    check_sector_csum(Vcb, &context->parity_scratch2[i << Vcb->sector_shift], (uint8_t*)context->csum + (Vcb->csum_size * bad_off2)) :
+                    parities_read && !RtlCheckBit(&context->unknown, bad_off2)) {
+                    bool is_alloc = RtlCheckBit(&context->alloc, bad_off2);
 
-                    context->stripes[bad_stripe2].rewrite = true;
+                    // Free space beside a tree node is rebuilt with it, but only what couldn't be read: it may hold new data already.
+                    for (j = 0; j < (is_alloc ? 1 : len_sectors); j++) {
+                        if (is_alloc || RtlCheckBit(&context->stripes[bad_stripe2].unread, stripeoff + i + j)) {
+                            RtlCopyMemory(&context->stripes[bad_stripe2].buf[(num * c->chunk_item->stripe_len) + ((i + j) << Vcb->sector_shift)],
+                                          &context->parity_scratch2[(i + j) << Vcb->sector_shift], Vcb->superblock.sectorsize);
 
-                    log_error(Vcb, addr, c->devices[bad_stripe2]->devitem.devid, false, true, false);
+                            RtlSetBit(&context->stripes[bad_stripe2].fixed, stripeoff + i + j);
+                        }
+                    }
+
+                    if (RtlCheckBit(&context->alloc, bad_off2))
+                        log_error(Vcb, addr, c->devices[bad_stripe2]->devitem.devid, false, true, false);
                 } else
-                    log_error(Vcb, addr, c->devices[bad_stripe2]->devitem.devid, false, false, false);
+                    if (RtlCheckBit(&context->alloc, bad_off2))
+                        log_error(Vcb, addr, c->devices[bad_stripe2]->devitem.devid, false, false, false);
             }
         } else {
             stripe = (parity2 + 1) % c->chunk_item->num_stripes;
@@ -2434,7 +2595,7 @@ static NTSTATUS scrub_raid6_stripe(device_extension* Vcb, chunk* c, scrub_contex
 
         // A tree node has been dealt with as a whole, repaired or not, and so has its parity.
         if (bad_node)
-            i += (Vcb->superblock.nodesize >> Vcb->sector_shift) - 1;
+            i += node_sectors - 1;
     }
 
     return STATUS_SUCCESS;
@@ -2447,6 +2608,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
     bool b;
     uint64_t run_start, run_end, full_stripe_len, stripe;
     uint32_t max_read, num_sectors;
+    ULONG errorlen;
     ULONG arrlen, *allocarr, *csumarr = NULL, *treearr, *unknownarr, num_parity_stripes = c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6 ? 2 : 1;
     scrub_context_raid56 context;
     uint16_t i;
@@ -2653,45 +2815,27 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
 
     max_read = (uint32_t)min(1048576 / c->chunk_item->stripe_len, stripe_end - stripe_start + 1); // only process 1 MB of data at a time
 
+    errorlen = (ULONG)sector_align(((max_read * c->chunk_item->stripe_len) >> Vcb->sector_shift) / 8 + 1, sizeof(ULONG));
+
     for (i = 0; i < c->chunk_item->num_stripes; i++) {
-        context.stripes[i].buf = ExAllocatePoolWithTag(PagedPool, (ULONG)(max_read * c->chunk_item->stripe_len), ALLOC_TAG);
-        if (!context.stripes[i].buf) {
-            uint64_t j;
+        scrub_context_raid56_stripe* s = &context.stripes[i];
 
+        s->buf = ExAllocatePoolWithTag(PagedPool, (ULONG)(max_read * c->chunk_item->stripe_len), ALLOC_TAG);
+        s->errorarr = ExAllocatePoolWithTag(PagedPool, errorlen, ALLOC_TAG);
+        s->unreadarr = ExAllocatePoolWithTag(PagedPool, errorlen, ALLOC_TAG);
+        s->fixedarr = ExAllocatePoolWithTag(PagedPool, errorlen, ALLOC_TAG);
+
+        if (!s->buf || !s->errorarr || !s->unreadarr || !s->fixedarr) {
             ERR("out of memory\n");
-
-            for (j = 0; j < i; j++) {
-                ExFreePool(context.stripes[j].buf);
-                ExFreePool(context.stripes[j].errorarr);
-            }
-            ExFreePool(context.stripes);
-
             Status = STATUS_INSUFFICIENT_RESOURCES;
-            goto end;
+            goto end2;
         }
 
-        context.stripes[i].errorarr = ExAllocatePoolWithTag(PagedPool, (ULONG)sector_align(((c->chunk_item->stripe_len >> Vcb->sector_shift) / 8) + 1, sizeof(ULONG)), ALLOC_TAG);
-        if (!context.stripes[i].errorarr) {
-            uint64_t j;
+        RtlInitializeBitMap(&s->error, s->errorarr, (ULONG)(c->chunk_item->stripe_len >> Vcb->sector_shift));
+        RtlInitializeBitMap(&s->unread, s->unreadarr, (ULONG)((max_read * c->chunk_item->stripe_len) >> Vcb->sector_shift));
+        RtlInitializeBitMap(&s->fixed, s->fixedarr, (ULONG)((max_read * c->chunk_item->stripe_len) >> Vcb->sector_shift));
 
-            ERR("out of memory\n");
-
-            ExFreePool(context.stripes[i].buf);
-
-            for (j = 0; j < i; j++) {
-                ExFreePool(context.stripes[j].buf);
-                ExFreePool(context.stripes[j].errorarr);
-            }
-            ExFreePool(context.stripes);
-
-            Status = STATUS_INSUFFICIENT_RESOURCES;
-            goto end;
-        }
-
-        RtlInitializeBitMap(&context.stripes[i].error, context.stripes[i].errorarr, (ULONG)(c->chunk_item->stripe_len >> Vcb->sector_shift));
-
-        context.stripes[i].context = &context;
-        context.stripes[i].rewrite = false;
+        s->context = &context;
     }
 
     stripe = stripe_start;
@@ -2714,6 +2858,9 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
 
         // read megabyte by megabyte
         for (i = 0; i < c->chunk_item->num_stripes; i++) {
+            RtlClearAllBits(&context.stripes[i].unread);
+            RtlClearAllBits(&context.stripes[i].fixed);
+
             if (c->devices[i]->devobj) {
                 PIO_STACK_LOCATION IrpSp;
 
@@ -2808,12 +2955,18 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
             KeWaitForSingleObject(&context.Event, Executive, KernelMode, false, NULL);
         }
 
-        // return an error if any of the stripes returned an error
+        // a bad sector is damage like any other; without the disk there's nothing to scrub
         for (i = 0; i < c->chunk_item->num_stripes; i++) {
             if (!context.stripes[i].missing && !NT_SUCCESS(context.stripes[i].iosb.Status)) {
                 Status = context.stripes[i].iosb.Status;
                 log_device_error(Vcb, c->devices[i], BTRFS_DEV_STAT_READ_ERRS);
-                goto end4;
+
+                if (is_disk_gone(Status))
+                    goto end4;
+
+                reread_sectors(Vcb, c->devices[i], c->chunk_item->stripe[i].offset + context.stripes[i].offset, context.stripes[i].buf,
+                               (uint32_t)(read_stripes * c->chunk_item->stripe_len), &context.stripes[i].unread);
+                Status = STATUS_SUCCESS;
             }
         }
 
@@ -2849,9 +3002,25 @@ end4:
             break;
 
         for (i = 0; i < c->chunk_item->num_stripes; i++) {
-            if (context.stripes[i].rewrite && c->devices[i]->devobj && !c->devices[i]->readonly) {
-                NTSTATUS Status2 = write_data_phys(c->devices[i]->devobj, c->devices[i]->fileobj, c->chunk_item->stripe[i].offset + context.stripes[i].offset,
-                                                   context.stripes[i].buf, (uint32_t)(read_stripes * c->chunk_item->stripe_len));
+            ULONG sectors = (ULONG)((read_stripes * c->chunk_item->stripe_len) >> Vcb->sector_shift);
+
+            if (!c->devices[i]->devobj || c->devices[i]->readonly)
+                continue;
+
+            for (ULONG j = 0; j < sectors; j++) {
+                ULONG n = 0;
+                NTSTATUS Status2;
+
+                while (j + n < sectors && RtlCheckBit(&context.stripes[i].fixed, j + n)) {
+                    n++;
+                }
+
+                if (n == 0)
+                    continue;
+
+                Status2 = write_data_phys(c->devices[i]->devobj, c->devices[i]->fileobj,
+                                          c->chunk_item->stripe[i].offset + context.stripes[i].offset + ((uint64_t)j << Vcb->sector_shift),
+                                          context.stripes[i].buf + ((size_t)j << Vcb->sector_shift), n << Vcb->sector_shift);
 
                 if (!NT_SUCCESS(Status2)) {
                     ERR("write_data_phys returned %08lx\n", Status2);
@@ -2860,9 +3029,9 @@ end4:
                     if (NT_SUCCESS(Status))
                         Status = Status2;
                 }
-            }
 
-            context.stripes[i].rewrite = false;
+                j += n;
+            }
         }
 
         if (!NT_SUCCESS(Status))
@@ -2873,8 +3042,17 @@ end4:
 
 end2:
     for (i = 0; i < c->chunk_item->num_stripes; i++) {
-        ExFreePool(context.stripes[i].buf);
-        ExFreePool(context.stripes[i].errorarr);
+        if (context.stripes[i].buf)
+            ExFreePool(context.stripes[i].buf);
+
+        if (context.stripes[i].errorarr)
+            ExFreePool(context.stripes[i].errorarr);
+
+        if (context.stripes[i].unreadarr)
+            ExFreePool(context.stripes[i].unreadarr);
+
+        if (context.stripes[i].fixedarr)
+            ExFreePool(context.stripes[i].fixedarr);
     }
     ExFreePool(context.stripes);
 
