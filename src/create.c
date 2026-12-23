@@ -2027,7 +2027,7 @@ uint32_t inherit_mode(fcb* parfcb, bool is_dir) {
 static NTSTATUS file_create_parse_ea(fcb* fcb, FILE_FULL_EA_INFORMATION* ea) {
     NTSTATUS Status;
     LIST_ENTRY ealist, *le;
-    uint16_t size = 0;
+    uint32_t size = 0;
     char* buf;
 
     InitializeListHead(&ealist);
@@ -2182,7 +2182,12 @@ static NTSTATUS file_create_parse_ea(fcb* fcb, FILE_FULL_EA_INFORMATION* ea) {
         if (size % 4 > 0)
             size += 4 - (size % 4);
 
-        size += (uint16_t)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + item->name.Length + 1 + item->value.Length;
+        size += (uint32_t)offsetof(FILE_FULL_EA_INFORMATION, EaName[0]) + item->name.Length + 1 + item->value.Length;
+
+        if (size > max_xattr_value(fcb->Vcb, sizeof(EA_EA) - 1)) {
+            Status = STATUS_EA_TOO_LARGE;
+            goto end;
+        }
 
         le = le->Flink;
     }
@@ -2194,7 +2199,7 @@ static NTSTATUS file_create_parse_ea(fcb* fcb, FILE_FULL_EA_INFORMATION* ea) {
         goto end;
     }
 
-    fcb->ea_xattr.Length = fcb->ea_xattr.MaximumLength = size;
+    fcb->ea_xattr.Length = fcb->ea_xattr.MaximumLength = (uint16_t)size;
     fcb->ea_xattr.Buffer = buf;
 
     fcb->ealen = 0;
@@ -3832,6 +3837,9 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
         // whoever overwrites a hidden or system file has to say so; others can become hidden or system files
         if (!fileref->fcb->ads && fileref->fcb->atts & ~IrpSp->Parameters.Create.FileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))
             return STATUS_ACCESS_DENIED;
+
+        if (!fileref->fcb->ads && Irp->AssociatedIrp.SystemBuffer && IrpSp->Parameters.Create.EaLength > max_xattr_value(Vcb, sizeof(EA_EA) - 1))
+            return STATUS_EA_TOO_LARGE;
 
         Status = empty_file(Vcb, Irp, fileref, rollback);
         if (!NT_SUCCESS(Status))

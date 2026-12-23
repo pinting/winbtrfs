@@ -393,6 +393,9 @@ NTSTATUS set_reparse_point2(fcb* fcb, REPARSE_DATA_BUFFER* rdb, ULONG buflen, cc
         if (fcb->type == BTRFS_FT_DIR || fcb->type == BTRFS_FT_CHRDEV || fcb->type == BTRFS_FT_BLKDEV) { // store as xattr
             ANSI_STRING buf;
 
+            if (buflen > max_xattr_value(fcb->Vcb, sizeof(EA_REPARSE) - 1))
+                return STATUS_IO_REPARSE_DATA_INVALID;
+
             buf.Buffer = ExAllocatePoolWithTag(PagedPool, buflen, ALLOC_TAG);
             if (!buf.Buffer) {
                 ERR("out of memory\n");

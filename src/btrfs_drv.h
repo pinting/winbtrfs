@@ -1052,6 +1052,11 @@ static __inline uint64_t make_file_id(root* r, uint64_t inode) {
     return (r->id << 40) | (inode & 0xffffffffff);
 }
 
+// The longest value an xattr of this name can have: it's one item, which has to fit into a node.
+static __inline uint32_t max_xattr_value(device_extension* Vcb, uint32_t namelen) {
+    return Vcb->superblock.nodesize - sizeof(struct btrfs_header) - sizeof(struct btrfs_item) - sizeof(struct btrfs_dir_item) - namelen;
+}
+
 #define keycmp(key1, key2)\
     ((key1.objectid < key2.objectid) ? -1 :\
     ((key1.objectid > key2.objectid) ? 1 :\

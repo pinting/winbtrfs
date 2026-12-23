@@ -815,6 +815,13 @@ static NTSTATUS set_file_security(device_extension* Vcb, PFILE_OBJECT FileObject
         goto end;
     }
 
+    if (RtlLengthSecurityDescriptor(fcb->sd) > max_xattr_value(Vcb, sizeof(EA_NTACL) - 1)) {
+        ExFreePool(fcb->sd);
+        fcb->sd = oldsd;
+        Status = STATUS_INVALID_ACL;
+        goto end;
+    }
+
     ExFreePool(oldsd);
 
     KeQuerySystemTime(&time);
@@ -1033,6 +1040,9 @@ NTSTATUS fcb_get_new_sd(fcb* fcb, file_ref* parfileref, ACCESS_STATE* as) {
         ERR("SeAssignSecurityEx returned %08lx\n", Status);
         return Status;
     }
+
+    if (RtlLengthSecurityDescriptor(fcb->sd) > max_xattr_value(fcb->Vcb, sizeof(EA_NTACL) - 1))
+        return STATUS_INVALID_ACL;
 
     Status = RtlGetOwnerSecurityDescriptor(fcb->sd, &owner, &defaulted);
     if (!NT_SUCCESS(Status)) {

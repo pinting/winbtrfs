@@ -4542,14 +4542,20 @@ static void remove_from_bootstrap(device_extension* Vcb, uint64_t objectid, uint
 }
 
 static NTSTATUS set_xattr(device_extension* Vcb, LIST_ENTRY* batchlist, root* subvol, uint64_t inode, char* name, uint16_t namelen,
-                          uint32_t crc32, uint8_t* data, uint16_t datalen) {
+                          uint32_t crc32, uint8_t* data, uint32_t datalen) {
     NTSTATUS Status;
     uint16_t xasize;
     struct btrfs_dir_item* xa;
 
     TRACE("(%p, %I64x, %I64x, %.*s, %08x, %p, %u)\n", Vcb, subvol->id, inode, namelen, name, crc32, data, datalen);
 
-    xasize = (uint16_t)sizeof(struct btrfs_dir_item) + namelen + datalen;
+    // refused when it's set, so it shouldn't come this far
+    if (datalen > max_xattr_value(Vcb, namelen)) {
+        ERR("xattr %.*s of inode %I64x is too long (%u bytes)\n", namelen, name, inode, datalen);
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    xasize = (uint16_t)(sizeof(struct btrfs_dir_item) + namelen + datalen);
 
     xa = ExAllocatePoolWithTag(PagedPool, xasize, ALLOC_TAG);
     if (!xa) {
@@ -4561,7 +4567,7 @@ static NTSTATUS set_xattr(device_extension* Vcb, LIST_ENTRY* batchlist, root* su
     xa->location.type = 0;
     xa->location.offset = 0;
     xa->transid = Vcb->superblock.generation;
-    xa->data_len = datalen;
+    xa->data_len = (uint16_t)datalen;
     xa->name_len = namelen;
     xa->type = BTRFS_FT_XATTR;
     RtlCopyMemory(&xa[1], name, namelen);
