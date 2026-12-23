@@ -463,6 +463,9 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
             }
 
             sd->dummy = false;
+            sd->atime = ii->atime;
+            sd->mtime = ii->mtime;
+            sd->ctime = ii->ctime;
         } else
             sd = NULL;
 
