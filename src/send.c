@@ -1592,6 +1592,58 @@ static NTSTATUS flush_refs(send_context* context, traverse_ptr* tp1, traverse_pt
     return STATUS_SUCCESS;
 }
 
+// Brings the current inode's names up to date and sets lastinode.path, if that hasn't been done yet.
+static NTSTATUS find_current_path(send_context* context, traverse_ptr* tp1, traverse_ptr* tp2) {
+    NTSTATUS Status;
+
+    // If the names are the same in both subvolumes, they may be in a shared tree node, which the comparison skips.
+    if (IsListEmpty(&context->lastinode.refs) && IsListEmpty(&context->lastinode.oldrefs) && !context->lastinode.path &&
+        !context->lastinode.deleting && context->lastinode.inode != BTRFS_FIRST_FREE_OBJECTID) {
+        struct btrfs_key searchkey;
+        traverse_ptr tp, next_tp;
+
+        searchkey.objectid = context->lastinode.inode;
+        searchkey.type = BTRFS_INODE_REF_KEY;
+        searchkey.offset = 0;
+
+        Status = find_item(context->Vcb, context->root, &tp, &searchkey, false, NULL);
+        if (!NT_SUCCESS(Status)) {
+            ERR("find_item returned %08lx\n", Status);
+            return Status;
+        }
+
+        while (tp.item->key.objectid < searchkey.objectid || (tp.item->key.objectid == searchkey.objectid && tp.item->key.type <= BTRFS_INODE_EXTREF_KEY)) {
+            if (tp.item->key.objectid == searchkey.objectid && (tp.item->key.type == BTRFS_INODE_REF_KEY || tp.item->key.type == BTRFS_INODE_EXTREF_KEY)) {
+                bool extref = tp.item->key.type == BTRFS_INODE_EXTREF_KEY;
+
+                Status = extref ? send_inode_extref(context, &tp, false) : send_inode_ref(context, &tp, false);
+
+                if (NT_SUCCESS(Status) && context->parent)
+                    Status = extref ? send_inode_extref(context, &tp, true) : send_inode_ref(context, &tp, true);
+
+                if (!NT_SUCCESS(Status)) {
+                    ERR("couldn't load the names of inode %I64x (%08lx)\n", context->lastinode.inode, Status);
+                    return Status;
+                }
+            }
+
+            if (!find_next_item(context->Vcb, &tp, &next_tp, false, NULL))
+                break;
+
+            tp = next_tp;
+        }
+    }
+
+    if (IsListEmpty(&context->lastinode.refs) && IsListEmpty(&context->lastinode.oldrefs))
+        return STATUS_SUCCESS;
+
+    Status = flush_refs(context, tp1, tp2);
+    if (!NT_SUCCESS(Status))
+        ERR("flush_refs returned %08lx\n", Status);
+
+    return Status;
+}
+
 static NTSTATUS wait_for_flush(send_context* context, traverse_ptr* tp1, traverse_ptr* tp2) {
     NTSTATUS Status;
     struct btrfs_key key1, key2;
@@ -2528,20 +2580,19 @@ static NTSTATUS flush_extents(send_context* context, traverse_ptr* tp1, traverse
 static NTSTATUS finish_inode(send_context* context, traverse_ptr* tp1, traverse_ptr* tp2) {
     LIST_ENTRY* le;
 
-    if (!IsListEmpty(&context->lastinode.refs) || !IsListEmpty(&context->lastinode.oldrefs)) {
-        NTSTATUS Status = flush_refs(context, tp1, tp2);
-        if (!NT_SUCCESS(Status)) {
-            ERR("flush_refs returned %08lx\n", Status);
-            return Status;
-        }
+    NTSTATUS Status = find_current_path(context, tp1, tp2);
 
-        if (context->send->cancelling)
-            return STATUS_SUCCESS;
+    if (!NT_SUCCESS(Status)) {
+        ERR("find_current_path returned %08lx\n", Status);
+        return Status;
     }
+
+    if (context->send->cancelling)
+        return STATUS_SUCCESS;
 
     if (!context->lastinode.deleting) {
         if (context->lastinode.file) {
-            NTSTATUS Status = flush_extents(context, tp1, tp2);
+            Status = flush_extents(context, tp1, tp2);
             if (!NT_SUCCESS(Status)) {
                 ERR("flush_extents returned %08lx\n", Status);
                 return Status;
@@ -2618,16 +2669,14 @@ static NTSTATUS send_extent_data(send_context* context, traverse_ptr* tp, traver
     if (tp && tp2 && tp->item->size == tp2->item->size && RtlCompareMemory(tp->item->data, tp2->item->data, tp->item->size) == tp->item->size)
         return STATUS_SUCCESS;
 
-    if (!IsListEmpty(&context->lastinode.refs) || !IsListEmpty(&context->lastinode.oldrefs)) {
-        Status = flush_refs(context, tp, tp2);
-        if (!NT_SUCCESS(Status)) {
-            ERR("flush_refs returned %08lx\n", Status);
-            return Status;
-        }
-
-        if (context->send->cancelling)
-            return STATUS_SUCCESS;
+    Status = find_current_path(context, tp, tp2);
+    if (!NT_SUCCESS(Status)) {
+        ERR("find_current_path returned %08lx\n", Status);
+        return Status;
     }
+
+    if (context->send->cancelling)
+        return STATUS_SUCCESS;
 
     if ((context->lastinode.mode & __S_IFLNK) == __S_IFLNK)
         return STATUS_SUCCESS;
@@ -2758,19 +2807,19 @@ typedef struct {
 } xattr_cmp;
 
 static NTSTATUS send_xattr(send_context* context, traverse_ptr* tp, traverse_ptr* tp2) {
+    NTSTATUS Status;
+
     if (tp && tp2 && tp->item->size == tp2->item->size && RtlCompareMemory(tp->item->data, tp2->item->data, tp->item->size) == tp->item->size)
         return STATUS_SUCCESS;
 
-    if (!IsListEmpty(&context->lastinode.refs) || !IsListEmpty(&context->lastinode.oldrefs)) {
-        NTSTATUS Status = flush_refs(context, tp, tp2);
-        if (!NT_SUCCESS(Status)) {
-            ERR("flush_refs returned %08lx\n", Status);
-            return Status;
-        }
-
-        if (context->send->cancelling)
-            return STATUS_SUCCESS;
+    Status = find_current_path(context, tp, tp2);
+    if (!NT_SUCCESS(Status)) {
+        ERR("find_current_path returned %08lx\n", Status);
+        return Status;
     }
+
+    if (context->send->cancelling)
+        return STATUS_SUCCESS;
 
     if (tp && tp->item->size < sizeof(struct btrfs_dir_item)) {
         ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp->item->key.objectid, tp->item->key.type, tp->item->key.offset,
