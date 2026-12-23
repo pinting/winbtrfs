@@ -4099,10 +4099,12 @@ NTSTATUS read_send_buffer(device_extension* Vcb, PFILE_OBJECT FileObject, void* 
     } else {
         *retlen = context->datalen;
         context->datalen = 0;
-        ExReleaseResourceLite(&Vcb->send_load_lock);
 
+        // This has to be inside the lock: after an error, the thread doesn't wait for us, and frees both.
         KeClearEvent(&context->buffer_event);
         KeSetEvent(&ccb->send->cleared_event, 0, false);
+
+        ExReleaseResourceLite(&Vcb->send_load_lock);
     }
 
     return STATUS_SUCCESS;
