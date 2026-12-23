@@ -367,18 +367,7 @@ static NTSTATUS send_inode(send_context* context, traverse_ptr* tp, traverse_ptr
         context->lastinode.new = true;
 
     if (tp->item->key.objectid == BTRFS_FIRST_FREE_OBJECTID) {
-        send_dir* sd;
-
-        Status = find_send_dir(context, tp->item->key.objectid, ii->generation, &sd, NULL);
-        if (!NT_SUCCESS(Status)) {
-            ERR("find_send_dir returned %08lx\n", Status);
-            return Status;
-        }
-
-        sd->atime = ii->atime;
-        sd->mtime = ii->mtime;
-        sd->ctime = ii->ctime;
-        context->root_dir = sd;
+        // load_root_dir has done this
     } else if (!tp2) {
         ULONG pos = context->datalen;
         uint16_t cmd;
@@ -2968,6 +2957,43 @@ static NTSTATUS send_xattr(send_context* context, traverse_ptr* tp, traverse_ptr
     return STATUS_SUCCESS;
 }
 
+// The root directory is needed throughout. If it's the same as in the parent subvolume, the comparison doesn't come across it.
+static NTSTATUS load_root_dir(send_context* context) {
+    NTSTATUS Status;
+    struct btrfs_key searchkey;
+    traverse_ptr tp;
+    struct btrfs_inode_item* ii;
+
+    searchkey.objectid = BTRFS_FIRST_FREE_OBJECTID;
+    searchkey.type = BTRFS_INODE_ITEM_KEY;
+    searchkey.offset = 0;
+
+    Status = find_item(context->Vcb, context->root, &tp, &searchkey, false, NULL);
+    if (!NT_SUCCESS(Status)) {
+        ERR("find_item returned %08lx\n", Status);
+        return Status;
+    }
+
+    if (keycmp(tp.item->key, searchkey) || tp.item->size < sizeof(struct btrfs_inode_item)) {
+        ERR("could not find the root directory of subvol %I64x\n", context->root->id);
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    Status = find_send_dir(context, BTRFS_FIRST_FREE_OBJECTID, 0, &context->root_dir, NULL);
+    if (!NT_SUCCESS(Status)) {
+        ERR("find_send_dir returned %08lx\n", Status);
+        return Status;
+    }
+
+    ii = (struct btrfs_inode_item*)tp.item->data;
+
+    context->root_dir->atime = ii->atime;
+    context->root_dir->mtime = ii->mtime;
+    context->root_dir->ctime = ii->ctime;
+
+    return STATUS_SUCCESS;
+}
+
 _Function_class_(KSTART_ROUTINE)
 static void __stdcall send_thread(void* ctx) {
     send_context* context = (send_context*)ctx;
@@ -3009,6 +3035,13 @@ static void __stdcall send_thread(void* ctx) {
     }
 
     ExConvertExclusiveToSharedLite(&context->Vcb->tree_lock);
+
+    Status = load_root_dir(context);
+    if (!NT_SUCCESS(Status)) {
+        ERR("load_root_dir returned %08lx\n", Status);
+        ExReleaseResourceLite(&context->Vcb->tree_lock);
+        goto end;
+    }
 
     searchkey.objectid = searchkey.offset = 0;
     searchkey.type = 0;
