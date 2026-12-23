@@ -3038,7 +3038,7 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
     PDEVICE_OBJECT DeviceObject;
     HANDLE h;
     LIST_ENTRY* le;
-    device* dev;
+    device* dev = NULL;
     struct btrfs_dev_item* di;
     uint64_t dev_id, size;
     uint8_t* mb;
@@ -3050,7 +3050,7 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
     traverse_ptr tp;
     STORAGE_DEVICE_NUMBER sdn;
     volume_device_extension* vde;
-    pdo_device_extension* pdode;
+    pdo_device_extension* pdode = NULL;
     const GUID* pnp_guid;
     GET_LENGTH_INFORMATION gli;
 
@@ -3095,8 +3095,7 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
     Status = get_device_pnp_name(DeviceObject, &pnp_name, &pnp_guid);
     if (!NT_SUCCESS(Status)) {
         ERR("get_device_pnp_name returned %08lx\n", Status);
-        ObDereferenceObject(fileobj);
-        return Status;
+        goto end2;
     }
 
     // If this is a disk, we have been handed the PDO, so need to go up to find something we can use
@@ -3106,15 +3105,13 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
     Status = dev_ioctl(DeviceObject, IOCTL_DISK_IS_WRITABLE, NULL, 0, NULL, 0, true, NULL);
     if (!NT_SUCCESS(Status)) {
         ERR("IOCTL_DISK_IS_WRITABLE returned %08lx\n", Status);
-        ObDereferenceObject(fileobj);
-        return Status;
+        goto end2;
     }
 
     Status = is_device_part_of_mounted_btrfs_raid(DeviceObject, fileobj);
     if (!NT_SUCCESS(Status)) {
         ERR("is_device_part_of_mounted_btrfs_raid returned %08lx\n", Status);
-        ObDereferenceObject(fileobj);
-        return Status;
+        goto end2;
     }
 
     // if disk, check it has no partitions
@@ -3155,8 +3152,8 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
     if (NT_SUCCESS(Status)) {
         if (sdn.DeviceType != FILE_DEVICE_DISK) { // FIXME - accept floppies and CDs?
             WARN("device was not disk\n");
-            ObDereferenceObject(fileobj);
-            return STATUS_INVALID_PARAMETER;
+            Status = STATUS_INVALID_PARAMETER;
+            goto end2;
         }
     } else {
         sdn.DeviceNumber = 0xffffffff;
@@ -3167,21 +3164,42 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
                         &gli, sizeof(gli), true, NULL);
     if (!NT_SUCCESS(Status)) {
         ERR("error reading length information: %08lx\n", Status);
-        ObDereferenceObject(fileobj);
-        return Status;
+        goto end2;
     }
 
     size = gli.Length.QuadPart;
 
     if (size < 0x100000) {
         ERR("device was not large enough to hold FS (%I64x bytes, need at least 1 MB)\n", size);
-        ObDereferenceObject(fileobj);
-        return STATUS_INTERNAL_ERROR;
+        Status = STATUS_INTERNAL_ERROR;
+        goto end2;
     }
 
     volume_removal(&pnp_name);
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+    // Not waiting for child_lock with tree_lock held: whoever removes a disk takes them the other way round.
+    while ((vde = Vcb->vde) && !ExAcquireResourceExclusiveLite(&vde->pdode->child_lock, false)) {
+        LARGE_INTEGER delay;
+
+        ExReleaseResourceLite(&Vcb->tree_lock);
+
+        delay.QuadPart = -100000; // 10 ms
+        KeDelayExecutionThread(KernelMode, false, &delay);
+
+        ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+    }
+
+    if (!vde || Vcb->removing || Vcb->readonly) { // changed meanwhile
+        if (vde)
+            ExReleaseResourceLite(&vde->pdode->child_lock);
+
+        Status = Vcb->readonly ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_NO_SUCH_DEVICE;
+        goto end;
+    }
+
+    pdode = vde->pdode;
 
     if (Vcb->need_write)
         Status = do_write(Vcb, Irp);
@@ -3251,6 +3269,7 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
     di = ExAllocatePoolWithTag(PagedPool, sizeof(struct btrfs_dev_item), ALLOC_TAG);
     if (!di) {
         ERR("out of memory\n");
+        Status = STATUS_INSUFFICIENT_RESOURCES;
         goto end;
     }
 
@@ -3322,9 +3341,6 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
 
     ExFreePool(mb);
 
-    vde = Vcb->vde;
-    pdode = vde->pdode;
-
     vc = ExAllocatePoolWithTag(NonPagedPool, sizeof(volume_child), ALLOC_TAG);
     if (!vc) {
         ERR("out of memory\n");
@@ -3343,11 +3359,6 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
     vc->locked_for_removal = false;
     vc->boot_volume = false;
 
-    Status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0, fileobj,
-                                            drvobj, pnp_removal, vde->pdode, &vc->notification_entry);
-    if (!NT_SUCCESS(Status))
-        WARN("IoRegisterPlugPlayNotification returned %08lx\n", Status);
-
     pnp_name2 = pnp_name;
 
     if (pnp_name.Length > 4 * sizeof(WCHAR) && pnp_name.Buffer[0] == '\\' && (pnp_name.Buffer[1] == '\\' || pnp_name.Buffer[1] == '?') &&
@@ -3365,6 +3376,7 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
         vc->pnp_name.Buffer = ExAllocatePoolWithTag(PagedPool, pnp_name2.Length, ALLOC_TAG);
         if (!vc->pnp_name.Buffer) {
             ERR("out of memory\n");
+            ExFreePool(vc);
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto end;
         }
@@ -3378,11 +3390,16 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
     vc->part_num = sdn.PartitionNumber;
     vc->had_drive_letter = false;
 
-    ExAcquireResourceExclusiveLite(&pdode->child_lock, true);
+    Status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0, fileobj,
+                                            drvobj, pnp_removal, pdode, &vc->notification_entry);
+    if (!NT_SUCCESS(Status))
+        WARN("IoRegisterPlugPlayNotification returned %08lx\n", Status);
+
     InsertTailList(&pdode->children, &vc->list_entry);
     pdode->num_children++;
     pdode->children_loaded++;
-    ExReleaseResourceLite(&pdode->child_lock);
+    ExReleaseResourceLite(&pdode->child_lock); // the mount manager may ask for the volume's disks
+    pdode = NULL;
 
     RtlInitUnicodeString(&mmdevpath, MOUNTMGR_DEVICE_NAME);
     Status = IoGetDeviceObjectPointer(&mmdevpath, FILE_READ_ATTRIBUTES, &mountmgrfo, &mountmgr);
@@ -3402,6 +3419,7 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
     Vcb->superblock.total_bytes += size;
     Vcb->devices_loaded++;
     InsertTailList(&Vcb->devices, &dev->list_entry);
+    dev = NULL;
 
     // FIXME - send notification that volume size has increased
 
@@ -3415,6 +3433,17 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
 
 end:
     free_trees(Vcb);
+
+    if (pdode)
+        ExReleaseResourceLite(&pdode->child_lock);
+
+    if (dev) { // not added
+        while (!IsListEmpty(&dev->space)) {
+            ExFreePool(CONTAINING_RECORD(RemoveHeadList(&dev->space), space, list_entry));
+        }
+
+        ExFreePool(dev);
+    }
 
     ExReleaseResourceLite(&Vcb->tree_lock);
 
