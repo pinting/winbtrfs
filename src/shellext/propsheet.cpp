@@ -1186,7 +1186,7 @@ static INT_PTR CALLBACK PropSheetDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam,
 
                                     GetDlgItemTextW(hwndDlg, LOWORD(wParam), s, sizeof(s) / sizeof(WCHAR));
 
-                                    bps->change_uid(hwndDlg, _wtoi(s));
+                                    bps->change_uid(hwndDlg, wcstoul(s, nullptr, 10));
                                     break;
                                 }
 
@@ -1195,7 +1195,7 @@ static INT_PTR CALLBACK PropSheetDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam,
 
                                     GetDlgItemTextW(hwndDlg, LOWORD(wParam), s, sizeof(s) / sizeof(WCHAR));
 
-                                    bps->change_gid(hwndDlg, _wtoi(s));
+                                    bps->change_gid(hwndDlg, wcstoul(s, nullptr, 10));
                                     break;
                                 }
                             }
