@@ -1707,6 +1707,56 @@ static NTSTATUS update_root_root(device_extension* Vcb, bool no_cache, PIRP Irp)
     return STATUS_SUCCESS;
 }
 
+/* Whether what wtc has written to c can be read back: STATUS_SUCCESS, or the error of a write that no other copy or
+ * parity makes up for. wtc->stripes has one entry for each stripe of the chunk, in order (see write_data). */
+static NTSTATUS check_tree_write(device_extension* Vcb, chunk* c, write_data_context* wtc) {
+    NTSTATUS Status = STATUS_SUCCESS, group_status = STATUS_SUCCESS;
+    uint16_t copies, i = 0, failed = 0, allowed = 0;
+    bool group_ok = false;
+
+    if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5)
+        allowed = 1;
+    else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6)
+        allowed = 2;
+
+    // how many stripes next to each other hold the same
+    if (allowed > 0 || c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID0)
+        copies = 1;
+    else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID10)
+        copies = max(c->chunk_item->sub_stripes, 1);
+    else
+        copies = c->chunk_item->num_stripes;
+
+    for (LIST_ENTRY* le = wtc->stripes.Flink; le != &wtc->stripes; le = le->Flink) {
+        write_data_stripe* stripe = CONTAINING_RECORD(le, write_data_stripe, list_entry);
+
+        if (i % copies == 0) {
+            group_ok = false;
+            group_status = STATUS_SUCCESS;
+        }
+
+        if (stripe->status == WriteDataStatus_Ignore) {
+            if (allowed > 0 && !c->devices[i]->devobj)
+                failed++;
+        } else if (NT_SUCCESS(stripe->iosb.Status))
+            group_ok = true;
+        else {
+            log_device_error(Vcb, stripe->device, BTRFS_DEV_STAT_WRITE_ERRS);
+            group_status = stripe->iosb.Status;
+            failed++;
+        }
+
+        i++;
+
+        if (allowed == 0 && i % copies == 0 && !group_ok && !NT_SUCCESS(group_status))
+            Status = group_status;
+        else if (failed > allowed && allowed > 0 && !NT_SUCCESS(group_status))
+            Status = group_status;
+    }
+
+    return Status;
+}
+
 NTSTATUS do_tree_writes(device_extension* Vcb, LIST_ENTRY* tree_writes, bool no_free) {
     chunk* c;
     LIST_ENTRY* le;
@@ -1847,24 +1897,30 @@ NTSTATUS do_tree_writes(device_extension* Vcb, LIST_ENTRY* tree_writes, bool no_
             KeWaitForSingleObject(&wtc[i].Event, Executive, KernelMode, false, NULL);
     }
 
+    Status = STATUS_SUCCESS;
+    le = tree_writes->Flink;
+
     for (i = 0; i < num_bits; i++) {
-        le = wtc[i].stripes.Flink;
-        while (le != &wtc[i].stripes) {
-            write_data_stripe* stripe = CONTAINING_RECORD(le, write_data_stripe, list_entry);
+        NTSTATUS Status2;
 
-            if (stripe->status != WriteDataStatus_Ignore && !NT_SUCCESS(stripe->iosb.Status)) {
-                Status = stripe->iosb.Status;
-                log_device_error(Vcb, stripe->device, BTRFS_DEV_STAT_WRITE_ERRS);
-                break;
-            }
+        tw = CONTAINING_RECORD(le, tree_write, list_entry);
 
-            le = le->Flink;
+        Status2 = check_tree_write(Vcb, tw->c, &wtc[i]);
+        if (!NT_SUCCESS(Status2)) {
+            ERR("writing trees at %I64x (%x bytes) returned %08lx\n", tw->address, tw->length, Status2);
+            Status = Status2;
         }
 
         free_write_data_stripes(&wtc[i]);
+
+        le = le->Flink;
     }
 
     ExFreePool(wtc);
+
+    // the superblock mustn't point to a tree that isn't there
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     if (raid56) {
         c = NULL;
