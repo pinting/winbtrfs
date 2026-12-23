@@ -3305,6 +3305,13 @@ static NTSTATUS read_superblock(_In_ device_extension* Vcb, _In_ PDEVICE_OBJECT 
         Status = sync_read_phys(device, fileobj, superblock_addrs[i], to_read, (PUCHAR)sb, false);
         if (!NT_SUCCESS(Status)) {
             ERR("Failed to read superblock %lu: %08lx\n", i, Status);
+
+            // a copy that can't be read doesn't matter if there's another
+            if (i > 0 && !IoIsErrorUserInduced(Status)) {
+                i++;
+                continue;
+            }
+
             ExFreePool(sb);
             return Status;
         }
