@@ -226,6 +226,9 @@ NTSTATUS do_load_tree(device_extension* Vcb, tree_holder* th, root* r, tree* t, 
     uint8_t* buf;
     chunk* c;
 
+    if (th->address == 0 && Vcb->rolled_back) // a subvolume made after the last commit
+        return STATUS_FILE_INVALID;
+
     buf = ExAllocatePoolWithTag(PagedPool, Vcb->superblock.nodesize, ALLOC_TAG);
     if (!buf) {
         ERR("out of memory\n");
@@ -893,7 +896,7 @@ void free_trees_root(device_extension* Vcb, root* r) {
 }
 
 __attribute__((nonnull(1)))
-void free_trees(device_extension* Vcb) {
+void free_loaded_trees(device_extension* Vcb) {
     LIST_ENTRY* le;
     ULONG level;
 
@@ -927,6 +930,11 @@ void free_trees(device_extension* Vcb) {
         if (empty)
             break;
     }
+}
+
+__attribute__((nonnull(1)))
+void free_trees(device_extension* Vcb) {
+    free_loaded_trees(Vcb);
 
     reap_filerefs(Vcb);
     reap_fcbs(Vcb);

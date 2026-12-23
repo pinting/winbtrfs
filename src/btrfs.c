@@ -1335,6 +1335,8 @@ NTSTATUS create_root(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) devi
     r->treeholder.address = 0;
     r->treeholder.generation = Vcb->superblock.generation;
     r->treeholder.tree = NULL;
+    r->committed_address = 0;
+    r->committed_generation = 0;
     r->lastinode = 0;
     r->dirty = false;
     r->received = false;
@@ -3402,6 +3404,8 @@ static NTSTATUS add_root(_Inout_ device_extension* Vcb, _In_ uint64_t id, _In_ u
     r->treeholder.address = addr;
     r->treeholder.tree = NULL;
     r->treeholder.generation = generation;
+    r->committed_address = addr;
+    r->committed_generation = generation;
     r->parent = 0;
     r->send_ops = 0;
     r->fcbs_version = 0;

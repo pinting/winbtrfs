@@ -217,18 +217,13 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
         switch (de->dir_entry_type) {
             case DirEntryType_File:
             {
-                if (!r) {
-                    LARGE_INTEGER time;
+                // Of what was made after the last commit, before a commit failed, there may be no more than the name
+                // (see roll_back).
+                bool unknown = !r || (fcb->Vcb->rolled_back && r->treeholder.address == 0);
 
-                    ii = fcb->Vcb->dummy_fcb->inode_item;
-                    atts = fcb->Vcb->dummy_fcb->atts;
-                    ealen = fcb->Vcb->dummy_fcb->ealen;
-
-                    KeQuerySystemTime(&time);
-                    win_time_to_unix(time, &ii.otime);
-                    ii.atime = ii.mtime = ii.ctime = ii.otime;
-                } else {
+                if (!unknown) {
                     bool found = false;
+                    traverse_ptr tp;
 
                     if (de->dc && de->dc->fileref && de->dc->fileref->fcb) {
                         ii = de->dc->fileref->fcb->inode_item;
@@ -239,7 +234,6 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
 
                     if (!found) {
                         struct btrfs_key searchkey;
-                        traverse_ptr tp;
 
                         searchkey.objectid = inode;
                         searchkey.type = BTRFS_INODE_ITEM_KEY;
@@ -252,10 +246,16 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
                         }
 
                         if (tp.item->key.objectid != searchkey.objectid || tp.item->key.type != searchkey.type) {
-                            ERR("could not find inode item for inode %I64x in root %I64x\n", inode, r->id);
-                            return STATUS_INTERNAL_ERROR;
-                        }
+                            if (!fcb->Vcb->rolled_back) {
+                                ERR("could not find inode item for inode %I64x in root %I64x\n", inode, r->id);
+                                return STATUS_INTERNAL_ERROR;
+                            }
 
+                            unknown = true;
+                        }
+                    }
+
+                    if (!found && !unknown) {
                         RtlZeroMemory(&ii, sizeof(struct btrfs_inode_item));
 
                         if (tp.item->size > 0)
@@ -283,6 +283,18 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
                             ealen = get_ea_len(fcb->Vcb, r, inode, Irp);
                         }
                     }
+                }
+
+                if (unknown) {
+                    LARGE_INTEGER time;
+
+                    ii = fcb->Vcb->dummy_fcb->inode_item;
+                    atts = !r || de->type == BTRFS_FT_DIR ? fcb->Vcb->dummy_fcb->atts : 0;
+                    ealen = fcb->Vcb->dummy_fcb->ealen;
+
+                    KeQuerySystemTime(&time);
+                    win_time_to_unix(time, &ii.otime);
+                    ii.atime = ii.mtime = ii.ctime = ii.otime;
                 }
 
                 break;

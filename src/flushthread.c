@@ -7742,6 +7742,16 @@ static NTSTATUS check_for_orphans(device_extension* Vcb, PIRP Irp) {
     return STATUS_SUCCESS;
 }
 
+// The superblock has been written: these are the trees that a failed commit goes back to.
+static void note_committed_roots(device_extension* Vcb) {
+    for (LIST_ENTRY* le = Vcb->roots.Flink; le != &Vcb->roots; le = le->Flink) {
+        root* r = CONTAINING_RECORD(le, root, list_entry);
+
+        r->committed_address = r->treeholder.address;
+        r->committed_generation = r->treeholder.generation;
+    }
+}
+
 static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
     NTSTATUS Status;
     LIST_ENTRY *le, batchlist;
@@ -8109,6 +8119,8 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
         goto end;
     }
 
+    note_committed_roots(Vcb);
+
     vde = Vcb->vde;
 
     if (vde) {
@@ -8184,6 +8196,31 @@ end:
     return Status;
 }
 
+static void roll_back_roots(LIST_ENTRY* roots) {
+    for (LIST_ENTRY* le = roots->Flink; le != roots; le = le->Flink) {
+        root* r = CONTAINING_RECORD(le, root, list_entry);
+
+        r->treeholder.address = r->committed_address;
+        r->treeholder.generation = r->committed_generation;
+        r->treeholder.tree = NULL;
+    }
+}
+
+/* A failed commit leaves the volume readonly, and what's on the disk is the last commit: nothing of it has been
+ * overwritten. But the roots may point to blocks that were never written, and the trees in memory are a mixture,
+ * so everything that's read from now on comes from the last commit's trees. (What has been changed since then can
+ * still be read as long as its fcb is in memory.) */
+static void roll_back(device_extension* Vcb) {
+    free_loaded_trees(Vcb);
+
+    roll_back_roots(&Vcb->roots);
+    roll_back_roots(&Vcb->drop_roots);
+
+    restore_dropped_chunks(Vcb);
+
+    Vcb->rolled_back = true;
+}
+
 NTSTATUS do_write(device_extension* Vcb, PIRP Irp) {
     NTSTATUS Status;
 
@@ -8198,7 +8235,7 @@ NTSTATUS do_write(device_extension* Vcb, PIRP Irp) {
     if (!NT_SUCCESS(Status)) {
         ERR("do_write2 returned %08lx, dropping into readonly mode\n", Status);
         Vcb->readonly = true;
-        restore_dropped_chunks(Vcb);
+        roll_back(Vcb);
         FsRtlNotifyVolumeEvent(Vcb->root_file, FSRTL_VOLUME_FORCED_CLOSED);
     }
 

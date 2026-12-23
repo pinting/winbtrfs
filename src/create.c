@@ -806,7 +806,7 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
     if (tp.item->key.objectid != searchkey.objectid || tp.item->key.type != searchkey.type) {
         WARN("couldn't find INODE_ITEM for inode %I64x in subvol %I64x\n", inode, subvol->id);
         reap_fcb(fcb);
-        return STATUS_INVALID_PARAMETER;
+        return Vcb->rolled_back ? STATUS_FILE_INVALID : STATUS_INVALID_PARAMETER; // see roll_back
     }
 
     if (tp.item->size > 0)
