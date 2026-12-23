@@ -1449,6 +1449,7 @@ end:
 
 static NTSTATUS get_devices(device_extension* Vcb, void* data, ULONG length) {
     btrfs_device* dev = NULL;
+    ULONG entry_len = 0; // of dev
     NTSTATUS Status = STATUS_SUCCESS;
     LIST_ENTRY* le;
 
@@ -1459,7 +1460,7 @@ static NTSTATUS get_devices(device_extension* Vcb, void* data, ULONG length) {
         device* dev2 = CONTAINING_RECORD(le, device, list_entry);
         ULONG structlen;
 
-        if (length < sizeof(btrfs_device) - sizeof(WCHAR)) {
+        if (length < sizeof(btrfs_device)) {
             Status = STATUS_BUFFER_OVERFLOW;
             goto end;
         }
@@ -1467,8 +1468,8 @@ static NTSTATUS get_devices(device_extension* Vcb, void* data, ULONG length) {
         if (!dev)
             dev = data;
         else {
-            dev->next_entry = sizeof(btrfs_device) - sizeof(WCHAR) + dev->namelen;
-            dev = (btrfs_device*)((uint8_t*)dev + dev->next_entry);
+            dev->next_entry = entry_len;
+            dev = (btrfs_device*)((uint8_t*)dev + entry_len);
         }
 
         structlen = length - offsetof(btrfs_device, namelen);
@@ -1478,10 +1479,19 @@ static NTSTATUS get_devices(device_extension* Vcb, void* data, ULONG length) {
             if (!NT_SUCCESS(Status))
                 goto end;
 
+            // the buffer is mapped from user mode: read once, and checked
+            entry_len = sizeof(btrfs_device) - sizeof(WCHAR) + *(volatile USHORT*)&dev->namelen;
+
+            if (entry_len > length) {
+                Status = STATUS_BUFFER_OVERFLOW;
+                goto end;
+            }
+
             dev->missing = false;
         } else {
             dev->namelen = 0;
             dev->missing = true;
+            entry_len = sizeof(btrfs_device) - sizeof(WCHAR);
         }
 
         dev->next_entry = 0;
@@ -1504,7 +1514,7 @@ static NTSTATUS get_devices(device_extension* Vcb, void* data, ULONG length) {
 
         RtlCopyMemory(dev->stats, dev2->stats, sizeof(uint64_t) * 5);
 
-        length -= sizeof(btrfs_device) - sizeof(WCHAR) + dev->namelen;
+        length -= entry_len;
 
         le = le->Flink;
     }

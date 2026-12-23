@@ -51,6 +51,7 @@ static NTSTATUS query_filesystems(void* data, ULONG length) {
     LIST_ENTRY *le, *le2;
     btrfs_filesystem* bfs = NULL;
     ULONG itemsize;
+    USHORT namelen; // of the last device: the buffer is mapped from user mode, so nothing is read back from it
 
     ExAcquireResourceSharedLite(&global_loading_lock, true);
 
@@ -100,7 +101,7 @@ static NTSTATUS query_filesystems(void* data, ULONG length) {
             MOUNTDEV_NAME mdn;
 
             if (bfd)
-                bfd = (btrfs_filesystem_device*)((uint8_t*)bfd + offsetof(btrfs_filesystem_device, name[0]) + bfd->name_length);
+                bfd = (btrfs_filesystem_device*)((uint8_t*)bfd + offsetof(btrfs_filesystem_device, name[0]) + namelen);
             else
                 bfd = &bfs->device;
 
@@ -136,11 +137,13 @@ static NTSTATUS query_filesystems(void* data, ULONG length) {
                     goto end;
                 }
 
-                itemsize += bfd->name_length;
-                length -= bfd->name_length;
+                namelen = mdn.NameLength;
+                itemsize += namelen;
+                length -= namelen;
             } else {
                 bfd->missing = true;
                 bfd->name_length = 0;
+                namelen = 0;
             }
 
             le2 = le2->Flink;
