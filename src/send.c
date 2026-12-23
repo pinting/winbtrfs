@@ -2861,6 +2861,9 @@ static NTSTATUS add_ext(LIST_ENTRY* exts, traverse_ptr* tp) {
 static NTSTATUS send_extent_data(send_context* context, traverse_ptr* tp, traverse_ptr* tp2) {
     NTSTATUS Status;
 
+    if ((tp ? tp : tp2)->item->key.objectid != context->lastinode.inode) // its inode is the same in both subvolumes
+        return STATUS_SUCCESS;
+
     if (tp && tp2 && tp->item->size == tp2->item->size && RtlCompareMemory(tp->item->data, tp2->item->data, tp->item->size) == tp->item->size)
         return STATUS_SUCCESS;
 
@@ -2907,6 +2910,9 @@ typedef struct {
 
 static NTSTATUS send_xattr(send_context* context, traverse_ptr* tp, traverse_ptr* tp2) {
     NTSTATUS Status;
+
+    if ((tp ? tp : tp2)->item->key.objectid != context->lastinode.inode) // its inode is the same in both subvolumes
+        return STATUS_SUCCESS;
 
     if (tp && tp2 && tp->item->size == tp2->item->size && RtlCompareMemory(tp->item->data, tp2->item->data, tp->item->size) == tp->item->size)
         return STATUS_SUCCESS;
