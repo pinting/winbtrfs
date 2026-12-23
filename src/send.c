@@ -1752,7 +1752,7 @@ static NTSTATUS divide_ext(send_ext* ext, uint64_t len, bool trunc) {
 
     if (ext->data.type == BTRFS_FILE_EXTENT_INLINE) {
         if (!trunc) {
-            ext2 = ExAllocatePoolWithTag(PagedPool, (ULONG)(offsetof(send_ext, data.disk_bytenr) + ext->data.ram_bytes - len), ALLOC_TAG);
+            ext2 = ExAllocatePoolWithTag(PagedPool, max(sizeof(send_ext), (ULONG)(offsetof(send_ext, data.disk_bytenr) + ext->data.ram_bytes - len)), ALLOC_TAG);
 
             if (!ext2) {
                 ERR("out of memory\n");
@@ -1760,7 +1760,7 @@ static NTSTATUS divide_ext(send_ext* ext, uint64_t len, bool trunc) {
             }
 
             ext2->offset = ext->offset + len;
-            ext2->datalen = (ULONG)(ext->data.ram_bytes - len);
+            ext2->datalen = (ULONG)(offsetof(struct btrfs_file_extent_item, disk_bytenr) + ext->data.ram_bytes - len);
             ext2->data.ram_bytes = ext->data.ram_bytes - len;
             ext2->data.compression = ext->data.compression;
             ext2->data.encryption = ext->data.encryption;
@@ -2236,53 +2236,7 @@ static NTSTATUS flush_extents(send_context* context, traverse_ptr* tp1, traverse
             send_add_tlv(context, BTRFS_SEND_A_PATH, context->lastinode.path, context->lastinode.path ? (uint16_t)strlen(context->lastinode.path) : 0);
             send_add_tlv(context, BTRFS_SEND_A_FILE_OFFSET, &se->offset, sizeof(uint64_t));
 
-            if (se->data.compression == BTRFS_COMPRESS_NONE)
-                send_add_tlv(context, BTRFS_SEND_A_DATA, (uint8_t*)&se->data.disk_bytenr, (uint16_t)se->data.ram_bytes);
-            else if (se->data.compression == BTRFS_COMPRESS_ZLIB || se->data.compression == BTRFS_COMPRESS_LZO || se->data.compression == BTRFS_COMPRESS_ZSTD) {
-                ULONG inlen = se->datalen - (ULONG)offsetof(struct btrfs_file_extent_item, disk_bytenr);
-
-                send_add_tlv(context, BTRFS_SEND_A_DATA, NULL, (uint16_t)se->data.ram_bytes);
-                RtlZeroMemory(&context->data[context->datalen - se->data.ram_bytes], (ULONG)se->data.ram_bytes);
-
-                if (se->data.compression == BTRFS_COMPRESS_ZLIB) {
-                    Status = zlib_decompress((uint8_t*)&se->data.disk_bytenr, inlen, &context->data[context->datalen - se->data.ram_bytes], (uint32_t)se->data.ram_bytes);
-                    if (!NT_SUCCESS(Status)) {
-                        ERR("zlib_decompress returned %08lx\n", Status);
-                        ExFreePool(se);
-                        if (se2) ExFreePool(se2);
-                        return Status;
-                    }
-                } else if (se->data.compression == BTRFS_COMPRESS_LZO) {
-                    if (inlen < sizeof(uint32_t)) {
-                        ERR("extent data was truncated\n");
-                        ExFreePool(se);
-                        if (se2) ExFreePool(se2);
-                        return STATUS_INTERNAL_ERROR;
-                    } else
-                        inlen -= sizeof(uint32_t);
-
-                    Status = lzo_decompress((uint8_t*)&se->data.disk_bytenr + sizeof(uint32_t), inlen, &context->data[context->datalen - se->data.ram_bytes], (uint32_t)se->data.ram_bytes, sizeof(uint32_t));
-                    if (!NT_SUCCESS(Status)) {
-                        ERR("lzo_decompress returned %08lx\n", Status);
-                        ExFreePool(se);
-                        if (se2) ExFreePool(se2);
-                        return Status;
-                    }
-                } else if (se->data.compression == BTRFS_COMPRESS_ZSTD) {
-                    Status = zstd_decompress((uint8_t*)&se->data.disk_bytenr, inlen, &context->data[context->datalen - se->data.ram_bytes], (uint32_t)se->data.ram_bytes);
-                    if (!NT_SUCCESS(Status)) {
-                        ERR("zlib_decompress returned %08lx\n", Status);
-                        ExFreePool(se);
-                        if (se2) ExFreePool(se2);
-                        return Status;
-                    }
-                }
-            } else {
-                ERR("unhandled compression type %x\n", se->data.compression);
-                ExFreePool(se);
-                if (se2) ExFreePool(se2);
-                return STATUS_NOT_IMPLEMENTED;
-            }
+            send_add_tlv(context, BTRFS_SEND_A_DATA, (uint8_t*)&se->data.disk_bytenr, (uint16_t)se->data.ram_bytes);
 
             send_command_finish(context, pos);
 
@@ -2663,6 +2617,123 @@ static NTSTATUS finish_inode(send_context* context, traverse_ptr* tp1, traverse_
     return STATUS_SUCCESS;
 }
 
+// Inline data is decompressed here: it may have to be divided later.
+static NTSTATUS add_inline_ext(LIST_ENTRY* exts, traverse_ptr* tp) {
+    NTSTATUS Status;
+    struct btrfs_file_extent_item* ed = (struct btrfs_file_extent_item*)tp->item->data;
+    uint8_t* data = (uint8_t*)&ed->disk_bytenr;
+    uint32_t inlen = tp->item->size - (uint32_t)offsetof(struct btrfs_file_extent_item, disk_bytenr), outlen;
+    send_ext* se;
+
+    if (ed->ram_bytes > MAX_SEND_WRITE || (ed->compression == BTRFS_COMPRESS_NONE && inlen < ed->ram_bytes) ||
+        (ed->compression == BTRFS_COMPRESS_LZO && inlen < sizeof(uint32_t))) {
+        ERR("(%I64x,%x,%I64x) has %u bytes of inline data for %I64u\n", tp->item->key.objectid, tp->item->key.type, tp->item->key.offset, inlen, ed->ram_bytes);
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    outlen = (uint32_t)ed->ram_bytes;
+
+    se = ExAllocatePoolWithTag(PagedPool, max(sizeof(send_ext), offsetof(send_ext, data.disk_bytenr) + outlen), ALLOC_TAG);
+    if (!se) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    se->offset = tp->item->key.offset;
+    se->datalen = (ULONG)offsetof(struct btrfs_file_extent_item, disk_bytenr) + outlen;
+    RtlCopyMemory(&se->data, ed, offsetof(struct btrfs_file_extent_item, disk_bytenr));
+    se->data.compression = BTRFS_COMPRESS_NONE;
+
+    if (ed->compression != BTRFS_COMPRESS_NONE)
+        RtlZeroMemory(&se->data.disk_bytenr, outlen);
+
+    switch (ed->compression) {
+        case BTRFS_COMPRESS_ZLIB:
+            Status = zlib_decompress(data, inlen, (uint8_t*)&se->data.disk_bytenr, outlen);
+            break;
+
+        case BTRFS_COMPRESS_LZO:
+            Status = lzo_decompress(data + sizeof(uint32_t), inlen - sizeof(uint32_t), (uint8_t*)&se->data.disk_bytenr, outlen, sizeof(uint32_t));
+            break;
+
+        case BTRFS_COMPRESS_ZSTD:
+            Status = zstd_decompress(data, inlen, (uint8_t*)&se->data.disk_bytenr, outlen);
+            break;
+
+        default:
+            RtlCopyMemory(&se->data.disk_bytenr, data, outlen);
+            Status = STATUS_SUCCESS;
+    }
+
+    if (!NT_SUCCESS(Status)) {
+        ERR("decompressing (%I64x,%x,%I64x) returned %08lx\n", tp->item->key.objectid, tp->item->key.type, tp->item->key.offset, Status);
+        ExFreePool(se);
+        return Status;
+    }
+
+    InsertTailList(exts, &se->list_entry);
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS add_ext(LIST_ENTRY* exts, traverse_ptr* tp) {
+    struct btrfs_file_extent_item* ed = (struct btrfs_file_extent_item*)tp->item->data;
+    send_ext* se;
+
+    if (tp->item->size < offsetof(struct btrfs_file_extent_item, disk_bytenr)) {
+        ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp->item->key.objectid, tp->item->key.type, tp->item->key.offset,
+            tp->item->size, offsetof(struct btrfs_file_extent_item, disk_bytenr));
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    if (ed->encryption != 0) {
+        ERR("unknown encryption type %u\n", ed->encryption);
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    if (ed->other_encoding != 0) {
+        ERR("unknown encoding type %u\n", ed->other_encoding);
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    if (ed->compression != BTRFS_COMPRESS_NONE && ed->compression != BTRFS_COMPRESS_ZLIB &&
+        ed->compression != BTRFS_COMPRESS_LZO && ed->compression != BTRFS_COMPRESS_ZSTD) {
+        ERR("unknown compression type %u\n", ed->compression);
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    if (ed->ram_bytes == 0)
+        return STATUS_SUCCESS;
+
+    if (ed->type == BTRFS_FILE_EXTENT_INLINE)
+        return add_inline_ext(exts, tp);
+
+    if (ed->type != BTRFS_FILE_EXTENT_REG)
+        return STATUS_SUCCESS;
+
+    if (tp->item->size < sizeof(struct btrfs_file_extent_item)) {
+        ERR("(%I64x,%x,%I64x) was %u bytes, expected %Iu\n", tp->item->key.objectid, tp->item->key.type, tp->item->key.offset,
+            tp->item->size, sizeof(struct btrfs_file_extent_item));
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    if (ed->disk_num_bytes == 0) // hole
+        return STATUS_SUCCESS;
+
+    se = ExAllocatePoolWithTag(PagedPool, sizeof(send_ext), ALLOC_TAG);
+    if (!se) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    se->offset = tp->item->key.offset;
+    se->datalen = sizeof(struct btrfs_file_extent_item);
+    RtlCopyMemory(&se->data, ed, sizeof(struct btrfs_file_extent_item));
+    InsertTailList(exts, &se->list_entry);
+
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS send_extent_data(send_context* context, traverse_ptr* tp, traverse_ptr* tp2) {
     NTSTATUS Status;
 
@@ -2682,114 +2753,18 @@ static NTSTATUS send_extent_data(send_context* context, traverse_ptr* tp, traver
         return STATUS_SUCCESS;
 
     if (tp) {
-        struct btrfs_file_extent_item* ed;
-
-        if (tp->item->size < offsetof(struct btrfs_file_extent_item, disk_bytenr)) {
-            ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp->item->key.objectid, tp->item->key.type, tp->item->key.offset,
-                tp->item->size, offsetof(struct btrfs_file_extent_item, disk_bytenr));
-            return STATUS_INTERNAL_ERROR;
-        }
-
-        ed = (struct btrfs_file_extent_item*)tp->item->data;
-
-        if (ed->encryption != 0) {
-            ERR("unknown encryption type %u\n", ed->encryption);
-            return STATUS_INTERNAL_ERROR;
-        }
-
-        if (ed->other_encoding != 0) {
-            ERR("unknown encoding type %u\n", ed->other_encoding);
-            return STATUS_INTERNAL_ERROR;
-        }
-
-        if (ed->compression != BTRFS_COMPRESS_NONE && ed->compression != BTRFS_COMPRESS_ZLIB &&
-            ed->compression != BTRFS_COMPRESS_LZO && ed->compression != BTRFS_COMPRESS_ZSTD) {
-            ERR("unknown compression type %u\n", ed->compression);
-            return STATUS_INTERNAL_ERROR;
-        }
-
-        if (ed->type == BTRFS_FILE_EXTENT_REG) {
-            if (tp->item->size < sizeof(struct btrfs_file_extent_item)) {
-                ERR("(%I64x,%x,%I64x) was %u bytes, expected %Iu\n", tp->item->key.objectid, tp->item->key.type, tp->item->key.offset,
-                    tp->item->size, sizeof(struct btrfs_file_extent_item));
-                return STATUS_INTERNAL_ERROR;
-            }
-        } else if (ed->type == BTRFS_FILE_EXTENT_INLINE) {
-            if (tp->item->size < offsetof(struct btrfs_file_extent_item, disk_bytenr) + ed->ram_bytes && ed->compression == BTRFS_COMPRESS_NONE) {
-                ERR("(%I64x,%x,%I64x) was %u bytes, expected %I64u\n", tp->item->key.objectid, tp->item->key.type, tp->item->key.offset,
-                    tp->item->size, offsetof(struct btrfs_file_extent_item, disk_bytenr) + ed->ram_bytes);
-                return STATUS_INTERNAL_ERROR;
-            }
-        }
-
-        if ((ed->type == BTRFS_FILE_EXTENT_INLINE || (ed->type == BTRFS_FILE_EXTENT_REG && ed->disk_num_bytes != 0)) && ed->ram_bytes != 0) {
-            send_ext* se = ExAllocatePoolWithTag(PagedPool, offsetof(send_ext, data) + tp->item->size, ALLOC_TAG);
-
-            if (!se) {
-                ERR("out of memory\n");
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-
-            se->offset = tp->item->key.offset;
-            se->datalen = tp->item->size;
-            RtlCopyMemory(&se->data, tp->item->data, tp->item->size);
-            InsertTailList(&context->lastinode.exts, &se->list_entry);
+        Status = add_ext(&context->lastinode.exts, tp);
+        if (!NT_SUCCESS(Status)) {
+            ERR("add_ext returned %08lx\n", Status);
+            return Status;
         }
     }
 
     if (tp2) {
-        struct btrfs_file_extent_item* ed;
-
-        if (tp2->item->size < offsetof(struct btrfs_file_extent_item, disk_bytenr)) {
-            ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp2->item->key.objectid, tp2->item->key.type, tp2->item->key.offset,
-                tp2->item->size, offsetof(struct btrfs_file_extent_item, disk_bytenr));
-            return STATUS_INTERNAL_ERROR;
-        }
-
-        ed = (struct btrfs_file_extent_item*)tp2->item->data;
-
-        if (ed->encryption != 0) {
-            ERR("unknown encryption type %u\n", ed->encryption);
-            return STATUS_INTERNAL_ERROR;
-        }
-
-        if (ed->other_encoding != 0) {
-            ERR("unknown encoding type %u\n", ed->other_encoding);
-            return STATUS_INTERNAL_ERROR;
-        }
-
-        if (ed->compression != BTRFS_COMPRESS_NONE && ed->compression != BTRFS_COMPRESS_ZLIB &&
-            ed->compression != BTRFS_COMPRESS_LZO && ed->compression != BTRFS_COMPRESS_ZSTD) {
-            ERR("unknown compression type %u\n", ed->compression);
-            return STATUS_INTERNAL_ERROR;
-        }
-
-        if (ed->type == BTRFS_FILE_EXTENT_REG) {
-            if (tp2->item->size < sizeof(struct btrfs_file_extent_item)) {
-                ERR("(%I64x,%x,%I64x) was %u bytes, expected %Iu\n", tp2->item->key.objectid, tp2->item->key.type, tp2->item->key.offset,
-                    tp2->item->size, sizeof(struct btrfs_file_extent_item));
-                return STATUS_INTERNAL_ERROR;
-            }
-        } else if (ed->type == BTRFS_FILE_EXTENT_INLINE) {
-            if (tp2->item->size < offsetof(struct btrfs_file_extent_item, disk_bytenr) + ed->ram_bytes) {
-                ERR("(%I64x,%x,%I64x) was %u bytes, expected %I64u\n", tp2->item->key.objectid, tp2->item->key.type, tp2->item->key.offset,
-                    tp2->item->size, offsetof(struct btrfs_file_extent_item, disk_bytenr) + ed->ram_bytes);
-                return STATUS_INTERNAL_ERROR;
-            }
-        }
-
-        if ((ed->type == BTRFS_FILE_EXTENT_INLINE || (ed->type == BTRFS_FILE_EXTENT_REG && ed->disk_num_bytes != 0)) && ed->ram_bytes != 0) {
-            send_ext* se = ExAllocatePoolWithTag(PagedPool, offsetof(send_ext, data) + tp2->item->size, ALLOC_TAG);
-
-            if (!se) {
-                ERR("out of memory\n");
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-
-            se->offset = tp2->item->key.offset;
-            se->datalen = tp2->item->size;
-            RtlCopyMemory(&se->data, tp2->item->data, tp2->item->size);
-            InsertTailList(&context->lastinode.oldexts, &se->list_entry);
+        Status = add_ext(&context->lastinode.oldexts, tp2);
+        if (!NT_SUCCESS(Status)) {
+            ERR("add_ext returned %08lx\n", Status);
+            return Status;
         }
     }
 
