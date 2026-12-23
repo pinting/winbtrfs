@@ -1621,6 +1621,14 @@ void add_volume_device(struct btrfs_super_block* sb, PUNICODE_STRING devpath, ui
             device* dev = CONTAINING_RECORD(le, device, list_entry);
 
             if (!dev->devobj && RtlCompareMemory(&dev->devitem.uuid, &sb->dev_item.uuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE) {
+                // Mounted from the disks that were there, without this one, which has commits that they missed: the
+                // next one would overwrite them. It stays out until the volume is mounted again, from this disk then.
+                if (sb->generation >= Vcb->superblock.generation) {
+                    ERR("device %I64x is newer than the mounted volume (generation %I64x, not below %I64x): not using it\n",
+                        dev->devitem.devid, sb->generation, Vcb->superblock.generation);
+                    break;
+                }
+
                 dev->devobj = DeviceObject;
                 dev->fileobj = FileObject;
                 dev->disk_num = disk_num;
