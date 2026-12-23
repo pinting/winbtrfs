@@ -1578,7 +1578,8 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
     device** devices = NULL;
     uint16_t i, startoffstripe, allowed_missing, missing_devices = 0;
     uint8_t* dummypage = NULL;
-    PMDL dummy_mdl = NULL;
+    PMDL dummy_mdl = NULL, master_mdl = NULL;
+    read_data_stripe** raid10_stripes = NULL;
     bool need_to_wait;
     uint64_t lockaddr, locklen;
 
@@ -1702,7 +1703,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         uint64_t startoff, endoff;
         uint16_t endoffstripe, stripe;
         uint32_t *stripeoff, pos;
-        PMDL master_mdl;
         PFN_NUMBER* pfns;
 
         // FIXME - test this still works if page size isn't the same as sector size
@@ -1747,7 +1747,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
         if (!NT_SUCCESS(Status)) {
             ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
-            IoFreeMdl(master_mdl);
             goto exit;
         }
 
@@ -1773,8 +1772,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
                 if (!context.stripes[i].mdl) {
                     ERR("IoAllocateMdl failed\n");
-                    MmUnlockPages(master_mdl);
-                    IoFreeMdl(master_mdl);
                     Status = STATUS_INSUFFICIENT_RESOURCES;
                     goto exit;
                 }
@@ -1784,8 +1781,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         stripeoff = ExAllocatePoolWithTag(NonPagedPool, sizeof(uint32_t) * ci->num_stripes, ALLOC_TAG);
         if (!stripeoff) {
             ERR("out of memory\n");
-            MmUnlockPages(master_mdl);
-            IoFreeMdl(master_mdl);
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto exit;
         }
@@ -1818,15 +1813,11 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             stripe = (stripe + 1) % ci->num_stripes;
         }
 
-        MmUnlockPages(master_mdl);
-        IoFreeMdl(master_mdl);
-
         ExFreePool(stripeoff);
     } else if (type == BTRFS_BLOCK_GROUP_RAID10) {
         uint64_t startoff, endoff;
         uint16_t endoffstripe, j, stripe;
         ULONG orig_ls;
-        PMDL master_mdl;
         PFN_NUMBER* pfns;
         uint32_t* stripeoff, pos;
         read_data_stripe** stripes;
@@ -1883,17 +1874,14 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
         if (!NT_SUCCESS(Status)) {
             ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
-            IoFreeMdl(master_mdl);
             goto exit;
         }
 
         pfns = (PFN_NUMBER*)(master_mdl + 1);
 
-        stripes = ExAllocatePoolWithTag(NonPagedPool, sizeof(read_data_stripe*) * ci->num_stripes / ci->sub_stripes, ALLOC_TAG);
+        stripes = raid10_stripes = ExAllocatePoolWithTag(NonPagedPool, sizeof(read_data_stripe*) * ci->num_stripes / ci->sub_stripes, ALLOC_TAG);
         if (!stripes) {
             ERR("out of memory\n");
-            MmUnlockPages(master_mdl);
-            IoFreeMdl(master_mdl);
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto exit;
         }
@@ -1929,8 +1917,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
                         if (!context.stripes[i+j].mdl) {
                             ERR("IoAllocateMdl failed\n");
-                            MmUnlockPages(master_mdl);
-                            IoFreeMdl(master_mdl);
                             Status = STATUS_INSUFFICIENT_RESOURCES;
                             goto exit;
                         }
@@ -1954,8 +1940,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
                             if (!context.stripes[i+j].mdl) {
                                 ERR("IoAllocateMdl failed\n");
-                                MmUnlockPages(master_mdl);
-                                IoFreeMdl(master_mdl);
                                 Status = STATUS_INSUFFICIENT_RESOURCES;
                                 goto exit;
                             }
@@ -1977,8 +1961,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         stripeoff = ExAllocatePoolWithTag(NonPagedPool, sizeof(uint32_t) * ci->num_stripes / ci->sub_stripes, ALLOC_TAG);
         if (!stripeoff) {
             ERR("out of memory\n");
-            MmUnlockPages(master_mdl);
-            IoFreeMdl(master_mdl);
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto exit;
         }
@@ -2012,11 +1994,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             stripe = (stripe + 1) % (ci->num_stripes / ci->sub_stripes);
         }
 
-        MmUnlockPages(master_mdl);
-        IoFreeMdl(master_mdl);
-
         ExFreePool(stripeoff);
-        ExFreePool(stripes);
     } else if (type == BTRFS_BLOCK_GROUP_DUP) {
         uint64_t orig_ls;
 
@@ -2084,7 +2062,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         uint64_t startoff, endoff;
         uint16_t endoffstripe, parity;
         uint32_t *stripeoff, pos;
-        PMDL master_mdl;
         PFN_NUMBER *pfns, dummy = 0;
         bool need_dummy = false;
 
@@ -2119,7 +2096,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
         if (!NT_SUCCESS(Status)) {
             ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
-            IoFreeMdl(master_mdl);
             goto exit;
         }
 
@@ -2215,8 +2191,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
                 if (!context.stripes[i].mdl) {
                     ERR("IoAllocateMdl failed\n");
-                    MmUnlockPages(master_mdl);
-                    IoFreeMdl(master_mdl);
                     Status = STATUS_INSUFFICIENT_RESOURCES;
                     goto exit;
                 }
@@ -2227,8 +2201,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             dummypage = ExAllocatePoolWithTag(NonPagedPool, PAGE_SIZE, ALLOC_TAG);
             if (!dummypage) {
                 ERR("out of memory\n");
-                MmUnlockPages(master_mdl);
-                IoFreeMdl(master_mdl);
                 Status = STATUS_INSUFFICIENT_RESOURCES;
                 goto exit;
             }
@@ -2236,8 +2208,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             dummy_mdl = IoAllocateMdl(dummypage, PAGE_SIZE, false, false, NULL);
             if (!dummy_mdl) {
                 ERR("IoAllocateMdl failed\n");
-                MmUnlockPages(master_mdl);
-                IoFreeMdl(master_mdl);
                 Status = STATUS_INSUFFICIENT_RESOURCES;
                 goto exit;
             }
@@ -2250,8 +2220,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         stripeoff = ExAllocatePoolWithTag(NonPagedPool, sizeof(uint32_t) * ci->num_stripes, ALLOC_TAG);
         if (!stripeoff) {
             ERR("out of memory\n");
-            MmUnlockPages(master_mdl);
-            IoFreeMdl(master_mdl);
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto exit;
         }
@@ -2335,15 +2303,11 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             }
         }
 
-        MmUnlockPages(master_mdl);
-        IoFreeMdl(master_mdl);
-
         ExFreePool(stripeoff);
     } else if (type == BTRFS_BLOCK_GROUP_RAID6) {
         uint64_t startoff, endoff;
         uint16_t endoffstripe, parity1;
         uint32_t *stripeoff, pos;
-        PMDL master_mdl;
         PFN_NUMBER *pfns, dummy = 0;
         bool need_dummy = false;
 
@@ -2378,7 +2342,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
         if (!NT_SUCCESS(Status)) {
             ERR("MmProbeAndLockPages threw exception %08lx\n", Status);
-            IoFreeMdl(master_mdl);
             goto exit;
         }
 
@@ -2476,8 +2439,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
                 if (!context.stripes[i].mdl) {
                     ERR("IoAllocateMdl failed\n");
-                    MmUnlockPages(master_mdl);
-                    IoFreeMdl(master_mdl);
                     Status = STATUS_INSUFFICIENT_RESOURCES;
                     goto exit;
                 }
@@ -2488,8 +2449,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             dummypage = ExAllocatePoolWithTag(NonPagedPool, PAGE_SIZE, ALLOC_TAG);
             if (!dummypage) {
                 ERR("out of memory\n");
-                MmUnlockPages(master_mdl);
-                IoFreeMdl(master_mdl);
                 Status = STATUS_INSUFFICIENT_RESOURCES;
                 goto exit;
             }
@@ -2497,8 +2456,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             dummy_mdl = IoAllocateMdl(dummypage, PAGE_SIZE, false, false, NULL);
             if (!dummy_mdl) {
                 ERR("IoAllocateMdl failed\n");
-                MmUnlockPages(master_mdl);
-                IoFreeMdl(master_mdl);
                 Status = STATUS_INSUFFICIENT_RESOURCES;
                 goto exit;
             }
@@ -2511,8 +2468,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         stripeoff = ExAllocatePoolWithTag(NonPagedPool, sizeof(uint32_t) * ci->num_stripes, ALLOC_TAG);
         if (!stripeoff) {
             ERR("out of memory\n");
-            MmUnlockPages(master_mdl);
-            IoFreeMdl(master_mdl);
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto exit;
         }
@@ -2603,9 +2558,6 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
                 }
             }
         }
-
-        MmUnlockPages(master_mdl);
-        IoFreeMdl(master_mdl);
 
         ExFreePool(stripeoff);
     }
@@ -2798,6 +2750,16 @@ exit:
         if (context.stripes[i].Irp)
             IoFreeIrp(context.stripes[i].Irp);
     }
+
+    if (master_mdl) { // not before the devices are done: buf can be pageable, and they write to the pages themselves
+        if (master_mdl->MdlFlags & MDL_PAGES_LOCKED)
+            MmUnlockPages(master_mdl);
+
+        IoFreeMdl(master_mdl);
+    }
+
+    if (raid10_stripes)
+        ExFreePool(raid10_stripes);
 
     if (file_read && context.va)
         ExFreePool(context.va);
