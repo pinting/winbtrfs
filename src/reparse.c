@@ -346,6 +346,41 @@ static NTSTATUS set_symlink(PIRP Irp, file_ref* fileref, fcb* fcb, ccb* ccb, REP
     return Status;
 }
 
+/* A reparse point belongs to whoever's tag it has, and with a tag that isn't Microsoft's, whoever's GUID: with another
+ * one it's neither replaced nor deleted. */
+static NTSTATUS check_reparse_owner(fcb* fcb, REPARSE_DATA_BUFFER* rdb, ULONG buflen, PIRP Irp) {
+    REPARSE_GUID_DATA_BUFFER old;
+    ULONG len = 0;
+
+    if (fcb->type == BTRFS_FT_REG_FILE) {
+        NTSTATUS Status = read_file(fcb, (uint8_t*)&old, 0, REPARSE_GUID_DATA_BUFFER_HEADER_SIZE, &len, Irp);
+
+        if (!NT_SUCCESS(Status) && Status != STATUS_END_OF_FILE) {
+            ERR("read_file returned %08lx\n", Status);
+            return Status;
+        }
+    } else if (fcb->reparse_xattr.Buffer) {
+        len = min(fcb->reparse_xattr.Length, REPARSE_GUID_DATA_BUFFER_HEADER_SIZE);
+        RtlCopyMemory(&old, fcb->reparse_xattr.Buffer, len);
+    }
+
+    if (len < sizeof(ULONG)) // damaged: it can be repaired or removed
+        return STATUS_SUCCESS;
+
+    if (old.ReparseTag != rdb->ReparseTag)
+        return STATUS_IO_REPARSE_TAG_MISMATCH;
+
+    if (!IsReparseTagMicrosoft(old.ReparseTag) && len == REPARSE_GUID_DATA_BUFFER_HEADER_SIZE) {
+        if (buflen < REPARSE_GUID_DATA_BUFFER_HEADER_SIZE)
+            return STATUS_IO_REPARSE_DATA_INVALID;
+
+        if (!RtlEqualMemory(&old.ReparseGuid, &((REPARSE_GUID_DATA_BUFFER*)rdb)->ReparseGuid, sizeof(GUID)))
+            return STATUS_REPARSE_ATTRIBUTE_CONFLICT;
+    }
+
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS set_reparse_point2(fcb* fcb, REPARSE_DATA_BUFFER* rdb, ULONG buflen, ccb* ccb, file_ref* fileref, PIRP Irp, LIST_ENTRY* rollback) {
     NTSTATUS Status;
     ULONG tag;
@@ -354,8 +389,6 @@ NTSTATUS set_reparse_point2(fcb* fcb, REPARSE_DATA_BUFFER* rdb, ULONG buflen, cc
         WARN("tried to set a reparse point on an existing symlink\n");
         return STATUS_INVALID_PARAMETER;
     }
-
-    // FIXME - fail if we already have the attribute FILE_ATTRIBUTE_REPARSE_POINT
 
     // FIXME - die if not file or directory
 
@@ -379,6 +412,12 @@ NTSTATUS set_reparse_point2(fcb* fcb, REPARSE_DATA_BUFFER* rdb, ULONG buflen, cc
 
     if (tag == IO_REPARSE_TAG_MOUNT_POINT && fcb->type != BTRFS_FT_DIR)
         return STATUS_NOT_A_DIRECTORY;
+
+    if (fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT) {
+        Status = check_reparse_owner(fcb, rdb, buflen, Irp);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    }
 
     if (fcb->type == BTRFS_FT_REG_FILE &&
         ((tag == IO_REPARSE_TAG_SYMLINK && rdb->SymbolicLinkReparseBuffer.Flags & SYMLINK_FLAG_RELATIVE) || tag == IO_REPARSE_TAG_LX_SYMLINK)) {
@@ -606,11 +645,12 @@ NTSTATUS delete_reparse_point(PIRP Irp) {
         // what follows empties a file: its data is the reparse point
         Status = STATUS_NOT_A_REPARSE_POINT;
         goto end;
+    } else if (!NT_SUCCESS(Status = check_reparse_owner(fcb, rdb, buflen, Irp))) {
+        WARN("the reparse point is another's (%08lx)\n", Status);
+        goto end;
     } else if (fcb->type == BTRFS_FT_REG_FILE) {
         LARGE_INTEGER time;
         struct btrfs_timespec now;
-
-        // FIXME - do we need to check that the reparse tags match?
 
         Status = truncate_file(fcb, 0, Irp, &rollback);
         if (!NT_SUCCESS(Status)) {
@@ -641,8 +681,6 @@ NTSTATUS delete_reparse_point(PIRP Irp) {
     } else if (fcb->type == BTRFS_FT_DIR) {
         LARGE_INTEGER time;
         struct btrfs_timespec now;
-
-        // FIXME - do we need to check that the reparse tags match?
 
         fcb->atts &= ~FILE_ATTRIBUTE_REPARSE_POINT;
         fcb->atts_changed = true;
