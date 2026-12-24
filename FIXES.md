@@ -183,6 +183,7 @@ image after the test.
 | `10d0f84a` | An array couldn't be opened ("access denied") until all of its disks were unplugged, if one of them had gone and come back at once. Windows does that to a disk that it sees for the first time after a restart. | The VPB is marked as locked before a disk is removed. uninit left the mark there, and Windows opens nothing whose VPB is locked. | B16, B27 |
 | `fbee01a1` | A subvolume could be made in a folder that had just been deleted. | create_subvol looked before it had tree_lock, and not again. | Code review |
 | `2727ad88` | A folder moved into itself (`move x x\y`) hung every program that used the volume, with a processor busy until a reset. | It became its own parent, and building its name never ended. Nothing checked where the new parent is. | F37, F44 |
+| `29a71289` | Each time a program opened a symlink's target through the link, a few hundred bytes of the kernel's memory were gone until the volume was unmounted. A deleted link's structures stayed, too. | open_file2 released the link on failure only. STATUS_REPARSE is a success to NT_SUCCESS, though nothing was opened. | F44 |
 
 ## Wrong results
 
