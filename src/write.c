@@ -5439,7 +5439,9 @@ static bool written_through_cache(fcb* fcb, uint64_t start, uint64_t end) {
     uint64_t sector = fcb->Vcb->superblock.sectorsize;
     bool ret;
 
-    if (fcb->ads)
+    // The memory manager writes some pages twice, if they were still mapped by the cache the first time. The space for
+    // them isn't reserved any more then, but if no program has ever mapped the file, it's the same data again.
+    if (fcb->ads || !fcb->mapped_for_writing)
         return true;
 
     if (!fcb->reserved.Flink)

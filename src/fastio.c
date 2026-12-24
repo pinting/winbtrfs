@@ -665,8 +665,10 @@ static NTSTATUS __stdcall filter_acquire_for_create_section(PFS_FILTER_CALLBACK_
                protection & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) && fcb->Header.NodeTypeCode == BTRFS_NODE_TYPE_FCB &&
                fcb != fcb->Vcb->volume_fcb && fcb->type == BTRFS_FT_REG_FILE;
 
-    if (writable)
+    if (writable) {
+        fcb->mapped_for_writing = true;
         make_room_for_mapping(fcb);
+    }
 
     fast_io_acquire_for_create_section(FileObject);
 
