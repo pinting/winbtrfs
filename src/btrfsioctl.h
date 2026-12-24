@@ -38,6 +38,7 @@
 #define FSCTL_BTRFS_RESIZE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x848, METHOD_IN_DIRECT, FILE_ANY_ACCESS)
 #define IOCTL_BTRFS_UNLOAD CTL_CODE(FILE_DEVICE_UNKNOWN, 0x849, METHOD_NEITHER, FILE_ANY_ACCESS)
 #define FSCTL_BTRFS_GET_CSUM_INFO CTL_CODE(FILE_DEVICE_UNKNOWN, 0x84a, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define FSCTL_BTRFS_GET_SUBVOLS CTL_CODE(FILE_DEVICE_UNKNOWN, 0x84b, METHOD_OUT_DIRECT, FILE_ANY_ACCESS)
 
 typedef struct {
     uint64_t subvol;
@@ -275,6 +276,22 @@ typedef struct {
     ULONG num_clones;
     void* POINTER_32 clones[1];
 } btrfs_send_subvol32;
+
+typedef struct {
+    uint32_t next_entry;
+    BOOL readonly;
+    uint64_t id;
+    uint64_t parent;        // the subvolume that it's in
+    uint64_t generation;
+    uint64_t otransid;      // the generation that created it
+    uint64_t otime;         // when (a FILETIME)
+    uint8_t uuid[BTRFS_UUID_SIZE];
+    uint8_t parent_uuid[BTRFS_UUID_SIZE];
+    uint8_t received_uuid[BTRFS_UUID_SIZE];
+    NTSTATUS Status;        // of finding its parent and path: if it's an error, they aren't there
+    USHORT namelen;
+    WCHAR name[1];          // the path from the volume's root, with a backslash first
+} btrfs_subvol;
 
 typedef struct {
     uint64_t device;

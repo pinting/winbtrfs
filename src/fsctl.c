@@ -5079,49 +5079,28 @@ static NTSTATUS reserve_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, P
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS get_subvol_path(device_extension* Vcb, uint64_t id, WCHAR* out, ULONG outlen, PIRP Irp) {
-    LIST_ENTRY* le;
-    root* r = NULL;
+// us gets the path from the volume's root, as far as there's room, and parent the subvolume that r is in.
+static NTSTATUS get_subvol_path(device_extension* Vcb, root* r, UNICODE_STRING* us, uint64_t* parent, PIRP Irp) {
     NTSTATUS Status;
     file_ref* fr;
-    UNICODE_STRING us;
 
-    le = Vcb->roots.Flink;
-    while (le != &Vcb->roots) {
-        root* r2 = CONTAINING_RECORD(le, root, list_entry);
-
-        if (r2->id == id) {
-            r = r2;
-            break;
-        }
-
-        le = le->Flink;
-    }
-
-    if (!r) {
-        ERR("couldn't find subvol %I64x\n", id);
-        return STATUS_INTERNAL_ERROR;
-    }
+    us->Length = 0;
 
     ExAcquireResourceExclusiveLite(&Vcb->fileref_lock, true);
 
     Status = open_fileref_by_inode(Vcb, r, r->root_item.root_dirid, &fr, Irp);
     if (!NT_SUCCESS(Status)) {
         ExReleaseResourceLite(&Vcb->fileref_lock);
-        ERR("open_fileref_by_inode returned %08lx\n", Status);
+        WARN("open_fileref_by_inode returned %08lx\n", Status);
         return Status;
     }
 
-    us.Buffer = out;
-    us.Length = 0;
-    us.MaximumLength = (USHORT)min(0xffff, outlen) - sizeof(WCHAR);
-
-    Status = fileref_get_filename(fr, &us, NULL, NULL);
-
-    if (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW)
-        out[us.Length / sizeof(WCHAR)] = 0;
-    else
+    Status = fileref_get_filename(fr, us, NULL, NULL);
+    if (!NT_SUCCESS(Status) && Status != STATUS_BUFFER_OVERFLOW)
         ERR("fileref_get_filename returned %08lx\n", Status);
+
+    if (parent) // (the subvolume that is mounted as the root has no parent in memory)
+        *parent = fr->parent ? fr->parent->fcb->subvol->id : r->parent;
 
     free_fileref(fr);
 
@@ -5170,14 +5149,109 @@ static NTSTATUS find_subvol(device_extension* Vcb, void* in, ULONG inlen, void* 
     }
 
     if (found) {
-        TRACE("found subvol %I64x\n", found->id);
-        Status = get_subvol_path(Vcb, found->id, out, outlen, Irp);
+        UNICODE_STRING us;
 
-        if (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW)
-            *retlen = (wcslen(out) + 1) * sizeof(WCHAR);
+        TRACE("found subvol %I64x\n", found->id);
+
+        us.Buffer = out;
+        us.MaximumLength = (USHORT)min(0xffff, outlen) - sizeof(WCHAR);
+
+        Status = get_subvol_path(Vcb, found, &us, NULL, Irp);
+
+        if (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW) {
+            us.Buffer[us.Length / sizeof(WCHAR)] = 0;
+            *retlen = us.Length + sizeof(WCHAR);
+        }
     }
 
     ExReleaseResourceLite(&Vcb->tree_lock);
+
+    return Status;
+}
+
+// Lists all subvolumes except for the top-level one, in no particular order. An empty list is one entry with an ID of 0.
+static NTSTATUS get_subvols(device_extension* Vcb, void* data, ULONG length, PIRP Irp) {
+    NTSTATUS Status = STATUS_SUCCESS;
+    uint8_t* pos = data;
+    btrfs_subvol* last = NULL;
+    UNICODE_STRING us;
+
+    // the paths of subvolumes in folders that a user can't open aren't for everybody
+    if (!SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_MANAGE_VOLUME_PRIVILEGE), Irp->RequestorMode))
+        return STATUS_PRIVILEGE_NOT_HELD;
+
+    if (!data)
+        return STATUS_INVALID_PARAMETER;
+
+    if (length < sizeof(btrfs_subvol))
+        return STATUS_BUFFER_OVERFLOW;
+
+    RtlZeroMemory(data, sizeof(btrfs_subvol));
+
+    us.MaximumLength = 0xfffe;
+    us.Buffer = ExAllocatePoolWithTag(PagedPool, us.MaximumLength, ALLOC_TAG);
+    if (!us.Buffer) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+
+    for (LIST_ENTRY* le = Vcb->roots.Flink; le != &Vcb->roots; le = le->Flink) {
+        root* r = CONTAINING_RECORD(le, root, list_entry);
+        btrfs_subvol bs;
+        ULONG entry_len;
+
+        // (without references: Linux hasn't finished deleting it)
+        if (r->id < 0x100 || r->id >= 0x8000000000000000 || r->root_item.refs == 0)
+            continue;
+
+        RtlZeroMemory(&bs, sizeof(bs));
+
+        bs.Status = get_subvol_path(Vcb, r, &us, &bs.parent, Irp);
+
+        if (bs.Status == STATUS_OBJECT_NAME_NOT_FOUND) // deleted
+            continue;
+
+        if (bs.Status == STATUS_INSUFFICIENT_RESOURCES) {
+            Status = bs.Status;
+            break;
+        }
+
+        if (!NT_SUCCESS(bs.Status))
+            us.Length = 0;
+
+        entry_len = (ULONG)sector_align(offsetof(btrfs_subvol, name[0]) + us.Length, sizeof(uint64_t));
+
+        if (length < max(entry_len, sizeof(btrfs_subvol))) {
+            Status = STATUS_BUFFER_OVERFLOW;
+            break;
+        }
+
+        bs.readonly = r->root_item.flags & BTRFS_ROOT_SUBVOL_RDONLY ? true : false;
+        bs.id = r->id;
+        bs.generation = r->root_item.generation;
+        bs.otransid = r->root_item.otransid;
+        bs.otime = unix_time_to_win(&r->root_item.otime);
+        RtlCopyMemory(bs.uuid, r->root_item.uuid, BTRFS_UUID_SIZE);
+        RtlCopyMemory(bs.parent_uuid, r->root_item.parent_uuid, BTRFS_UUID_SIZE);
+        RtlCopyMemory(bs.received_uuid, r->root_item.received_uuid, BTRFS_UUID_SIZE);
+        bs.namelen = us.Length;
+
+        if (last)
+            last->next_entry = (uint32_t)(pos - (uint8_t*)last);
+
+        last = (btrfs_subvol*)pos;
+        RtlCopyMemory(last, &bs, offsetof(btrfs_subvol, name[0]));
+        RtlCopyMemory(last->name, us.Buffer, us.Length);
+
+        pos += entry_len;
+        length -= entry_len;
+    }
+
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    ExFreePool(us.Buffer);
 
     return Status;
 }
@@ -6319,6 +6393,10 @@ NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type) {
 
         case FSCTL_BTRFS_GET_DEVICES:
             Status = get_devices(DeviceObject->DeviceExtension, map_user_buffer(Irp, NormalPagePriority), IrpSp->Parameters.FileSystemControl.OutputBufferLength);
+            break;
+
+        case FSCTL_BTRFS_GET_SUBVOLS:
+            Status = get_subvols(DeviceObject->DeviceExtension, map_user_buffer(Irp, NormalPagePriority), IrpSp->Parameters.FileSystemControl.OutputBufferLength, Irp);
             break;
 
         case FSCTL_BTRFS_GET_USAGE:

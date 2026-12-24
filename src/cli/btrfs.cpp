@@ -1089,6 +1089,169 @@ static int subvolume_delete(const vector<wstring>& argv) {
     return ret;
 }
 
+struct subvol {
+    uint64_t id, parent, gen, ogen, otime;
+    bool readonly;
+    wstring uuid, parent_uuid, received_uuid, path;
+};
+
+static wstring uuid_or_dash(const uint8_t* u) {
+    return all_of(u, u + BTRFS_UUID_SIZE, [](uint8_t b) { return !b; }) ? L"-" : uuid_string(u);
+}
+
+// All but the top-level one. ok gets false if some couldn't be found.
+static vector<subvol> get_subvols(HANDLE h, bool& ok) {
+    auto buf = query(h, FSCTL_BTRFS_GET_SUBVOLS, L"subvolumes");
+    vector<subvol> subvols;
+
+    for (size_t off = 0;;) {
+        auto& bs = *(const btrfs_subvol*)&buf[off];
+
+        if (bs.id == 0)
+            break;
+
+        if (NT_SUCCESS(bs.Status)) {
+            wstring path(bs.name, bs.namelen / sizeof(WCHAR));
+
+            if (path.length() > 1) // (the one that is mounted as the root stays a backslash)
+                path.erase(0, 1);
+
+            subvols.push_back({ bs.id, bs.parent, bs.generation, bs.otransid, bs.otime, (bool)bs.readonly, uuid_or_dash(bs.uuid),
+                                uuid_or_dash(bs.parent_uuid), uuid_or_dash(bs.received_uuid), path });
+        } else {
+            complain(L"ERROR: cannot find the path of subvolume %llu: %ls\n", bs.id, describe_status(bs.Status).c_str());
+            ok = false;
+        }
+
+        if (!bs.next_entry)
+            break;
+
+        off += bs.next_entry;
+    }
+
+    return subvols;
+}
+
+// "10", "+10" or "-10": exactly, at least, at most.
+static function<bool(uint64_t)> generation_filter(const wstring& s) {
+    bool sign = !s.empty() && (s[0] == '+' || s[0] == '-');
+    uint64_t n;
+
+    if (!parse_number(s.substr(sign), n))
+        fail(L"not a generation: %ls", s.c_str());
+
+    return [n, c = sign ? s[0] : L'='](uint64_t gen) { return c == '+' ? gen >= n : c == '-' ? gen <= n : gen == n; };
+}
+
+static void sort_subvols(vector<subvol>& subvols, const wstring& keys) {
+    vector<pair<wstring, bool>> order; // descending?
+    size_t pos = 0;
+
+    while (pos <= keys.length()) {
+        auto end = min(keys.find(',', pos), keys.length());
+        auto key = keys.substr(pos, end - pos);
+        bool sign = !key.empty() && (key[0] == '+' || key[0] == '-'), descending = sign && key[0] == '-';
+
+        key.erase(0, sign);
+
+        if (key != L"rootid" && key != L"gen" && key != L"ogen" && key != L"path")
+            fail(L"unrecognized sort key: %ls", key.c_str());
+
+        order.push_back({ key, descending });
+        pos = end + 1;
+    }
+
+    stable_sort(subvols.begin(), subvols.end(), [&](const subvol& a, const subvol& b) {
+        for (const auto& [key, descending] : order) {
+            auto c = key == L"path" ? a.path <=> b.path : key == L"gen" ? a.gen <=> b.gen : key == L"ogen" ? a.ogen <=> b.ogen : a.id <=> b.id;
+
+            if (c != 0)
+                return descending ? c > 0 : c < 0;
+        }
+
+        return false;
+    });
+}
+
+static wstring creation_time(uint64_t t) {
+    FILETIME ft = { (DWORD)t, (DWORD)(t >> 32) };
+    SYSTEMTIME utc, st;
+
+    if (!FileTimeToSystemTime(&ft, &utc) || !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &st))
+        return L"-";
+
+    return format(L"%04u-%02u-%02u %02u:%02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+}
+
+static int subvolume_list(const vector<wstring>& argv) {
+    enum { sort_option = 1 };
+    auto o = parse(argv, { { 'p', nullptr }, { 'c', nullptr }, { 'g', nullptr }, { 'u', nullptr }, { 'q', nullptr }, { 'R', nullptr },
+                           { 'o', nullptr }, { 's', nullptr }, { 'r', nullptr }, { 't', nullptr }, { 'G', nullptr, option::value },
+                           { 'C', nullptr, option::value }, { sort_option, L"sort", option::value } });
+    bool ok = true;
+
+    o.expect(1, 1);
+    enable_privileges({ L"SeManageVolumePrivilege" });
+
+    auto h = open_path(o.args[0]);
+    auto here = get_ids(h, o.args[0]).subvol;
+    auto subvols = get_subvols(h, ok);
+
+    erase_if(subvols, [&](const subvol& s) {
+        return (o.has('o') && s.parent != here) || (o.has('r') && !s.readonly) || (o.has('s') && s.parent_uuid == L"-") ||
+               (o.has('G') && !generation_filter(*o.get('G'))(s.gen)) || (o.has('C') && !generation_filter(*o.get('C'))(s.ogen));
+    });
+    sort_subvols(subvols, o.has(sort_option) ? *o.get(sort_option) : L"rootid");
+
+    vector<vector<pair<const wchar_t*, wstring>>> rows;
+    auto columns = [&](const subvol& s) {
+        vector<pair<const wchar_t*, wstring>> row = { { L"ID", to_wstring(s.id) }, { L"gen", to_wstring(s.gen) } };
+
+        if (o.has('c') || o.has('s'))
+            row.push_back({ L"cgen", to_wstring(s.ogen) });
+        if (o.has('p'))
+            row.push_back({ L"parent", to_wstring(s.parent) });
+        row.push_back({ L"top level", to_wstring(s.parent) });
+        if (o.has('s'))
+            row.push_back({ L"otime", creation_time(s.otime) });
+        if (o.has('q'))
+            row.push_back({ L"parent_uuid", s.parent_uuid });
+        if (o.has('R'))
+            row.push_back({ L"received_uuid", s.received_uuid });
+        if (o.has('u'))
+            row.push_back({ L"uuid", s.uuid });
+        row.push_back({ L"path", s.path });
+
+        return row;
+    };
+
+    if (o.has('t')) {
+        wstring names, lines;
+
+        for (const auto& c : columns(subvol{ })) {
+            names += c.first + wstring(L"\t");
+            lines += wstring(wcslen(c.first), '-') + L"\t";
+        }
+
+        print(L"%ls\n%ls\n", names.c_str(), lines.c_str());
+    }
+
+    for (const auto& s : subvols) {
+        wstring line;
+
+        for (const auto& c : columns(s)) {
+            if (!line.empty())
+                line += o.has('t') ? L"\t" : L" ";
+
+            line += o.has('t') ? c.second : c.first + (L" " + c.second);
+        }
+
+        print(L"%ls\n", line.c_str());
+    }
+
+    return ok ? 0 : 1;
+}
+
 // ---- filesystem ----
 
 static int filesystem_df(const vector<wstring>& argv) {
@@ -2458,7 +2621,7 @@ static const pair<const wchar_t*, const wchar_t*> groups[] = {
     { L"replace", nullptr },
     { L"rescue", nullptr },
     { L"scrub", L"check everything against its checksums, and repair it" },
-    { L"subvolume", L"create, snapshot and delete subvolumes" },
+    { L"subvolume", L"create, snapshot, list and delete subvolumes" },
 };
 
 static const command commands[] = {
@@ -2528,7 +2691,16 @@ static const command commands[] = {
     { L"subvolume", L"find-new", nullptr, nullptr, nullptr, nullptr },
     { L"subvolume", L"get-default", nullptr, nullptr, nullptr, nullptr },
     { L"subvolume", L"get-flags", nullptr, nullptr, nullptr, nullptr },
-    { L"subvolume", L"list", nullptr, nullptr, nullptr, nullptr },
+    { L"subvolume", L"list", subvolume_list, L"[options] <path>", L"list all subvolumes and snapshots of a file system",
+      L"-o                  only those directly in the subvolume that <path> is in\n"
+      L"-s                  only snapshots, and when they were made\n"
+      L"-r                  only read-only ones\n"
+      L"-c, -p              the generation that created them, the ID of the subvolume they are in\n"
+      L"-u, -q, -R          their UUID, their source's, that of the subvolume they were received from\n"
+      L"-t                  as a table\n"
+      L"-G, -C [+|-]<gen>   only those with this generation, or created in it (+: or a later, -: or an earlier one)\n"
+      L"--sort=<keys>       by rootid (the default), gen, ogen or path, separated by commas; with - the other way round\n"
+      L"Paths are those on the drive, from its root.\n" },
     { L"subvolume", L"set-default", nullptr, nullptr, nullptr, nullptr },
     { L"subvolume", L"set-flags", nullptr, nullptr, nullptr, nullptr },
     { L"subvolume", L"show", nullptr, nullptr, nullptr, nullptr },
