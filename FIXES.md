@@ -236,6 +236,7 @@ image after the test.
 | `832449c6` | Flushing a volume succeeded though data couldn't be written, also after a failed commit had made it read-only. | The errors of the files' caches, and the failed commit, were ignored. | B21 |
 | `37528088` | Formatting a volume in use failed at times. | Every dismount brought back the programs that look at a new volume, and the lock was tried only once after each. | B2 |
 | `4cc4ecbb` | A folder couldn't be listed at all if what's known of one of its files couldn't be read. | The listing ended with the error. Now the file is listed, and opening it gives the error. | B22 |
+| `9c1a82d2` | Under Driver Verifier, Windows stopped (C4, 0xB1) when a virtual disk on the volume was written to. | The pages of a kernel driver's nonpaged memory were locked for the write, which isn't allowed. | F29 under Driver Verifier |
 
 ## Known, not fixed
 
