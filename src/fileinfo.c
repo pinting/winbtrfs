@@ -368,6 +368,12 @@ static NTSTATUS set_disposition_information(device_extension* Vcb, PIRP Irp, PFI
         goto end;
     }
 
+    if (flags & FILE_DISPOSITION_DELETE && is_name_readonly(fileref, Irp)) {
+        WARN("not allowing a subvolume in a readonly one to be deleted\n");
+        Status = STATUS_ACCESS_DENIED;
+        goto end;
+    }
+
     // FIXME - can we skip this bit for subvols?
     if (fcb->type == BTRFS_FT_DIR && fcb->inode_item.size > 0 && (!fileref || fileref->fcb != Vcb->dummy_fcb)) {
         TRACE("directory not empty\n");
@@ -3154,6 +3160,12 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
 
     if (fcb->inode == BTRFS_FIRST_FREE_OBJECTID && fcb->subvol->id == BTRFS_FS_TREE_OBJECTID) {
         WARN("not allowing \\$Root to be renamed\n");
+        Status = STATUS_ACCESS_DENIED;
+        goto end;
+    }
+
+    if (is_name_readonly(fileref, Irp)) {
+        WARN("not allowing a subvolume in a readonly one to be renamed\n");
         Status = STATUS_ACCESS_DENIED;
         goto end;
     }

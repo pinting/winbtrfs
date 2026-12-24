@@ -1098,6 +1098,13 @@ __inline static bool is_subvol_readonly(root* r, PIRP Irp) {
     return (!Irp || Irp->RequestorMode == UserMode) && PsGetCurrentProcess() != r->reserved ? true : false;
 }
 
+// A name belongs to the subvolume that it's in: that of a subvolume's root isn't its own.
+__inline static bool is_name_readonly(file_ref* fileref, PIRP Irp) {
+    file_ref* parent = fileref->parent;
+
+    return parent && parent->fcb != parent->fcb->Vcb->dummy_fcb && is_subvol_readonly(parent->fcb->subvol, Irp);
+}
+
 // in xor-gas.S
 #if defined(_X86_) || defined(_AMD64_)
 void __stdcall do_xor_sse2(uint8_t* buf1, uint8_t* buf2, uint32_t len);

@@ -4190,7 +4190,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
                (fileref->fcb->ads && fileref->parent->fcb->atts & FILE_ATTRIBUTE_READONLY && !(IrpSp->Flags & SL_IGNORE_READONLY_ATTRIBUTE)) ||
                is_subvol_readonly(fileref->fcb->subvol, Irp) || fileref->fcb == Vcb->dummy_fcb || Vcb->readonly;
 
-    if (options & FILE_DELETE_ON_CLOSE && (fileref == Vcb->root_fileref || readonly)) {
+    if (options & FILE_DELETE_ON_CLOSE && (fileref == Vcb->root_fileref || readonly || is_name_readonly(fileref, Irp))) {
         Status = STATUS_CANNOT_DELETE;
         goto end;
     }
