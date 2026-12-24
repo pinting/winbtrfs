@@ -1,8 +1,8 @@
 # WinBtrfs: bugs found and fixed
 
 These bugs were found by testing WinBtrfs on Windows 11 in a KVM virtual machine, on plain disks and inside
-[WinLUKS](https://github.com/pinting/winluks) volumes, with the test harness of the volume-drivers project that this
-fork is part of (not in this repository). Each fix is one commit in this repository, on top of upstream WinBtrfs. All
+[WinLUKS](https://github.com/pinting/winluks) volumes, with the test harness of the volume-drivers project that it
+is part of (not in this repository). Each fix is one commit in this repository, on top of upstream WinBtrfs. All
 of them are WinBtrfs's own code; no code was taken from Linux or other GPL sources.
 
 The test named after each bug (B2, B5, ...) is one of that harness's Btrfs tests (`tests/suites/btrfs/features.go`
@@ -237,17 +237,3 @@ image after the test.
 | `37528088` | Formatting a volume in use failed at times. | Every dismount brought back the programs that look at a new volume, and the lock was tried only once after each. | B2 |
 | `4cc4ecbb` | A folder couldn't be listed at all if what's known of one of its files couldn't be read. | The listing ended with the error. Now the file is listed, and opening it gives the error. | B22 |
 | `9c1a82d2` | Under Driver Verifier, Windows stopped (C4, 0xB1) when a virtual disk on the volume was written to. | The pages of a kernel driver's nonpaged memory were locked for the write, which isn't allowed. | F29 under Driver Verifier |
-
-## Known, not fixed
-
-- **Free space tree count off after the low-resources simulation (seen once).** One F17 run on Btrfs inside LUKS under
-  Driver Verifier left an empty data block group whose FREE_SPACE_INFO counts one extent while no FREE_SPACE_EXTENT
-  follows it; btrfs check reports "free space info recorded 1 extents, counted 0". It hasn't been seen again, also not
-  with a build that checked every commit's free space tree before writing it. Reading the code found two possible
-  causes, both fixed now: a walk that took a failed tree read for the tree's end (`c7819518`), and one for a new chunk
-  that began at the entries of the chunk before it (`6e41e431`). Whether it was one of them isn't proven.
-
-## Not bugs
-
-- **Lock refused while files are open.** Locking the volume fails with c0000022 while any program, such as Windows
-  Defender's scanner, has a file open. NTFS refuses then too, and programs are meant to try again.
