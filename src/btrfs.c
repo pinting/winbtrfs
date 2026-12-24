@@ -1726,7 +1726,23 @@ void queue_notification_fcb(_In_ file_ref* fileref, _In_ ULONG filter_match, _In
     if (shutting_down)
         return;
 
+    if (stream)
+        ExAcquireResourceSharedLite(&fileref->fcb->Vcb->name_lock, true);
+
     nf = ExAllocatePoolWithTag(PagedPool, sizeof(notification_fcb) + (stream ? stream->Length : 0), ALLOC_TAG);
+    if (nf) {
+        RtlZeroMemory(&nf->stream, sizeof(nf->stream));
+
+        if (stream) {
+            nf->stream.Buffer = (WCHAR*)&nf[1];
+            nf->stream.Length = nf->stream.MaximumLength = stream->Length;
+            RtlCopyMemory(nf->stream.Buffer, stream->Buffer, stream->Length);
+        }
+    }
+
+    if (stream)
+        ExReleaseResourceLite(&fileref->fcb->Vcb->name_lock);
+
     if (!nf) {
         ERR("out of memory\n");
         return;
@@ -1744,14 +1760,6 @@ void queue_notification_fcb(_In_ file_ref* fileref, _In_ ULONG filter_match, _In
     nf->fileref = fileref;
     nf->filter_match = filter_match;
     nf->action = action;
-    RtlZeroMemory(&nf->stream, sizeof(nf->stream));
-
-    if (stream) {
-        nf->stream.Buffer = (WCHAR*)&nf[1];
-        nf->stream.Length = nf->stream.MaximumLength = stream->Length;
-        RtlCopyMemory(nf->stream.Buffer, stream->Buffer, stream->Length);
-    }
-
     nf->work_item = work_item;
 
     IoQueueWorkItem(work_item, notification_work_item, DelayedWorkQueue, nf);
@@ -2388,6 +2396,7 @@ void uninit(_In_ device_extension* Vcb) {
 
     ExDeleteResourceLite(&Vcb->fcb_lock);
     ExDeleteResourceLite(&Vcb->fileref_lock);
+    ExDeleteResourceLite(&Vcb->name_lock);
     ExDeleteResourceLite(&Vcb->load_lock);
     ExDeleteResourceLite(&Vcb->tree_lock);
     ExDeleteResourceLite(&Vcb->chunk_lock);
@@ -2622,6 +2631,8 @@ NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject
     // remove dir_child from parent
 
     if (fileref->dc) {
+        dir_child* dc = fileref->dc;
+
         TRACE("delete file %.*S\n", (int)(fileref->dc->name.Length / sizeof(WCHAR)), fileref->dc->name.Buffer);
 
         ExAcquireResourceExclusiveLite(&fileref->parent->fcb->nonpaged->dir_children_lock, true);
@@ -2641,11 +2652,13 @@ NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject
 
         fileref->oldindex = fileref->dc->index;
 
-        ExFreePool(fileref->dc->name.Buffer);
-        ExFreePool(fileref->dc->name_uc.Buffer);
-        ExFreePool(fileref->dc);
-
+        ExAcquireResourceExclusiveLite(&fileref->fcb->Vcb->name_lock, true);
         fileref->dc = NULL;
+        ExReleaseResourceLite(&fileref->fcb->Vcb->name_lock);
+
+        ExFreePool(dc->name.Buffer);
+        ExFreePool(dc->name_uc.Buffer);
+        ExFreePool(dc);
     }
 
     // update INODE_ITEM of parent
@@ -5018,6 +5031,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
 
     ExInitializeResourceLite(&Vcb->fcb_lock);
     ExInitializeResourceLite(&Vcb->fileref_lock);
+    ExInitializeResourceLite(&Vcb->name_lock);
     ExInitializeResourceLite(&Vcb->chunk_lock);
     ExInitializeFastMutex(&Vcb->reserve_mutex);
     ExInitializeResourceLite(&Vcb->dirty_fcbs_lock);
@@ -5590,6 +5604,7 @@ exit:
             ExDeleteResourceLite(&Vcb->load_lock);
             ExDeleteResourceLite(&Vcb->fcb_lock);
             ExDeleteResourceLite(&Vcb->fileref_lock);
+            ExDeleteResourceLite(&Vcb->name_lock);
             ExDeleteResourceLite(&Vcb->chunk_lock);
             ExDeleteResourceLite(&Vcb->dirty_fcbs_lock);
             ExDeleteResourceLite(&Vcb->dirty_filerefs_lock);

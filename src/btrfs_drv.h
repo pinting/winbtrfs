@@ -799,6 +799,10 @@ typedef struct _device_extension {
     LONG open_files;
     _Has_lock_level_(fcb_lock) ERESOURCE fcb_lock;
     ERESOURCE fileref_lock;
+    // What a file's full name is made of: each fileref's parent and dc, and the dc's name. Whoever changes them (with
+    // fileref_lock, or before anyone else knows of the fileref) also holds this one meanwhile, and fileref_get_filename
+    // needs nothing else. No other lock may be taken with it held: filters ask for names with a file's locks held.
+    ERESOURCE name_lock;
     ERESOURCE load_lock;
     _Has_lock_level_(tree_lock) ERESOURCE tree_lock;
     PNOTIFY_SYNC NotifySync;

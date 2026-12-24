@@ -1290,8 +1290,10 @@ static NTSTATUS move_across_subvols(file_ref* fileref, ccb* ccb, file_ref* destd
                     ExFreePool(me->fileref->dc->utf8.Buffer);
                     me->fileref->dc->utf8 = new_utf8;
 
+                    ExAcquireResourceExclusiveLite(&me->fileref->fcb->Vcb->name_lock, true);
                     ExFreePool(me->fileref->dc->name.Buffer);
                     me->fileref->dc->name = name;
+                    ExReleaseResourceLite(&me->fileref->fcb->Vcb->name_lock);
 
                     ExFreePool(me->fileref->dc->name_uc.Buffer);
                     me->fileref->dc->name_uc = name_uc;
@@ -1320,8 +1322,10 @@ static NTSTATUS move_across_subvols(file_ref* fileref, ccb* ccb, file_ref* destd
                 ExReleaseResourceLite(&destdir->fcb->nonpaged->dir_children_lock);
             }
 
+            ExAcquireResourceExclusiveLite(&me->fileref->fcb->Vcb->name_lock, true);
             free_fileref(me->fileref->parent);
             me->fileref->parent = destdir;
+            ExReleaseResourceLite(&me->fileref->fcb->Vcb->name_lock);
 
             ExAcquireResourceExclusiveLite(&me->fileref->parent->fcb->nonpaged->dir_children_lock, true);
             InsertTailList(&me->fileref->parent->children, &me->fileref->list_entry);
@@ -1725,6 +1729,8 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
     fileref->deleted = ofr->deleted;
     fileref->created = ofr->created;
 
+    ExAcquireResourceExclusiveLite(&Vcb->name_lock, true);
+
     fileref->parent = ofr->parent;
 
     RemoveEntryList(&fileref->list_entry);
@@ -1747,6 +1753,8 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
 
     fileref->dc = ofr->dc;
     fileref->dc->fileref = fileref;
+
+    ExReleaseResourceLite(&Vcb->name_lock);
 
     mark_fileref_dirty(fileref);
 
@@ -2091,8 +2099,10 @@ static NTSTATUS rename_stream(device_extension* Vcb, file_ref* fileref, ccb* ccb
     ExFreePool(fileref->dc->utf8.Buffer);
     fileref->dc->utf8 = utf8;
 
+    ExAcquireResourceExclusiveLite(&Vcb->name_lock, true);
     ExFreePool(fileref->dc->name.Buffer);
     fileref->dc->name = utf16;
+    ExReleaseResourceLite(&Vcb->name_lock);
 
     ExFreePool(fileref->dc->name_uc.Buffer);
     fileref->dc->name_uc = utf16uc;
@@ -2486,7 +2496,9 @@ static NTSTATUS rename_file_to_stream(device_extension* Vcb, file_ref* fileref, 
 
         free_fileref(fr->parent);
 
+        ExAcquireResourceExclusiveLite(&Vcb->name_lock, true);
         fr->parent = dummyfileref;
+        ExReleaseResourceLite(&Vcb->name_lock);
         InterlockedIncrement(&dummyfileref->refcount);
 
         InsertTailList(&dummyfileref->children, &fr->list_entry);
@@ -2522,8 +2534,10 @@ static NTSTATUS rename_file_to_stream(device_extension* Vcb, file_ref* fileref, 
     dc->fileref = fileref;
     InsertTailList(&dummyfcb->dir_children_index, &dc->list_entry_index);
 
+    ExAcquireResourceExclusiveLite(&Vcb->name_lock, true);
     fileref->dc = dc;
     fileref->parent = dummyfileref;
+    ExReleaseResourceLite(&Vcb->name_lock);
 
     crc32 = calc_crc32c(0xfffffffe, (uint8_t*)adsxattr.Buffer, adsxattr.Length);
 
@@ -2642,8 +2656,10 @@ static NTSTATUS rename_in_same_directory(file_ref* fileref, ccb* ccb,
     ExFreePool(fileref->dc->utf8.Buffer);
     fileref->dc->utf8 = new_utf8;
 
+    ExAcquireResourceExclusiveLite(&fileref->fcb->Vcb->name_lock, true);
     ExFreePool(fileref->dc->name.Buffer);
     fileref->dc->name = name;
+    ExReleaseResourceLite(&fileref->fcb->Vcb->name_lock);
 
     ExFreePool(fileref->dc->name_uc.Buffer);
     fileref->dc->name_uc = name_uc;
@@ -2803,7 +2819,9 @@ static NTSTATUS move_across_directories(file_ref* fileref, ccb* ccb,
     fileref->oldutf8.Buffer = NULL;
     fileref->deleted = false;
     fileref->created = true;
+    ExAcquireResourceExclusiveLite(&fileref->fcb->Vcb->name_lock, true);
     fileref->parent = related;
+    ExReleaseResourceLite(&fileref->fcb->Vcb->name_lock);
 
     ExAcquireResourceExclusiveLite(&fileref->parent->fcb->nonpaged->dir_children_lock,
                                    true);
@@ -2862,8 +2880,10 @@ static NTSTATUS move_across_directories(file_ref* fileref, ccb* ccb,
             ExFreePool(fileref->dc->utf8.Buffer);
             fileref->dc->utf8 = new_utf8;
 
+            ExAcquireResourceExclusiveLite(&fileref->fcb->Vcb->name_lock, true);
             ExFreePool(fileref->dc->name.Buffer);
             fileref->dc->name = name;
+            ExReleaseResourceLite(&fileref->fcb->Vcb->name_lock);
 
             ExFreePool(fileref->dc->name_uc.Buffer);
             fileref->dc->name_uc = name_uc;
@@ -4717,10 +4737,9 @@ NTSTATUS fileref_get_filename(file_ref* fileref, PUNICODE_STRING fn, USHORT* nam
     ULONG reqlen = 0;
     USHORT offset;
     bool overflow = false;
+    device_extension* Vcb = fileref->fcb->Vcb;
 
-    // FIXME - we need a lock on filerefs' filepart
-
-    if (fileref == fileref->fcb->Vcb->root_fileref) {
+    if (fileref == Vcb->root_fileref) {
         if (fn->MaximumLength >= sizeof(WCHAR)) {
             fn->Buffer[0] = '\\';
             fn->Length = sizeof(WCHAR);
@@ -4741,11 +4760,15 @@ NTSTATUS fileref_get_filename(file_ref* fileref, PUNICODE_STRING fn, USHORT* nam
     fr = fileref;
     offset = 0;
 
+    ExAcquireResourceSharedLite(&Vcb->name_lock, true);
+
     while (fr->parent) {
         USHORT movelen;
 
-        if (!fr->dc)
+        if (!fr->dc) {
+            ExReleaseResourceLite(&Vcb->name_lock);
             return STATUS_INTERNAL_ERROR;
+        }
 
         if (!overflow) {
             if (fr->dc->name.Length + sizeof(WCHAR) + fn->Length > fn->MaximumLength)
@@ -4781,6 +4804,8 @@ NTSTATUS fileref_get_filename(file_ref* fileref, PUNICODE_STRING fn, USHORT* nam
 
         fr = fr->parent;
     }
+
+    ExReleaseResourceLite(&Vcb->name_lock);
 
     offset += sizeof(WCHAR);
 

@@ -1391,8 +1391,11 @@ void do_rollback(device_extension* Vcb, LIST_ENTRY* rollback) {
                 /* A fileref made for it - a create that failed after file_create2 - stays in its parent's children
                  * until it's reaped, deleted: it mustn't point to the dir_child freed here (reap_fileref writes
                  * to fr->dc). */
-                if (dc->fileref)
+                if (dc->fileref) {
+                    ExAcquireResourceExclusiveLite(&Vcb->name_lock, true);
                     dc->fileref->dc = NULL;
+                    ExReleaseResourceLite(&Vcb->name_lock);
+                }
 
                 ExFreePool(dc->utf8.Buffer);
                 ExFreePool(dc->name.Buffer);
