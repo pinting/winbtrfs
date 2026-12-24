@@ -1192,6 +1192,10 @@ void chunk_unlock_range(_In_ device_extension* Vcb, _In_ chunk* c, _In_ uint64_t
 void call_device(_In_ device* dev, _In_ PIRP Irp);
 void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_nums);
 void init_file_cache(_In_ PFILE_OBJECT FileObject, _In_ CC_FILE_SIZES* ccfs);
+void* alloc_patiently(_In_ POOL_TYPE type, _In_ SIZE_T size);
+void* alloc_item_patiently(_Inout_ PPAGED_LOOKASIDE_LIST list);
+PIRP alloc_irp_patiently(_In_ CCHAR stack_size);
+PMDL alloc_mdl_patiently(_In_opt_ void* va, _In_ ULONG length);
 NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT FileObject, _In_ uint64_t StartingOffset, _In_ ULONG Length,
                         _Out_writes_bytes_(Length) PUCHAR Buffer, _In_ bool override);
 NTSTATUS get_device_pnp_name(_In_ PDEVICE_OBJECT DeviceObject, _Out_ PUNICODE_STRING pnp_name, _Out_ const GUID** guid);

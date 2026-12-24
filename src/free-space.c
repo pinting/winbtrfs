@@ -186,7 +186,7 @@ NTSTATUS clear_free_space_cache(device_extension* Vcb, LIST_ENTRY* batchlist, PI
 NTSTATUS add_space_entry(LIST_ENTRY* list, LIST_ENTRY* list_size, uint64_t offset, uint64_t size) {
     space* s;
 
-    s = ExAllocatePoolWithTag(PagedPool, sizeof(space), ALLOC_TAG);
+    s = alloc_patiently(PagedPool, sizeof(space));
 
     if (!s) {
         ERR("out of memory\n");
@@ -344,7 +344,7 @@ static NTSTATUS add_superblock_stripe(LIST_ENTRY* stripes, uint64_t off, uint64_
         if (ignore)
             continue;
 
-        ss = ExAllocatePoolWithTag(PagedPool, sizeof(superblock_stripe), ALLOC_TAG);
+        ss = alloc_patiently(PagedPool, sizeof(superblock_stripe));
         if (!ss) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -528,7 +528,7 @@ NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load
 
     size = (uint32_t)sector_align(c->cache->inode_item.size, Vcb->superblock.sectorsize);
 
-    data = ExAllocatePoolWithTag(PagedPool, size, ALLOC_TAG);
+    data = alloc_patiently(PagedPool, size);
 
     if (!data) {
         ERR("out of memory\n");
@@ -803,7 +803,7 @@ static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIR
                     ExFreePool(bmparr);
 
                 bmplen = (ULONG)sector_align(tp.item->size, sizeof(ULONG));
-                bmparr = ExAllocatePoolWithTag(PagedPool, bmplen, ALLOC_TAG);
+                bmparr = alloc_patiently(PagedPool, bmplen);
                 if (!bmparr) {
                     ERR("out of memory\n");
                     return STATUS_INSUFFICIENT_RESOURCES;
@@ -949,7 +949,7 @@ static NTSTATUS load_free_space_cache(device_extension* Vcb, chunk* c, PIRP Irp)
 
             if (tp.item->key.objectid >= c->offset && (tp.item->key.type == BTRFS_EXTENT_ITEM_KEY || tp.item->key.type == BTRFS_METADATA_ITEM_KEY)) {
                 if (tp.item->key.objectid > lastaddr) {
-                    s = ExAllocatePoolWithTag(PagedPool, sizeof(space), ALLOC_TAG);
+                    s = alloc_patiently(PagedPool, sizeof(space));
 
                     if (!s) {
                         ERR("out of memory\n");
@@ -985,7 +985,7 @@ static NTSTATUS load_free_space_cache(device_extension* Vcb, chunk* c, PIRP Irp)
         } while (!end);
 
         if (lastaddr < c->offset + c->chunk_item->length) {
-            s = ExAllocatePoolWithTag(PagedPool, sizeof(space), ALLOC_TAG);
+            s = alloc_patiently(PagedPool, sizeof(space));
 
             if (!s) {
                 ERR("out of memory\n");
@@ -1211,7 +1211,7 @@ static NTSTATUS allocate_cache_chunk(device_extension* Vcb, chunk* c, bool* chan
 
         // create new free space entry
 
-        fsi = ExAllocatePoolWithTag(PagedPool, sizeof(struct btrfs_free_space_header), ALLOC_TAG);
+        fsi = alloc_patiently(PagedPool, sizeof(struct btrfs_free_space_header));
         if (!fsi) {
             ERR("out of memory\n");
             reap_fcb(c->cache);
@@ -1379,7 +1379,7 @@ static NTSTATUS allocate_cache_chunk(device_extension* Vcb, chunk* c, bool* chan
         if (keycmp(searchkey, tp.item->key)) {
             struct btrfs_inode_item* ii;
 
-            ii = ExAllocatePoolWithTag(PagedPool, sizeof(struct btrfs_inode_item), ALLOC_TAG);
+            ii = alloc_patiently(PagedPool, sizeof(struct btrfs_inode_item));
             if (!ii) {
                 ERR("out of memory\n");
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -1483,7 +1483,7 @@ static NTSTATUS add_rollback_space(LIST_ENTRY* rollback, bool add, LIST_ENTRY* l
                                    uint64_t length, chunk* c) {
     rollback_item* ri;
 
-    ri = ExAllocatePoolWithTag(PagedPool, sizeof(rollback_item), ALLOC_TAG);
+    ri = alloc_patiently(PagedPool, sizeof(rollback_item));
     if (!ri) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1508,7 +1508,7 @@ NTSTATUS space_list_add2(LIST_ENTRY* list, LIST_ENTRY* list_size, uint64_t addre
     space *s, *s2;
 
     if (IsListEmpty(list)) {
-        s = ExAllocatePoolWithTag(PagedPool, sizeof(space), ALLOC_TAG);
+        s = alloc_patiently(PagedPool, sizeof(space));
 
         if (!s) {
             ERR("out of memory\n");
@@ -1682,7 +1682,7 @@ NTSTATUS space_list_add2(LIST_ENTRY* list, LIST_ENTRY* list_size, uint64_t addre
 
         // add completely separate entry
         if (s2->address > address + length) {
-            s = ExAllocatePoolWithTag(PagedPool, sizeof(space), ALLOC_TAG);
+            s = alloc_patiently(PagedPool, sizeof(space));
 
             if (!s) {
                 ERR("out of memory\n");
@@ -1724,7 +1724,7 @@ NTSTATUS space_list_add2(LIST_ENTRY* list, LIST_ENTRY* list_size, uint64_t addre
     }
 
     // otherwise, insert at end
-    s = ExAllocatePoolWithTag(PagedPool, sizeof(space), ALLOC_TAG);
+    s = alloc_patiently(PagedPool, sizeof(space));
 
     if (!s) {
         ERR("out of memory\n");
@@ -1777,7 +1777,7 @@ static NTSTATUS copy_space_list(LIST_ENTRY* old_list, LIST_ENTRY* new_list) {
         space* s = CONTAINING_RECORD(le, space, list_entry);
         space* s2;
 
-        s2 = ExAllocatePoolWithTag(PagedPool, sizeof(space), ALLOC_TAG);
+        s2 = alloc_patiently(PagedPool, sizeof(space));
         if (!s2) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -1805,7 +1805,7 @@ static NTSTATUS update_chunk_cache(device_extension* Vcb, chunk* c, struct btrfs
     uint32_t *checksums, num_sectors;
     LIST_ENTRY space_list, deleting;
 
-    data = ExAllocatePoolWithTag(NonPagedPool, (ULONG)c->cache->inode_item.size, ALLOC_TAG);
+    data = alloc_patiently(NonPagedPool, (ULONG)c->cache->inode_item.size);
     if (!data) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2029,7 +2029,7 @@ static NTSTATUS update_free_space_info(device_extension* Vcb, chunk* c,
 
     // insert FREE_SPACE_INFO
 
-    fsi = ExAllocatePoolWithTag(PagedPool, sizeof(struct btrfs_free_space_info), ALLOC_TAG);
+    fsi = alloc_patiently(PagedPool, sizeof(struct btrfs_free_space_info));
     if (!fsi) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2101,7 +2101,7 @@ static NTSTATUS setup_fst_bitmaps(device_extension* Vcb, chunk* c, PIRP Irp) {
             bufsize = sector_align(size >> Vcb->sector_shift, 8) / 8;
         }
 
-        buf = ExAllocatePoolWithTag(NonPagedPool, bufsize, ALLOC_TAG);
+        buf = alloc_patiently(NonPagedPool, bufsize);
         if (!buf) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -2280,7 +2280,7 @@ static NTSTATUS update_chunk_cache_tree_bitmaps(device_extension* Vcb, chunk* c,
 
         mark_tree_for_writing_in_place(Vcb, tp.tree);
 
-        buf = ExAllocatePoolWithTag(NonPagedPool, sector_align(tp.item->size, sizeof(ULONG)), ALLOC_TAG);
+        buf = alloc_patiently(NonPagedPool, sector_align(tp.item->size, sizeof(ULONG)));
         if (!buf) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -2672,7 +2672,7 @@ NTSTATUS space_list_subtract2(LIST_ENTRY* list, LIST_ENTRY* list_size,
             ExFreePool(s2);
         } else if (address + length > s2->address && address + length < s2->address + s2->size) {
             if (address > s2->address) { // cut out hole
-                s = ExAllocatePoolWithTag(PagedPool, sizeof(space), ALLOC_TAG);
+                s = alloc_patiently(PagedPool, sizeof(space));
 
                 if (!s) {
                     ERR("out of memory\n");

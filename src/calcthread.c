@@ -185,7 +185,7 @@ NTSTATUS add_calc_job_decomp(device_extension* Vcb, uint8_t compression, void* i
     calc_job* cj;
     KIRQL irql;
 
-    cj = ExAllocatePoolWithTag(NonPagedPool, sizeof(calc_job), ALLOC_TAG);
+    cj = alloc_patiently(NonPagedPool, sizeof(calc_job));
     if (!cj) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -239,7 +239,7 @@ NTSTATUS add_calc_job_comp(device_extension* Vcb, uint8_t compression, void* in,
     calc_job* cj;
     KIRQL irql;
 
-    cj = ExAllocatePoolWithTag(NonPagedPool, sizeof(calc_job), ALLOC_TAG);
+    cj = alloc_patiently(NonPagedPool, sizeof(calc_job));
     if (!cj) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;

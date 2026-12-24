@@ -3044,6 +3044,64 @@ ULONG get_file_attributes(_In_ _Requires_lock_held_(_Curr_->tree_lock) device_ex
     return att;
 }
 
+/* Memory for a commit, and for the reads and writes that it takes. A commit that fails makes the volume read-only, and a
+ * shortage of memory is mostly over after a moment: these wait for up to half a second before they give up. */
+static bool wait_for_memory(unsigned int tries) {
+    LARGE_INTEGER delay;
+
+    if (tries == 9 || KeGetCurrentIrql() > APC_LEVEL)
+        return false;
+
+    delay.QuadPart = -10000LL << tries; // 1 ms, 2 ms, 4 ms, ...
+    KeDelayExecutionThread(KernelMode, false, &delay);
+
+    return true;
+}
+
+void* alloc_patiently(_In_ POOL_TYPE type, _In_ SIZE_T size) {
+    void* p;
+    unsigned int tries = 0;
+
+    do {
+        p = ExAllocatePoolWithTag(type, size, ALLOC_TAG);
+    } while (!p && wait_for_memory(tries++));
+
+    return p;
+}
+
+void* alloc_item_patiently(_Inout_ PPAGED_LOOKASIDE_LIST list) {
+    void* p;
+    unsigned int tries = 0;
+
+    do {
+        p = ExAllocateFromPagedLookasideList(list);
+    } while (!p && wait_for_memory(tries++));
+
+    return p;
+}
+
+PIRP alloc_irp_patiently(_In_ CCHAR stack_size) {
+    PIRP Irp;
+    unsigned int tries = 0;
+
+    do {
+        Irp = IoAllocateIrp(stack_size, false);
+    } while (!Irp && wait_for_memory(tries++));
+
+    return Irp;
+}
+
+PMDL alloc_mdl_patiently(_In_opt_ void* va, _In_ ULONG length) {
+    PMDL mdl;
+    unsigned int tries = 0;
+
+    do {
+        mdl = IoAllocateMdl(va, length, false, false, NULL);
+    } while (!mdl && wait_for_memory(tries++));
+
+    return mdl;
+}
+
 NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT FileObject, _In_ uint64_t StartingOffset, _In_ ULONG Length,
                         _Out_writes_bytes_(Length) PUCHAR Buffer, _In_ bool override) {
     IO_STATUS_BLOCK IoStatus;
@@ -3058,7 +3116,7 @@ NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT File
 
     Offset.QuadPart = (LONGLONG)StartingOffset;
 
-    Irp = IoAllocateIrp(DeviceObject->StackSize, false);
+    Irp = alloc_irp_patiently(DeviceObject->StackSize);
 
     if (!Irp) {
         ERR("IoAllocateIrp failed\n");
@@ -3074,7 +3132,7 @@ NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT File
         IrpSp->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
 
     if (DeviceObject->Flags & DO_BUFFERED_IO) {
-        Irp->AssociatedIrp.SystemBuffer = ExAllocatePoolWithTag(NonPagedPool, Length, ALLOC_TAG);
+        Irp->AssociatedIrp.SystemBuffer = alloc_patiently(NonPagedPool, Length);
         if (!Irp->AssociatedIrp.SystemBuffer) {
             ERR("out of memory\n");
             Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -3085,7 +3143,7 @@ NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT File
 
         Irp->UserBuffer = Buffer;
     } else if (DeviceObject->Flags & DO_DIRECT_IO) {
-        Irp->MdlAddress = IoAllocateMdl(Buffer, Length, false, false, NULL);
+        Irp->MdlAddress = alloc_mdl_patiently(Buffer, Length);
         if (!Irp->MdlAddress) {
             ERR("IoAllocateMdl failed\n");
             Status = STATUS_INSUFFICIENT_RESOURCES;

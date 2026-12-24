@@ -92,7 +92,7 @@ NTSTATUS check_csum(device_extension* Vcb, uint8_t* data, uint32_t sectors, void
     bool do_allocation = Vcb->csum_size * sectors > sizeof(buf);
 
     if (do_allocation) {
-        csum2 = ExAllocatePoolWithTag(PagedPool, Vcb->csum_size * sectors, ALLOC_TAG);
+        csum2 = alloc_patiently(PagedPool, Vcb->csum_size * sectors);
         if (!csum2) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -248,7 +248,7 @@ static NTSTATUS find_unread_sectors(device_extension* Vcb, uint64_t reladdr, uin
                                     device** devices) {
     ULONG sectors = length >> Vcb->sector_shift;
 
-    context->unread = ExAllocatePoolWithTag(NonPagedPool, sector_align(sectors, sizeof(ULONG) * 8) / 8, ALLOC_TAG);
+    context->unread = alloc_patiently(NonPagedPool, sector_align(sectors, sizeof(ULONG) * 8) / 8);
     if (!context->unread) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -365,7 +365,7 @@ static NTSTATUS read_data_dup(device_extension* Vcb, uint8_t* buf, uint64_t addr
         struct btrfs_header* t2;
         bool recovered = false;
 
-        t2 = ExAllocatePoolWithTag(NonPagedPool, Vcb->superblock.nodesize, ALLOC_TAG);
+        t2 = alloc_patiently(NonPagedPool, Vcb->superblock.nodesize);
         if (!t2) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -417,7 +417,7 @@ static NTSTATUS read_data_dup(device_extension* Vcb, uint8_t* buf, uint64_t addr
         void* ptr = context->csum;
         bool rewrite = !Vcb->readonly && !devices[stripe]->readonly;
 
-        sector = ExAllocatePoolWithTag(NonPagedPool, Vcb->superblock.sectorsize, ALLOC_TAG);
+        sector = alloc_patiently(NonPagedPool, Vcb->superblock.sectorsize);
         if (!sector) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -593,7 +593,7 @@ static NTSTATUS read_data_raid10(device_extension* Vcb, uint8_t* buf, uint64_t a
         uint16_t badsubstripe = 0;
         bool recovered = false;
 
-        t2 = ExAllocatePoolWithTag(NonPagedPool, Vcb->superblock.nodesize, ALLOC_TAG);
+        t2 = alloc_patiently(NonPagedPool, Vcb->superblock.nodesize);
         if (!t2) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -656,7 +656,7 @@ static NTSTATUS read_data_raid10(device_extension* Vcb, uint8_t* buf, uint64_t a
         void* ptr = context->csum;
         bool rewrite = !Vcb->readonly; // until a write fails: that disk may be past repair
 
-        sector = ExAllocatePoolWithTag(NonPagedPool, Vcb->superblock.sectorsize, ALLOC_TAG);
+        sector = alloc_patiently(NonPagedPool, Vcb->superblock.sectorsize);
         if (!sector) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -832,7 +832,7 @@ static NTSTATUS read_data_raid5(device_extension* Vcb, uint8_t* buf, uint64_t ad
         bool recovered = false, first = true, failed = false;
         uint8_t* t2;
 
-        t2 = ExAllocatePoolWithTag(NonPagedPool, Vcb->superblock.nodesize * 2, ALLOC_TAG);
+        t2 = alloc_patiently(NonPagedPool, Vcb->superblock.nodesize * 2);
         if (!t2) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -909,7 +909,7 @@ static NTSTATUS read_data_raid5(device_extension* Vcb, uint8_t* buf, uint64_t ad
         void* ptr = context->csum;
         bool rewrite = !Vcb->readonly; // until a write fails: that disk may be past repair
 
-        sector = ExAllocatePoolWithTag(NonPagedPool, Vcb->superblock.sectorsize * 2, ALLOC_TAG);
+        sector = alloc_patiently(NonPagedPool, Vcb->superblock.sectorsize * 2);
         if (!sector) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -1183,7 +1183,7 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
         bool recovered = false, failed = false;
         ULONG num_errors = 0;
 
-        sector = ExAllocatePoolWithTag(NonPagedPool, Vcb->superblock.nodesize * (ci->num_stripes + 2), ALLOC_TAG);
+        sector = alloc_patiently(NonPagedPool, Vcb->superblock.nodesize * (ci->num_stripes + 2));
         if (!sector) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -1364,7 +1364,7 @@ static NTSTATUS read_data_raid6(device_extension* Vcb, uint8_t* buf, uint64_t ad
         void* ptr = context->csum;
         bool rewrite = !Vcb->readonly; // until a write fails: that disk may be past repair
 
-        sector = ExAllocatePoolWithTag(NonPagedPool, (ci->num_stripes + 2) << Vcb->sector_shift, ALLOC_TAG);
+        sector = alloc_patiently(NonPagedPool, (ci->num_stripes + 2) << Vcb->sector_shift);
         if (!sector) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -1615,7 +1615,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
                     ci = chunk_item;
                     offset = sc->key.offset;
 
-                    devices = ExAllocatePoolWithTag(NonPagedPool, sizeof(device*) * ci->num_stripes, ALLOC_TAG);
+                    devices = alloc_patiently(NonPagedPool, sizeof(device*) * ci->num_stripes);
                     if (!devices) {
                         ERR("out of memory\n");
                         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1673,7 +1673,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
     RtlZeroMemory(&context, sizeof(read_data_context));
     KeInitializeEvent(&context.Event, NotificationEvent, false);
 
-    context.stripes = ExAllocatePoolWithTag(NonPagedPool, sizeof(read_data_stripe) * ci->num_stripes, ALLOC_TAG);
+    context.stripes = alloc_patiently(NonPagedPool, sizeof(read_data_stripe) * ci->num_stripes);
     if (!context.stripes) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1720,7 +1720,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             // with duplicated dummy PFNs, which confuse check_csum. Ah well.
             // See https://msdn.microsoft.com/en-us/library/windows/hardware/Dn614012.aspx if you're interested.
 
-            context.va = ExAllocatePoolWithTag(NonPagedPool, length, ALLOC_TAG);
+            context.va = alloc_patiently(NonPagedPool, length);
 
             if (!context.va) {
                 ERR("out of memory\n");
@@ -1730,7 +1730,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         } else
             context.va = buf;
 
-        master_mdl = IoAllocateMdl(context.va, length, false, false, NULL);
+        master_mdl = alloc_mdl_patiently(context.va, length);
         if (!master_mdl) {
             ERR("out of memory\n");
             Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1768,7 +1768,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
                 context.stripes[i].stripeend = endoff - (endoff % ci->stripe_len);
 
             if (context.stripes[i].stripestart != context.stripes[i].stripeend) {
-                context.stripes[i].mdl = IoAllocateMdl(context.va, (ULONG)(context.stripes[i].stripeend - context.stripes[i].stripestart), false, false, NULL);
+                context.stripes[i].mdl = alloc_mdl_patiently(context.va, (ULONG)(context.stripes[i].stripeend - context.stripes[i].stripestart));
 
                 if (!context.stripes[i].mdl) {
                     ERR("IoAllocateMdl failed\n");
@@ -1778,7 +1778,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             }
         }
 
-        stripeoff = ExAllocatePoolWithTag(NonPagedPool, sizeof(uint32_t) * ci->num_stripes, ALLOC_TAG);
+        stripeoff = alloc_patiently(NonPagedPool, sizeof(uint32_t) * ci->num_stripes);
         if (!stripeoff) {
             ERR("out of memory\n");
             Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1837,7 +1837,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         }
 
         if (file_read) {
-            context.va = ExAllocatePoolWithTag(NonPagedPool, length, ALLOC_TAG);
+            context.va = alloc_patiently(NonPagedPool, length);
 
             if (!context.va) {
                 ERR("out of memory\n");
@@ -1857,7 +1857,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         if (c)
             c->last_stripe = (orig_ls + 1) % ci->sub_stripes;
 
-        master_mdl = IoAllocateMdl(context.va, length, false, false, NULL);
+        master_mdl = alloc_mdl_patiently(context.va, length);
         if (!master_mdl) {
             ERR("out of memory\n");
             Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1879,7 +1879,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
         pfns = (PFN_NUMBER*)(master_mdl + 1);
 
-        stripes = raid10_stripes = ExAllocatePoolWithTag(NonPagedPool, sizeof(read_data_stripe*) * ci->num_stripes / ci->sub_stripes, ALLOC_TAG);
+        stripes = raid10_stripes = alloc_patiently(NonPagedPool, sizeof(read_data_stripe*) * ci->num_stripes / ci->sub_stripes);
         if (!stripes) {
             ERR("out of memory\n");
             Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1913,7 +1913,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
                     stripes[i / ci->sub_stripes] = &context.stripes[i+j];
 
                     if (sstart != send) {
-                        context.stripes[i+j].mdl = IoAllocateMdl(context.va, (ULONG)(send - sstart), false, false, NULL);
+                        context.stripes[i+j].mdl = alloc_mdl_patiently(context.va, (ULONG)(send - sstart));
 
                         if (!context.stripes[i+j].mdl) {
                             ERR("IoAllocateMdl failed\n");
@@ -1936,7 +1936,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
                         stripes[i / ci->sub_stripes] = &context.stripes[i+j];
 
                         if (sstart != send) {
-                            context.stripes[i+j].mdl = IoAllocateMdl(context.va, (ULONG)(send - sstart), false, false, NULL);
+                            context.stripes[i+j].mdl = alloc_mdl_patiently(context.va, (ULONG)(send - sstart));
 
                             if (!context.stripes[i+j].mdl) {
                                 ERR("IoAllocateMdl failed\n");
@@ -1958,7 +1958,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             }
         }
 
-        stripeoff = ExAllocatePoolWithTag(NonPagedPool, sizeof(uint32_t) * ci->num_stripes / ci->sub_stripes, ALLOC_TAG);
+        stripeoff = alloc_patiently(NonPagedPool, sizeof(uint32_t) * ci->num_stripes / ci->sub_stripes);
         if (!stripeoff) {
             ERR("out of memory\n");
             Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -2020,7 +2020,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         context.stripes[i].stripeend = context.stripes[i].stripestart + length;
 
         if (file_read) {
-            context.va = ExAllocatePoolWithTag(NonPagedPool, length, ALLOC_TAG);
+            context.va = alloc_patiently(NonPagedPool, length);
 
             if (!context.va) {
                 ERR("out of memory\n");
@@ -2028,7 +2028,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
                 goto exit;
             }
 
-            context.stripes[i].mdl = IoAllocateMdl(context.va, length, false, false, NULL);
+            context.stripes[i].mdl = alloc_mdl_patiently(context.va, length);
             if (!context.stripes[i].mdl) {
                 ERR("IoAllocateMdl failed\n");
                 Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -2037,7 +2037,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
             MmBuildMdlForNonPagedPool(context.stripes[i].mdl);
         } else {
-            context.stripes[i].mdl = IoAllocateMdl(buf, length, false, false, NULL);
+            context.stripes[i].mdl = alloc_mdl_patiently(buf, length);
 
             if (!context.stripes[i].mdl) {
                 ERR("IoAllocateMdl failed\n");
@@ -2069,7 +2069,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         get_raid0_offset(addr + length - offset - 1, ci->stripe_len, ci->num_stripes - 1, &endoff, &endoffstripe);
 
         if (file_read) {
-            context.va = ExAllocatePoolWithTag(NonPagedPool, length, ALLOC_TAG);
+            context.va = alloc_patiently(NonPagedPool, length);
 
             if (!context.va) {
                 ERR("out of memory\n");
@@ -2079,7 +2079,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         } else
             context.va = buf;
 
-        master_mdl = IoAllocateMdl(context.va, length, false, false, NULL);
+        master_mdl = alloc_mdl_patiently(context.va, length);
         if (!master_mdl) {
             ERR("out of memory\n");
             Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -2186,8 +2186,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
         for (i = 0; i < ci->num_stripes; i++) {
             if (context.stripes[i].stripestart != context.stripes[i].stripeend) {
-                context.stripes[i].mdl = IoAllocateMdl(context.va, (ULONG)(context.stripes[i].stripeend - context.stripes[i].stripestart),
-                                                       false, false, NULL);
+                context.stripes[i].mdl = alloc_mdl_patiently(context.va, (ULONG)(context.stripes[i].stripeend - context.stripes[i].stripestart));
 
                 if (!context.stripes[i].mdl) {
                     ERR("IoAllocateMdl failed\n");
@@ -2198,14 +2197,14 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         }
 
         if (need_dummy) {
-            dummypage = ExAllocatePoolWithTag(NonPagedPool, PAGE_SIZE, ALLOC_TAG);
+            dummypage = alloc_patiently(NonPagedPool, PAGE_SIZE);
             if (!dummypage) {
                 ERR("out of memory\n");
                 Status = STATUS_INSUFFICIENT_RESOURCES;
                 goto exit;
             }
 
-            dummy_mdl = IoAllocateMdl(dummypage, PAGE_SIZE, false, false, NULL);
+            dummy_mdl = alloc_mdl_patiently(dummypage, PAGE_SIZE);
             if (!dummy_mdl) {
                 ERR("IoAllocateMdl failed\n");
                 Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -2217,7 +2216,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             dummy = *(PFN_NUMBER*)(dummy_mdl + 1);
         }
 
-        stripeoff = ExAllocatePoolWithTag(NonPagedPool, sizeof(uint32_t) * ci->num_stripes, ALLOC_TAG);
+        stripeoff = alloc_patiently(NonPagedPool, sizeof(uint32_t) * ci->num_stripes);
         if (!stripeoff) {
             ERR("out of memory\n");
             Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -2315,7 +2314,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         get_raid0_offset(addr + length - offset - 1, ci->stripe_len, ci->num_stripes - 2, &endoff, &endoffstripe);
 
         if (file_read) {
-            context.va = ExAllocatePoolWithTag(NonPagedPool, length, ALLOC_TAG);
+            context.va = alloc_patiently(NonPagedPool, length);
 
             if (!context.va) {
                 ERR("out of memory\n");
@@ -2325,7 +2324,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         } else
             context.va = buf;
 
-        master_mdl = IoAllocateMdl(context.va, length, false, false, NULL);
+        master_mdl = alloc_mdl_patiently(context.va, length);
         if (!master_mdl) {
             ERR("out of memory\n");
             Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -2435,7 +2434,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
 
         for (i = 0; i < ci->num_stripes; i++) {
             if (context.stripes[i].stripestart != context.stripes[i].stripeend) {
-                context.stripes[i].mdl = IoAllocateMdl(context.va, (ULONG)(context.stripes[i].stripeend - context.stripes[i].stripestart), false, false, NULL);
+                context.stripes[i].mdl = alloc_mdl_patiently(context.va, (ULONG)(context.stripes[i].stripeend - context.stripes[i].stripestart));
 
                 if (!context.stripes[i].mdl) {
                     ERR("IoAllocateMdl failed\n");
@@ -2446,14 +2445,14 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
         }
 
         if (need_dummy) {
-            dummypage = ExAllocatePoolWithTag(NonPagedPool, PAGE_SIZE, ALLOC_TAG);
+            dummypage = alloc_patiently(NonPagedPool, PAGE_SIZE);
             if (!dummypage) {
                 ERR("out of memory\n");
                 Status = STATUS_INSUFFICIENT_RESOURCES;
                 goto exit;
             }
 
-            dummy_mdl = IoAllocateMdl(dummypage, PAGE_SIZE, false, false, NULL);
+            dummy_mdl = alloc_mdl_patiently(dummypage, PAGE_SIZE);
             if (!dummy_mdl) {
                 ERR("IoAllocateMdl failed\n");
                 Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -2465,7 +2464,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             dummy = *(PFN_NUMBER*)(dummy_mdl + 1);
         }
 
-        stripeoff = ExAllocatePoolWithTag(NonPagedPool, sizeof(uint32_t) * ci->num_stripes, ALLOC_TAG);
+        stripeoff = alloc_patiently(NonPagedPool, sizeof(uint32_t) * ci->num_stripes);
         if (!stripeoff) {
             ERR("out of memory\n");
             Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -2598,7 +2597,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             }
 
             if (!Irp) {
-                context.stripes[i].Irp = IoAllocateIrp(devices[i]->devobj->StackSize, false);
+                context.stripes[i].Irp = alloc_irp_patiently(devices[i]->devobj->StackSize);
 
                 if (!context.stripes[i].Irp) {
                     ERR("IoAllocateIrp failed\n");
@@ -2621,7 +2620,7 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             IrpSp->FileObject = devices[i]->fileobj;
 
             if (devices[i]->devobj->Flags & DO_BUFFERED_IO) {
-                context.stripes[i].Irp->AssociatedIrp.SystemBuffer = ExAllocatePoolWithTag(NonPagedPool, (ULONG)(context.stripes[i].stripeend - context.stripes[i].stripestart), ALLOC_TAG);
+                context.stripes[i].Irp->AssociatedIrp.SystemBuffer = alloc_patiently(NonPagedPool, (ULONG)(context.stripes[i].stripeend - context.stripes[i].stripestart));
                 if (!context.stripes[i].Irp->AssociatedIrp.SystemBuffer) {
                     ERR("out of memory\n");
                     Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -2942,7 +2941,7 @@ NTSTATUS read_file(fcb* fcb, uint8_t* data, uint64_t start, uint64_t length, ULO
                         read = (uint32_t)min(ed->ram_bytes - off, length);
 
                         if (off > 0) {
-                            decomp = ExAllocatePoolWithTag(NonPagedPool, (uint32_t)ed->ram_bytes, ALLOC_TAG);
+                            decomp = alloc_patiently(NonPagedPool, (uint32_t)ed->ram_bytes);
                             if (!decomp) {
                                 ERR("out of memory\n");
                                 Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -3006,7 +3005,7 @@ NTSTATUS read_file(fcb* fcb, uint8_t* data, uint64_t start, uint64_t length, ULO
                 {
                     read_part* rp;
 
-                    rp = ExAllocatePoolWithTag(pool_type, sizeof(read_part), ALLOC_TAG);
+                    rp = alloc_patiently(pool_type, sizeof(read_part));
                     if (!rp) {
                         ERR("out of memory\n");
                         Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -3041,7 +3040,7 @@ NTSTATUS read_file(fcb* fcb, uint8_t* data, uint64_t start, uint64_t length, ULO
                         rp->buf = data + bytes_read;
                         rp->buf_free = false;
                     } else {
-                        rp->buf = ExAllocatePoolWithTag(pool_type, rp->to_read, ALLOC_TAG);
+                        rp->buf = alloc_patiently(pool_type, rp->to_read);
                         rp->buf_free = true;
 
                         if (!rp->buf) {
@@ -3134,7 +3133,7 @@ nextitem:
                 rp->data == (uint8_t*)last_rp->data + last_rp->read && rp->c == last_rp->c && ((rp->csum && last_rp->csum) || (!rp->csum && !last_rp->csum))) {
                 read_part* rp2;
 
-                rp2 = ExAllocatePoolWithTag(pool_type, offsetof(read_part, extents) + (sizeof(read_part_extent) * (last_rp->num_extents + 1)), ALLOC_TAG);
+                rp2 = alloc_patiently(pool_type, offsetof(read_part, extents) + (sizeof(read_part_extent) * (last_rp->num_extents + 1)));
                 if (!rp2) {
                     ERR("out of memory\n");
                     Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -3150,7 +3149,7 @@ nextitem:
                 if (last_rp->csum) {
                     uint32_t sectors = (last_rp->to_read + rp->to_read) >> fcb->Vcb->sector_shift;
 
-                    rp2->csum = ExAllocatePoolWithTag(pool_type, sectors * fcb->Vcb->csum_size, ALLOC_TAG);
+                    rp2->csum = alloc_patiently(pool_type, sectors * fcb->Vcb->csum_size);
                     if (!rp2->csum) {
                         ERR("out of memory\n");
                         ExFreePool(rp2);
@@ -3166,7 +3165,7 @@ nextitem:
                 } else
                     rp2->csum = NULL;
 
-                rp2->buf = ExAllocatePoolWithTag(pool_type, rp2->to_read, ALLOC_TAG);
+                rp2->buf = alloc_patiently(pool_type, rp2->to_read);
                 if (!rp2->buf) {
                     ERR("out of memory\n");
 
@@ -3283,14 +3282,14 @@ nextitem:
                 else
                     outlen = min(rp->read, (uint32_t)(rp->extents[i].ed_num_bytes - rp->extents[i].off));
 
-                decomp = ExAllocatePoolWithTag(pool_type, outlen, ALLOC_TAG);
+                decomp = alloc_patiently(pool_type, outlen);
                 if (!decomp) {
                     ERR("out of memory\n");
                     Status = STATUS_INSUFFICIENT_RESOURCES;
                     goto exit;
                 }
 
-                ccj = (comp_calc_job*)ExAllocatePoolWithTag(pool_type, sizeof(comp_calc_job), ALLOC_TAG);
+                ccj = (comp_calc_job*)alloc_patiently(pool_type, sizeof(comp_calc_job));
                 if (!ccj) {
                     ERR("out of memory\n");
 

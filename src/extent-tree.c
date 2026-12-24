@@ -60,7 +60,7 @@ NTSTATUS increase_extent_refcount_data(device_extension* Vcb, uint64_t address, 
         eisize += offsetof(struct btrfs_extent_inline_ref, offset);
         eisize += sizeof(struct btrfs_extent_data_ref);
 
-        ei = ExAllocatePoolWithTag(PagedPool, eisize, ALLOC_TAG);
+        ei = alloc_patiently(PagedPool, eisize);
         if (!ei) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -159,7 +159,7 @@ NTSTATUS increase_extent_refcount_data(device_extension* Vcb, uint64_t address, 
                 if (sectedr->root == root && sectedr->objectid == inode && sectedr->offset == offset) {
                     struct btrfs_extent_data_ref* sectedr2;
 
-                    newei = ExAllocatePoolWithTag(PagedPool, tp.item->size, ALLOC_TAG);
+                    newei = alloc_patiently(PagedPool, tp.item->size);
                     if (!newei) {
                         ERR("out of memory\n");
                         return STATUS_INSUFFICIENT_RESOURCES;
@@ -239,7 +239,7 @@ NTSTATUS increase_extent_refcount_data(device_extension* Vcb, uint64_t address, 
                 break;
         }
 
-        newei = ExAllocatePoolWithTag(PagedPool, tp.item->size + offsetof(struct btrfs_extent_inline_ref, offset) + sizeof(struct btrfs_extent_data_ref), ALLOC_TAG);
+        newei = alloc_patiently(PagedPool, tp.item->size + offsetof(struct btrfs_extent_inline_ref, offset) + sizeof(struct btrfs_extent_data_ref));
         if (!newei) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -303,7 +303,7 @@ NTSTATUS increase_extent_refcount_data(device_extension* Vcb, uint64_t address, 
                 return STATUS_INTERNAL_ERROR;
             }
 
-            data2 = ExAllocatePoolWithTag(PagedPool, tp2.item->size, ALLOC_TAG);
+            data2 = alloc_patiently(PagedPool, tp2.item->size);
             if (!data2) {
                 ERR("out of memory\n");
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -327,7 +327,7 @@ NTSTATUS increase_extent_refcount_data(device_extension* Vcb, uint64_t address, 
                 return Status;
             }
 
-            newei = ExAllocatePoolWithTag(PagedPool, tp.item->size, ALLOC_TAG);
+            newei = alloc_patiently(PagedPool, tp.item->size);
             if (!newei) {
                 ERR("out of memory\n");
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -355,7 +355,7 @@ NTSTATUS increase_extent_refcount_data(device_extension* Vcb, uint64_t address, 
 
     // Otherwise, add new non-inline entry
 
-    data2 = ExAllocatePoolWithTag(PagedPool, sizeof(struct btrfs_extent_data_ref), ALLOC_TAG);
+    data2 = alloc_patiently(PagedPool, sizeof(struct btrfs_extent_data_ref));
     if (!data2) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -374,7 +374,7 @@ NTSTATUS increase_extent_refcount_data(device_extension* Vcb, uint64_t address, 
         return Status;
     }
 
-    newei = ExAllocatePoolWithTag(PagedPool, tp.item->size, ALLOC_TAG);
+    newei = alloc_patiently(PagedPool, tp.item->size);
     if (!newei) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -434,7 +434,7 @@ NTSTATUS increase_extent_refcount_shared_data(device_extension* Vcb, uint64_t ad
         eisize += sizeof(struct btrfs_extent_inline_ref);
         eisize += sizeof(struct btrfs_shared_data_ref);
 
-        ei = ExAllocatePoolWithTag(PagedPool, eisize, ALLOC_TAG);
+        ei = alloc_patiently(PagedPool, eisize);
         if (!ei) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -519,7 +519,7 @@ NTSTATUS increase_extent_refcount_shared_data(device_extension* Vcb, uint64_t ad
                 // If inline extent already present, increase refcount and return
 
                 if (eir->offset == offset) {
-                    newei = ExAllocatePoolWithTag(PagedPool, tp.item->size, ALLOC_TAG);
+                    newei = alloc_patiently(PagedPool, tp.item->size);
                     if (!newei) {
                         ERR("out of memory\n");
                         return STATUS_INSUFFICIENT_RESOURCES;
@@ -616,8 +616,7 @@ NTSTATUS increase_extent_refcount_shared_data(device_extension* Vcb, uint64_t ad
                 break;
         }
 
-        newei = ExAllocatePoolWithTag(PagedPool, tp.item->size + sizeof(struct btrfs_extent_inline_ref) + sizeof(struct btrfs_shared_data_ref),
-                                      ALLOC_TAG);
+        newei = alloc_patiently(PagedPool, tp.item->size + sizeof(struct btrfs_extent_inline_ref) + sizeof(struct btrfs_shared_data_ref));
         if (!newei) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -680,7 +679,7 @@ NTSTATUS increase_extent_refcount_shared_data(device_extension* Vcb, uint64_t ad
                 return STATUS_INTERNAL_ERROR;
             }
 
-            sdr = ExAllocatePoolWithTag(PagedPool, tp2.item->size, ALLOC_TAG);
+            sdr = alloc_patiently(PagedPool, tp2.item->size);
             if (!sdr) {
                 ERR("out of memory\n");
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -704,7 +703,7 @@ NTSTATUS increase_extent_refcount_shared_data(device_extension* Vcb, uint64_t ad
                 return Status;
             }
 
-            newei = ExAllocatePoolWithTag(PagedPool, tp.item->size, ALLOC_TAG);
+            newei = alloc_patiently(PagedPool, tp.item->size);
             if (!newei) {
                 ERR("out of memory\n");
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -734,8 +733,7 @@ NTSTATUS increase_extent_refcount_shared_data(device_extension* Vcb, uint64_t ad
 
     // Otherwise, add new non-inline entry
 
-    sdr = ExAllocatePoolWithTag(PagedPool, sizeof(struct btrfs_shared_data_ref),
-                                ALLOC_TAG);
+    sdr = alloc_patiently(PagedPool, sizeof(struct btrfs_shared_data_ref));
     if (!sdr) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -751,7 +749,7 @@ NTSTATUS increase_extent_refcount_shared_data(device_extension* Vcb, uint64_t ad
         return Status;
     }
 
-    newei = ExAllocatePoolWithTag(PagedPool, tp.item->size, ALLOC_TAG);
+    newei = alloc_patiently(PagedPool, tp.item->size);
     if (!newei) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -815,7 +813,7 @@ NTSTATUS increase_extent_refcount_tree(device_extension* Vcb, uint64_t address,
 
         eisize += sizeof(struct btrfs_extent_inline_ref);
 
-        ei = ExAllocatePoolWithTag(PagedPool, eisize, ALLOC_TAG);
+        ei = alloc_patiently(PagedPool, eisize);
         if (!ei) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -979,7 +977,7 @@ NTSTATUS increase_extent_refcount_tree(device_extension* Vcb, uint64_t address,
                 break;
         }
 
-        newei = ExAllocatePoolWithTag(PagedPool, tp.item->size + sizeof(struct btrfs_extent_inline_ref), ALLOC_TAG);
+        newei = alloc_patiently(PagedPool, tp.item->size + sizeof(struct btrfs_extent_inline_ref));
         if (!newei) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -1044,7 +1042,7 @@ NTSTATUS increase_extent_refcount_tree(device_extension* Vcb, uint64_t address,
         return Status;
     }
 
-    newei = ExAllocatePoolWithTag(PagedPool, tp.item->size, ALLOC_TAG);
+    newei = alloc_patiently(PagedPool, tp.item->size);
     if (!newei) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1107,7 +1105,7 @@ NTSTATUS increase_extent_refcount_shared_block(device_extension* Vcb, uint64_t a
 
         eisize += sizeof(struct btrfs_extent_inline_ref);
 
-        ei = ExAllocatePoolWithTag(PagedPool, eisize, ALLOC_TAG);
+        ei = alloc_patiently(PagedPool, eisize);
         if (!ei) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -1284,8 +1282,7 @@ NTSTATUS increase_extent_refcount_shared_block(device_extension* Vcb, uint64_t a
                 break;
         }
 
-        newei = ExAllocatePoolWithTag(PagedPool, tp.item->size + sizeof(struct btrfs_extent_inline_ref),
-                                      ALLOC_TAG);
+        newei = alloc_patiently(PagedPool, tp.item->size + sizeof(struct btrfs_extent_inline_ref));
         if (!newei) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -1351,7 +1348,7 @@ NTSTATUS increase_extent_refcount_shared_block(device_extension* Vcb, uint64_t a
         return Status;
     }
 
-    newei = ExAllocatePoolWithTag(PagedPool, tp.item->size, ALLOC_TAG);
+    newei = alloc_patiently(PagedPool, tp.item->size);
     if (!newei) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1522,7 +1519,7 @@ NTSTATUS decrease_extent_refcount_data(device_extension* Vcb, uint64_t address,
                     else                              // remove section entirely
                         neweilen = tp.item->size - offsetof(struct btrfs_extent_inline_ref, offset) - sizeof(struct btrfs_extent_data_ref);
 
-                    newei = ExAllocatePoolWithTag(PagedPool, neweilen, ALLOC_TAG);
+                    newei = alloc_patiently(PagedPool, neweilen);
                     if (!newei) {
                         ERR("out of memory\n");
                         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1652,7 +1649,7 @@ NTSTATUS decrease_extent_refcount_data(device_extension* Vcb, uint64_t address,
         }
 
         if (sectedr->count > refcount) {
-            struct btrfs_extent_data_ref* newedr = ExAllocatePoolWithTag(PagedPool, tp2.item->size, ALLOC_TAG);
+            struct btrfs_extent_data_ref* newedr = alloc_patiently(PagedPool, tp2.item->size);
             if (!newedr) {
                 ERR("out of memory\n");
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -1671,7 +1668,7 @@ NTSTATUS decrease_extent_refcount_data(device_extension* Vcb, uint64_t address,
             }
         }
 
-        newei = ExAllocatePoolWithTag(PagedPool, tp.item->size, ALLOC_TAG);
+        newei = alloc_patiently(PagedPool, tp.item->size);
         if (!newei) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -1827,7 +1824,7 @@ NTSTATUS decrease_extent_refcount_shared_data(device_extension* Vcb, uint64_t ad
                     else                           // remove section entirely
                         neweilen = tp.item->size - sizeof(struct btrfs_extent_inline_ref) - sizeof(struct btrfs_shared_data_ref);
 
-                    newei = ExAllocatePoolWithTag(PagedPool, neweilen, ALLOC_TAG);
+                    newei = alloc_patiently(PagedPool, neweilen);
                     if (!newei) {
                         ERR("out of memory\n");
                         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1972,7 +1969,7 @@ NTSTATUS decrease_extent_refcount_shared_data(device_extension* Vcb, uint64_t ad
     }
 
     if (sdr->count > count) {
-        struct btrfs_shared_data_ref* newsdr = ExAllocatePoolWithTag(PagedPool, sizeof(struct btrfs_shared_data_ref), ALLOC_TAG);
+        struct btrfs_shared_data_ref* newsdr = alloc_patiently(PagedPool, sizeof(struct btrfs_shared_data_ref));
 
         if (!newsdr) {
             ERR("out of memory\n");
@@ -1991,7 +1988,7 @@ NTSTATUS decrease_extent_refcount_shared_data(device_extension* Vcb, uint64_t ad
         }
     }
 
-    newei = ExAllocatePoolWithTag(PagedPool, tp.item->size, ALLOC_TAG);
+    newei = alloc_patiently(PagedPool, tp.item->size);
     if (!newei) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2173,7 +2170,7 @@ NTSTATUS decrease_extent_refcount_tree(device_extension* Vcb, uint64_t address,
 
                     neweilen = tp.item->size - sizeof(struct btrfs_extent_inline_ref);
 
-                    newei = ExAllocatePoolWithTag(PagedPool, neweilen, ALLOC_TAG);
+                    newei = alloc_patiently(PagedPool, neweilen);
                     if (!newei) {
                         ERR("out of memory\n");
                         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2262,7 +2259,7 @@ NTSTATUS decrease_extent_refcount_tree(device_extension* Vcb, uint64_t address,
         return Status;
     }
 
-    newei = ExAllocatePoolWithTag(PagedPool, tp.item->size, ALLOC_TAG);
+    newei = alloc_patiently(PagedPool, tp.item->size);
     if (!newei) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2447,7 +2444,7 @@ NTSTATUS decrease_extent_refcount_shared_block(device_extension* Vcb, uint64_t a
 
                     neweilen = tp.item->size - sizeof(struct btrfs_extent_inline_ref);
 
-                    newei = ExAllocatePoolWithTag(PagedPool, neweilen, ALLOC_TAG);
+                    newei = alloc_patiently(PagedPool, neweilen);
                     if (!newei) {
                         ERR("out of memory\n");
                         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2530,7 +2527,7 @@ NTSTATUS decrease_extent_refcount_shared_block(device_extension* Vcb, uint64_t a
         return Status;
     }
 
-    newei = ExAllocatePoolWithTag(PagedPool, tp.item->size, ALLOC_TAG);
+    newei = alloc_patiently(PagedPool, tp.item->size);
     if (!newei) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2964,7 +2961,7 @@ void add_changed_extent(chunk* c, changed_extent* ce) {
     if (c->num_changed_extents < CHANGED_INDEX_FROM)
         return;
 
-    c->changed_index = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY) * CHANGED_INDEX_SIZE, ALLOC_TAG);
+    c->changed_index = alloc_patiently(PagedPool, sizeof(LIST_ENTRY) * CHANGED_INDEX_SIZE);
     if (!c->changed_index) // then it's slower
         return;
 
@@ -3017,7 +3014,7 @@ changed_extent* get_changed_extent_item(chunk* c, uint64_t address, uint64_t siz
         }
     }
 
-    ce = ExAllocatePoolWithTag(PagedPool, sizeof(changed_extent), ALLOC_TAG);
+    ce = alloc_patiently(PagedPool, sizeof(changed_extent));
     if (!ce) {
         ERR("out of memory\n");
         return NULL;
@@ -3116,7 +3113,7 @@ NTSTATUS update_changed_extent_ref(device_extension* Vcb, chunk* c, uint64_t add
     }
 
     if (rollback) {
-        ri = ExAllocatePoolWithTag(PagedPool, sizeof(rollback_item), ALLOC_TAG);
+        ri = alloc_patiently(PagedPool, sizeof(rollback_item));
         if (!ri) {
             ERR("out of memory\n");
             Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -3157,7 +3154,7 @@ NTSTATUS update_changed_extent_ref(device_extension* Vcb, chunk* c, uint64_t add
     old_count = find_extent_data_refcount(Vcb, address, size, root, objid, offset, Irp);
 
     if (old_count > 0) {
-        cer = ExAllocatePoolWithTag(PagedPool, sizeof(changed_extent_ref), ALLOC_TAG);
+        cer = alloc_patiently(PagedPool, sizeof(changed_extent_ref));
 
         if (!cer) {
             ERR("out of memory\n");
@@ -3178,7 +3175,7 @@ NTSTATUS update_changed_extent_ref(device_extension* Vcb, chunk* c, uint64_t add
         InsertTailList(&ce->old_refs, &cer->list_entry);
     }
 
-    cer = ExAllocatePoolWithTag(PagedPool, sizeof(changed_extent_ref), ALLOC_TAG);
+    cer = alloc_patiently(PagedPool, sizeof(changed_extent_ref));
 
     if (!cer) {
         ERR("out of memory\n");
@@ -3230,7 +3227,7 @@ NTSTATUS add_changed_extent_ref(chunk* c, uint64_t address, uint64_t size,
     }
 
     if (rollback) {
-        ri = ExAllocatePoolWithTag(PagedPool, sizeof(rollback_item), ALLOC_TAG);
+        ri = alloc_patiently(PagedPool, sizeof(rollback_item));
         if (!ri) {
             ERR("out of memory\n");
 
@@ -3268,7 +3265,7 @@ NTSTATUS add_changed_extent_ref(chunk* c, uint64_t address, uint64_t size,
         le = le->Flink;
     }
 
-    cer = ExAllocatePoolWithTag(PagedPool, sizeof(changed_extent_ref), ALLOC_TAG);
+    cer = alloc_patiently(PagedPool, sizeof(changed_extent_ref));
 
     if (!cer) {
         ERR("out of memory\n");

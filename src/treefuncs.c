@@ -60,14 +60,14 @@ NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, 
     if (!NT_SUCCESS(Status))
         return Status;
 
-    t = ExAllocatePoolWithTag(PagedPool, sizeof(tree), ALLOC_TAG);
+    t = alloc_patiently(PagedPool, sizeof(tree));
     if (!t) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     if (th->level > 0) {
-        t->nonpaged = ExAllocatePoolWithTag(NonPagedPool, sizeof(tree_nonpaged), ALLOC_TAG);
+        t->nonpaged = alloc_patiently(NonPagedPool, sizeof(tree_nonpaged));
         if (!t->nonpaged) {
             ERR("out of memory\n");
             ExFreePool(t);
@@ -101,7 +101,7 @@ NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, 
         unsigned int i;
 
         for (i = 0; i < t->header.nritems; i++) {
-            td = ExAllocateFromPagedLookasideList(&Vcb->tree_data_lookaside);
+            td = alloc_item_patiently(&Vcb->tree_data_lookaside);
             if (!td) {
                 ERR("out of memory\n");
                 Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -131,7 +131,7 @@ NTSTATUS load_tree(device_extension* Vcb, uint64_t addr, uint8_t* buf, root* r, 
         unsigned int i;
 
         for (i = 0; i < t->header.nritems; i++) {
-            td = ExAllocateFromPagedLookasideList(&Vcb->tree_data_lookaside);
+            td = alloc_item_patiently(&Vcb->tree_data_lookaside);
             if (!td) {
                 ERR("out of memory\n");
                 Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -253,7 +253,7 @@ static NTSTATUS read_tree(device_extension* Vcb, tree_holder* th, root* r, tree*
     uint8_t* buf;
     chunk* c;
 
-    buf = ExAllocatePoolWithTag(PagedPool, Vcb->superblock.nodesize, ALLOC_TAG);
+    buf = alloc_patiently(PagedPool, Vcb->superblock.nodesize);
     if (!buf) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -534,7 +534,7 @@ static uint32_t tree_marks_before(const tree* t, const struct btrfs_key* key) {
 static bool add_tree_mark(tree* t, uint32_t pos, tree_data* td) {
     if (t->num_marks == t->max_marks) {
         uint32_t max_marks = t->max_marks == 0 ? 64 : t->max_marks * 2;
-        tree_data** marks = ExAllocatePoolWithTag(PagedPool, max_marks * sizeof(tree_data*), ALLOC_TAG);
+        tree_data** marks = alloc_patiently(PagedPool, max_marks * sizeof(tree_data*));
 
         if (!marks) // then it's slower
             return false;
@@ -1074,7 +1074,7 @@ NTSTATUS insert_tree_item(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock)
     } else
         cmp = -1;
 
-    td = ExAllocateFromPagedLookasideList(&Vcb->tree_data_lookaside);
+    td = alloc_item_patiently(&Vcb->tree_data_lookaside);
     if (!td) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1488,13 +1488,13 @@ static NTSTATUS add_delete_inode_extref(device_extension* Vcb, batch_item* bi, L
 
     TRACE("entry in INODE_REF not found, adding Batch_DeleteInodeExtRef entry\n");
 
-    bi2 = ExAllocateFromPagedLookasideList(&Vcb->batch_item_lookaside);
+    bi2 = alloc_item_patiently(&Vcb->batch_item_lookaside);
     if (!bi2) {
         ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ier = ExAllocatePoolWithTag(PagedPool, offsetof(struct btrfs_inode_extref, name) + delir->name_len, ALLOC_TAG);
+    ier = alloc_patiently(PagedPool, offsetof(struct btrfs_inode_extref, name) + delir->name_len);
     if (!ier) {
         ERR("out of memory\n");
         ExFreePool(bi2);
@@ -1567,7 +1567,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                             if (td->size + bi->datalen - oldxasize > maxlen)
                                 ERR("DIR_ITEM would be over maximum size, truncating (%u + %u - %lu > %u)\n", td->size, bi->datalen, oldxasize, maxlen);
 
-                            newdata = ExAllocatePoolWithTag(PagedPool, td->size + bi->datalen - oldxasize, ALLOC_TAG);
+                            newdata = alloc_patiently(PagedPool, td->size + bi->datalen - oldxasize);
                             if (!newdata) {
                                 ERR("out of memory\n");
                                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -1599,7 +1599,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                             if (td->size + bi->datalen > maxlen)
                                 ERR("DIR_ITEM would be over maximum size, truncating (%u + %u > %u)\n", td->size, bi->datalen, maxlen);
 
-                            newdata = ExAllocatePoolWithTag(PagedPool, td->size + bi->datalen, ALLOC_TAG);
+                            newdata = alloc_patiently(PagedPool, td->size + bi->datalen);
                             if (!newdata) {
                                 ERR("out of memory\n");
                                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -1633,7 +1633,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                     return STATUS_INTERNAL_ERROR;
                 }
 
-                newdata = ExAllocatePoolWithTag(PagedPool, td->size + bi->datalen, ALLOC_TAG);
+                newdata = alloc_patiently(PagedPool, td->size + bi->datalen);
                 if (!newdata) {
                     ERR("out of memory\n");
                     return STATUS_INSUFFICIENT_RESOURCES;
@@ -1667,7 +1667,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
 
                         ierlen = (uint16_t)(offsetof(struct btrfs_inode_extref, name) + ir->name_len);
 
-                        ier = ExAllocatePoolWithTag(PagedPool, ierlen, ALLOC_TAG);
+                        ier = alloc_patiently(PagedPool, ierlen);
                         if (!ier) {
                             ERR("out of memory\n");
                             return STATUS_INSUFFICIENT_RESOURCES;
@@ -1678,7 +1678,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                         ier->name_len = ir->name_len;
                         RtlCopyMemory(ier->name, &ir[1], ier->name_len);
 
-                        bi2 = ExAllocateFromPagedLookasideList(&Vcb->batch_item_lookaside);
+                        bi2 = alloc_item_patiently(&Vcb->batch_item_lookaside);
                         if (!bi2) {
                             ERR("out of memory\n");
                             ExFreePool(ier);
@@ -1716,7 +1716,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                     }
                 }
 
-                newdata = ExAllocatePoolWithTag(PagedPool, td->size + bi->datalen, ALLOC_TAG);
+                newdata = alloc_patiently(PagedPool, td->size + bi->datalen);
                 if (!newdata) {
                     ERR("out of memory\n");
                     return STATUS_INSUFFICIENT_RESOURCES;
@@ -1742,7 +1742,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                     return STATUS_INTERNAL_ERROR;
                 }
 
-                newdata = ExAllocatePoolWithTag(PagedPool, td->size + bi->datalen, ALLOC_TAG);
+                newdata = alloc_patiently(PagedPool, td->size + bi->datalen);
                 if (!newdata) {
                     ERR("out of memory\n");
                     return STATUS_INSUFFICIENT_RESOURCES;
@@ -1779,7 +1779,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                             if (newlen == 0) {
                                 TRACE("deleting DIR_ITEM\n");
                             } else {
-                                uint8_t *newdi = ExAllocatePoolWithTag(PagedPool, newlen, ALLOC_TAG), *dioff;
+                                uint8_t *newdi = alloc_patiently(PagedPool, newlen), *dioff;
                                 tree_data* td2;
 
                                 if (!newdi) {
@@ -1799,7 +1799,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                                 if ((uint8_t*)&di[1] + di->name_len + di->data_len < td->data + td->size)
                                     RtlCopyMemory(dioff, (uint8_t*)&di[1] + di->name_len + di->data_len, td->size - (((uint8_t*)&di[1] + di->name_len + di->data_len) - td->data));
 
-                                td2 = ExAllocateFromPagedLookasideList(&Vcb->tree_data_lookaside);
+                                td2 = alloc_item_patiently(&Vcb->tree_data_lookaside);
                                 if (!td2) {
                                     ERR("out of memory\n");
                                     ExFreePool(newdi);
@@ -1866,7 +1866,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                             if (newlen == 0)
                                 TRACE("deleting INODE_REF\n");
                             else {
-                                uint8_t *newir = ExAllocatePoolWithTag(PagedPool, newlen, ALLOC_TAG), *iroff;
+                                uint8_t *newir = alloc_patiently(PagedPool, newlen), *iroff;
                                 tree_data* td2;
 
                                 if (!newir) {
@@ -1886,7 +1886,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                                 if ((uint8_t*)&ir[1] + ir->name_len < td->data + td->size)
                                     RtlCopyMemory(iroff, (uint8_t*)&ir[1] + ir->name_len, td->size - (((uint8_t*)&ir[1] + ir->name_len) - td->data));
 
-                                td2 = ExAllocateFromPagedLookasideList(&Vcb->tree_data_lookaside);
+                                td2 = alloc_item_patiently(&Vcb->tree_data_lookaside);
                                 if (!td2) {
                                     ERR("out of memory\n");
                                     ExFreePool(newir);
@@ -1964,7 +1964,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                             if (newlen == 0)
                                 TRACE("deleting INODE_EXTREF\n");
                             else {
-                                uint8_t *newier = ExAllocatePoolWithTag(PagedPool, newlen, ALLOC_TAG), *ieroff;
+                                uint8_t *newier = alloc_patiently(PagedPool, newlen), *ieroff;
                                 tree_data* td2;
 
                                 if (!newier) {
@@ -1984,7 +1984,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                                 if ((uint8_t*)&ier->name[ier->name_len] < td->data + td->size)
                                     RtlCopyMemory(ieroff, &ier->name[ier->name_len], td->size - ((uint8_t*)&ier->name[ier->name_len] - td->data));
 
-                                td2 = ExAllocateFromPagedLookasideList(&Vcb->tree_data_lookaside);
+                                td2 = alloc_item_patiently(&Vcb->tree_data_lookaside);
                                 if (!td2) {
                                     ERR("out of memory\n");
                                     ExFreePool(newier);
@@ -2036,7 +2036,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                             if (newlen == 0)
                                 TRACE("deleting XATTR_ITEM\n");
                             else {
-                                uint8_t *newdi = ExAllocatePoolWithTag(PagedPool, newlen, ALLOC_TAG), *dioff;
+                                uint8_t *newdi = alloc_patiently(PagedPool, newlen), *dioff;
                                 tree_data* td2;
 
                                 if (!newdi) {
@@ -2055,7 +2055,7 @@ static NTSTATUS handle_batch_collision(device_extension* Vcb, batch_item* bi, tr
                                 if ((uint8_t*)&di[1] + di->name_len + di->data_len < td->data + td->size)
                                     RtlCopyMemory(dioff, (uint8_t*)&di[1] + di->name_len + di->data_len, td->size - (((uint8_t*)&di[1] + di->name_len + di->data_len) - td->data));
 
-                                td2 = ExAllocateFromPagedLookasideList(&Vcb->tree_data_lookaside);
+                                td2 = alloc_item_patiently(&Vcb->tree_data_lookaside);
                                 if (!td2) {
                                     ERR("out of memory\n");
                                     ExFreePool(newdi);
@@ -2389,7 +2389,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                 bi->operation == Batch_DeleteInodeExtRef || bi->operation == Batch_DeleteXattr)
                 td = NULL;
             else {
-                td = ExAllocateFromPagedLookasideList(&Vcb->tree_data_lookaside);
+                td = alloc_item_patiently(&Vcb->tree_data_lookaside);
                 if (!td) {
                     ERR("out of memory\n");
                     return STATUS_INSUFFICIENT_RESOURCES;
@@ -2483,7 +2483,7 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                         bi2->operation == Batch_DeleteInodeExtRef || bi2->operation == Batch_DeleteXattr)
                         td = NULL;
                     else {
-                        td = ExAllocateFromPagedLookasideList(&Vcb->tree_data_lookaside);
+                        td = alloc_item_patiently(&Vcb->tree_data_lookaside);
                         if (!td) {
                             ERR("out of memory\n");
                             return STATUS_INSUFFICIENT_RESOURCES;
