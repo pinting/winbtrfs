@@ -88,6 +88,7 @@ image after the test.
 | `f16f25c5`, `cf7180ea` | The Properties page changed what the user hadn't touched: other permissions and flags of several selected files, and owners or groups from 2147483648 on. | A mask was replaced instead of changed; numbers were read as signed. | Code review |
 | `657bebb7` | Shrinking a device after another one had been removed could remove it from the file system as well, or failed with "disk full". | A flag of the removal was still set. | Code review, B18 |
 | `4e40dd4c` | A balance went on writing after its volume had been dismounted while a file was open: over what the next mount, or a format, had written since. | Only the closing of the last file stopped it. | Code review, B18 |
+| `759445cc` | If a block of a tree couldn't be read when a file was opened, the file had zeros in place of all that came after it, and no error; a folder lacked names. What was in use could also be taken for free or trimmed, a balance could lose checksums, a send end early, and a new file get the number of another. | The error was taken for the end of the tree. | B16, B22 |
 
 ## Crashes and hangs
 
@@ -229,6 +230,8 @@ image after the test.
 | `8aec40c3` | With `AllowDegraded`, a volume mounted from a disk that was out of date took in the one with the newer commits when that was plugged in, and the next commit overwrote them. | Nobody compared their generations. | Code review, B20 |
 | `2c351a67` | With two copies of everything (DUP, RAID1, RAID10) or parity, files got zeros instead of new data if one disk refused to write. | One copy that failed made the whole write fail, and Windows gave up the cached data. | B21 |
 | `832449c6` | Flushing a volume succeeded though data couldn't be written, also after a failed commit had made it read-only. | The errors of the files' caches, and the failed commit, were ignored. | B21 |
+| `37528088` | Formatting a volume in use failed at times. | Every dismount brought back the programs that look at a new volume, and the lock was tried only once after each. | B2 |
+| `4cc4ecbb` | A folder couldn't be listed at all if what's known of one of its files couldn't be read. | The listing ended with the error. Now the file is listed, and opening it gives the error. | B22 |
 
 ## Known, not fixed
 
