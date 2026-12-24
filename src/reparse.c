@@ -314,6 +314,11 @@ static NTSTATUS set_symlink(PIRP Irp, file_ref* fileref, fcb* fcb, ccb* ccb, REP
     if (target_alloc)
         ExFreePool(target.Buffer);
 
+    if (!NT_SUCCESS(Status)) { // it stays a file, and the caller undoes the rest
+        ERR("write_file2 returned %08lx\n", Status);
+        return Status;
+    }
+
     fcb->type = BTRFS_FT_SYMLINK;
     fcb->inode_item.mode &= ~__S_IFMT;
     fcb->inode_item.mode |= __S_IFLNK;
