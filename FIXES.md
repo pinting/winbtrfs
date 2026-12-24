@@ -227,6 +227,8 @@ image after the test.
 | `6067bdfa` | After a power cut, a device that had been removed could turn up as a part of the file system again. | That its superblocks had been erased was left in the disk's cache. | Code review, B18 |
 | `aacbc0d3` | A send went on after its volume had been dismounted, and could put what was written there since into the stream. | Only the closing of the last file stopped it. | Code review, B17 |
 | `8aec40c3` | With `AllowDegraded`, a volume mounted from a disk that was out of date took in the one with the newer commits when that was plugged in, and the next commit overwrote them. | Nobody compared their generations. | Code review, B20 |
+| `2c351a67` | With two copies of everything (DUP, RAID1, RAID10) or parity, files got zeros instead of new data if one disk refused to write. | One copy that failed made the whole write fail, and Windows gave up the cached data. | B21 |
+| `832449c6` | Flushing a volume succeeded though data couldn't be written, also after a failed commit had made it read-only. | The errors of the files' caches, and the failed commit, were ignored. | B21 |
 
 ## Known, not fixed
 
