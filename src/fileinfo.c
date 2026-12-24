@@ -6256,7 +6256,7 @@ NTSTATUS __stdcall drv_set_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
     fcb* fcb;
     ccb* ccb;
     file_ref* fileref;
-    FILE_FULL_EA_INFORMATION* ffei;
+    FILE_FULL_EA_INFORMATION *ffei = NULL, *userbuf;
     ULONG offset;
     LIST_ENTRY ealist;
     ea_item* item;
@@ -6284,12 +6284,23 @@ NTSTATUS __stdcall drv_set_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         goto end;
     }
 
-    ffei = map_user_buffer(Irp, NormalPagePriority);
-    if (!ffei) {
-        ERR("could not get output buffer\n");
+    userbuf = map_user_buffer(Irp, NormalPagePriority);
+    if (!userbuf || IrpSp->Parameters.SetEa.Length == 0) {
+        ERR("could not get input buffer\n");
         Status = STATUS_INVALID_PARAMETER;
         goto end;
     }
+
+    /* A copy: the caller could change the list after the check, and the names are put in upper case below, which would
+     * write to pages that were only locked for reading. */
+    ffei = ExAllocatePoolWithTag(PagedPool, IrpSp->Parameters.SetEa.Length, ALLOC_TAG);
+    if (!ffei) {
+        ERR("out of memory\n");
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto end;
+    }
+
+    RtlCopyMemory(ffei, userbuf, IrpSp->Parameters.SetEa.Length);
 
     Status = IoCheckEaBufferValidity(ffei, IrpSp->Parameters.SetEa.Length, &offset);
     if (!NT_SUCCESS(Status)) {
@@ -6599,6 +6610,9 @@ end2:
     }
 
 end:
+    if (ffei)
+        ExFreePool(ffei);
+
     TRACE("returning %08lx\n", Status);
 
     Irp->IoStatus.Status = Status;
