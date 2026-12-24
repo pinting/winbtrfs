@@ -5130,7 +5130,7 @@ static NTSTATUS get_subvol_path(device_extension* Vcb, uint64_t id, WCHAR* out, 
     return Status;
 }
 
-static NTSTATUS find_subvol(device_extension* Vcb, void* in, ULONG inlen, void* out, ULONG outlen, PIRP Irp) {
+static NTSTATUS find_subvol(device_extension* Vcb, void* in, ULONG inlen, void* out, ULONG outlen, ULONG_PTR* retlen, PIRP Irp) {
     btrfs_find_subvol* bfs;
     NTSTATUS Status = STATUS_NOT_FOUND;
     LIST_ENTRY* le;
@@ -5172,6 +5172,9 @@ static NTSTATUS find_subvol(device_extension* Vcb, void* in, ULONG inlen, void* 
     if (found) {
         TRACE("found subvol %I64x\n", found->id);
         Status = get_subvol_path(Vcb, found->id, out, outlen, Irp);
+
+        if (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW)
+            *retlen = (wcslen(out) + 1) * sizeof(WCHAR);
     }
 
     ExReleaseResourceLite(&Vcb->tree_lock);
@@ -6403,7 +6406,8 @@ NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type) {
 
         case FSCTL_BTRFS_FIND_SUBVOL:
             Status = find_subvol(DeviceObject->DeviceExtension, Irp->AssociatedIrp.SystemBuffer, IrpSp->Parameters.FileSystemControl.InputBufferLength,
-                                 Irp->UserBuffer, IrpSp->Parameters.FileSystemControl.OutputBufferLength, Irp);
+                                 Irp->AssociatedIrp.SystemBuffer, IrpSp->Parameters.FileSystemControl.OutputBufferLength,
+                                 &Irp->IoStatus.Information, Irp);
             break;
 
         case FSCTL_BTRFS_SEND_SUBVOL:
