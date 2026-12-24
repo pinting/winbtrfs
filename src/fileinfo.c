@@ -6341,6 +6341,11 @@ NTSTATUS __stdcall drv_set_ea(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         goto end;
     }
 
+    if (is_subvol_readonly(fcb->subvol, Irp)) { // it can have become so since the file was opened
+        Status = STATUS_ACCESS_DENIED;
+        goto end;
+    }
+
     if (fcb->ads) {
         fileref = ccb->fileref->parent;
         fcb = fileref->fcb;
