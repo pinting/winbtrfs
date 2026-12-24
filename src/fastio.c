@@ -379,33 +379,63 @@ static bool reserve_for_fast_io(fcb* fcb, PLARGE_INTEGER FileOffset, ULONG Lengt
     return NT_SUCCESS(reserve_data_space(fcb, off, off + Length, false));
 }
 
+/* FsRtlCopyWrite can make a file longer, up to its allocation size, and knows only of Header.FileSize. The file is locked
+ * until inode_item.size is the same: a paging write that comes in between goes by that, took the new data for something
+ * behind the end of the file, and left it out. For a write that isn't to make the file longer it's enough that nobody
+ * makes it shorter meanwhile. */
+static bool lock_for_fast_write(fcb* fcb, PLARGE_INTEGER FileOffset, ULONG Length) {
+    bool append = FileOffset->LowPart == FILE_WRITE_TO_END_OF_FILE && FileOffset->HighPart == -1;
+
+    if (!ExAcquireResourceSharedLite(fcb->Header.Resource, false))
+        return false;
+
+    if (!append && FileOffset->QuadPart + Length <= min(fcb->Header.FileSize.QuadPart, fcb->Header.ValidDataLength.QuadPart))
+        return true;
+
+    ExReleaseResourceLite(fcb->Header.Resource);
+
+    return ExAcquireResourceExclusiveLite(fcb->Header.Resource, false);
+}
+
 _Function_class_(FAST_IO_PREPARE_MDL_WRITE)
 static BOOLEAN __stdcall fast_io_prepare_mdl_write(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset, ULONG Length, ULONG LockKey, PMDL* MdlChain,
                                                    PIO_STATUS_BLOCK IoStatus, PDEVICE_OBJECT DeviceObject) {
     fcb* fcb = FileObject->FsContext;
+    bool ret;
 
     // the IRP makes a regular file of a symlink, and stores a new size in the inode
     if (!fcb->ads && fcb->type == BTRFS_FT_SYMLINK)
         return false;
 
-    if ((FileOffset->LowPart == FILE_WRITE_TO_END_OF_FILE && FileOffset->HighPart == -1) ||
-        FileOffset->QuadPart + Length > fcb->Header.FileSize.QuadPart)
+    if (FileOffset->LowPart == FILE_WRITE_TO_END_OF_FILE && FileOffset->HighPart == -1)
         return false;
 
     if (!reserve_for_fast_io(fcb, FileOffset, Length))
         return false;
 
-    if (!FsRtlPrepareMdlWriteDev(FileObject, FileOffset, Length, LockKey, MdlChain, IoStatus, DeviceObject))
+    FsRtlEnterFileSystem();
+
+    if (!ExAcquireResourceSharedLite(fcb->Header.Resource, false)) {
+        FsRtlExitFileSystem();
         return false;
+    }
 
-    note_write_time(fcb, FileObject->FsContext2);
+    ret = FileOffset->QuadPart + Length <= min(fcb->Header.FileSize.QuadPart, fcb->Header.ValidDataLength.QuadPart) &&
+          FsRtlPrepareMdlWriteDev(FileObject, FileOffset, Length, LockKey, MdlChain, IoStatus, DeviceObject);
 
-    return true;
+    ExReleaseResourceLite(fcb->Header.Resource);
+    FsRtlExitFileSystem();
+
+    if (ret)
+        note_write_time(fcb, FileObject->FsContext2);
+
+    return ret;
 }
 
 _Function_class_(FAST_IO_WRITE)
 static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset, ULONG Length, BOOLEAN Wait, ULONG LockKey, PVOID Buffer, PIO_STATUS_BLOCK IoStatus, PDEVICE_OBJECT DeviceObject) {
     fcb* fcb = FileObject->FsContext;
+    uint64_t start;
     bool ret;
 
     FsRtlEnterFileSystem();
@@ -417,7 +447,8 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
 
     // a symlink becomes a regular file first (symlink_to_file), in the IRP; and if there mightn't be room
     // for it, the IRP will find out
-    if ((!fcb->ads && fcb->type == BTRFS_FT_SYMLINK) || !reserve_for_fast_io(fcb, FileOffset, Length)) {
+    if ((!fcb->ads && fcb->type == BTRFS_FT_SYMLINK) || !reserve_for_fast_io(fcb, FileOffset, Length) ||
+        !lock_for_fast_write(fcb, FileOffset, Length)) {
         ExReleaseResourceLite(&fcb->Vcb->tree_lock);
         FsRtlExitFileSystem();
         return false;
@@ -427,17 +458,22 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
      * written. That needs tree_lock, which we're holding - so if the flush thread is waiting for it
      * exclusively, nobody else gets it any more and it's a deadlock. If we return false, we'll get an
      * IRP instead, and write_file2 calls CcCanIWrite before it takes any locks. */
+    start = FileOffset->LowPart == FILE_WRITE_TO_END_OF_FILE && FileOffset->HighPart == -1 ? fcb->Header.FileSize.QuadPart : FileOffset->QuadPart;
+
     ret = FsRtlCopyWrite(FileObject, FileOffset, Length, false, LockKey, Buffer, IoStatus, DeviceObject);
 
     if (ret) {
-        fcb->inode_item.size = fcb->Header.FileSize.QuadPart;
+        if (!fcb->ads && fcb->inode_item.size != (uint64_t)fcb->Header.FileSize.QuadPart) // (then it's locked exclusively)
+            fcb->inode_item.size = fcb->Header.FileSize.QuadPart;
+
         note_write_time(fcb, FileObject->FsContext2);
     }
 
+    ExReleaseResourceLite(fcb->Header.Resource);
     ExReleaseResourceLite(&fcb->Vcb->tree_lock);
 
     if (ret && !IoGetTopLevelIrp())
-        limit_unwritten(FileObject, FileOffset->QuadPart, FileOffset->QuadPart + Length);
+        limit_unwritten(FileObject, start, start + Length);
 
     FsRtlExitFileSystem();
 
