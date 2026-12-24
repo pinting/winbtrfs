@@ -1307,10 +1307,10 @@ static NTSTATUS wait_for_balance(HANDLE h, uint64_t& chunks, bool& paused) {
     while (true) {
         auto bqb = query_balance(h);
 
+        chunks = max(chunks, bqb.total_chunks);
+
         if (!(bqb.status & (BTRFS_BALANCE_RUNNING | BTRFS_BALANCE_PAUSED)))
             return bqb.status & BTRFS_BALANCE_ERROR ? bqb.error : STATUS_SUCCESS;
-
-        chunks = max(chunks, bqb.total_chunks);
 
         if (bqb.status & BTRFS_BALANCE_PAUSED) {
             paused = true;

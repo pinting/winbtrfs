@@ -4052,6 +4052,8 @@ NTSTATUS query_balance(device_extension* Vcb, void* data, ULONG length) {
 
     if (!Vcb->balance.thread) {
         bqb->status = BTRFS_BALANCE_STOPPED;
+        bqb->chunks_left = Vcb->balance.chunks_left; // (of the last one: it may be over before anybody asks)
+        bqb->total_chunks = Vcb->balance.total_chunks;
 
         if (!NT_SUCCESS(Vcb->balance.status)) {
             bqb->status |= BTRFS_BALANCE_ERROR;
