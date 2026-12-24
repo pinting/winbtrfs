@@ -218,7 +218,8 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
             case DirEntryType_File:
             {
                 // Of what was made after the last commit, before a commit failed, there may be no more than the name
-                // (see roll_back).
+                // (see roll_back). The same goes for a file whose part of the tree can't be read: the others in the
+                // directory have to be listed all the same.
                 bool unknown = !r || (fcb->Vcb->rolled_back && r->treeholder.address == 0);
 
                 if (!unknown) {
@@ -242,14 +243,10 @@ static NTSTATUS query_dir_item(fcb* fcb, ccb* ccb, void* buf, LONG* len, PIRP Ir
                         Status = find_item(fcb->Vcb, r, &tp, &searchkey, false, Irp);
                         if (!NT_SUCCESS(Status)) {
                             ERR("error - find_item returned %08lx\n", Status);
-                            return Status;
-                        }
-
-                        if (tp.item->key.objectid != searchkey.objectid || tp.item->key.type != searchkey.type) {
-                            if (!fcb->Vcb->rolled_back) {
+                            unknown = true;
+                        } else if (tp.item->key.objectid != searchkey.objectid || tp.item->key.type != searchkey.type) {
+                            if (!fcb->Vcb->rolled_back)
                                 ERR("could not find inode item for inode %I64x in root %I64x\n", inode, r->id);
-                                return STATUS_INTERNAL_ERROR;
-                            }
 
                             unknown = true;
                         }
