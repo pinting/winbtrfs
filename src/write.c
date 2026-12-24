@@ -4386,7 +4386,7 @@ NTSTATUS extend_file(fcb* fcb, file_ref* fileref, uint64_t end, bool prealloc, P
         if (end > 0xffff)
             return STATUS_DISK_FULL;
 
-        return stream_set_end_of_file_information(fcb->Vcb, (uint16_t)end, fcb, fileref, false);
+        return stream_set_end_of_file_information(fcb->Vcb, (uint16_t)end, fcb, fileref);
     } else {
         extent* ext = NULL;
         LIST_ENTRY* le;

@@ -3777,7 +3777,7 @@ static NTSTATUS empty_file(device_extension* Vcb, PIRP Irp, file_ref* fileref, L
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
     if (fcb->ads) {
-        Status = stream_set_end_of_file_information(Vcb, 0, fcb, fileref, false);
+        Status = stream_set_end_of_file_information(Vcb, 0, fcb, fileref);
         if (!NT_SUCCESS(Status)) {
             ERR("stream_set_end_of_file_information returned %08lx\n", Status);
             goto end;

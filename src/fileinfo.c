@@ -3377,7 +3377,7 @@ end:
     return Status;
 }
 
-NTSTATUS stream_set_end_of_file_information(device_extension* Vcb, uint16_t end, fcb* fcb, file_ref* fileref, bool advance_only) {
+NTSTATUS stream_set_end_of_file_information(device_extension* Vcb, uint16_t end, fcb* fcb, file_ref* fileref) {
     LARGE_INTEGER time;
     struct btrfs_timespec now;
 
@@ -3389,9 +3389,6 @@ NTSTATUS stream_set_end_of_file_information(device_extension* Vcb, uint16_t end,
     }
 
     if (end < fcb->adsdata.Length) {
-        if (advance_only)
-            return STATUS_SUCCESS;
-
         TRACE("truncating stream to %x bytes\n", end);
 
         fcb->adsdata.Length = end;
@@ -3491,6 +3488,13 @@ static NTSTATUS set_end_of_file_information(device_extension* Vcb, PIRP Irp, PFI
     }
 
     if (fcb->ads) {
+        /* The lazy writer says how far it has written the stream, perhaps rounded up to a page. The stream has had its
+         * length since it was written to, and the file its times: somebody may have set them since. */
+        if (advance_only) {
+            Status = STATUS_SUCCESS;
+            goto end;
+        }
+
         if (feofi->EndOfFile.QuadPart > 0xffff) {
             Status = STATUS_DISK_FULL;
             goto end;
@@ -3501,7 +3505,7 @@ static NTSTATUS set_end_of_file_information(device_extension* Vcb, PIRP Irp, PFI
             goto end;
         }
 
-        Status = stream_set_end_of_file_information(Vcb, (uint16_t)feofi->EndOfFile.QuadPart, fcb, fileref, advance_only);
+        Status = stream_set_end_of_file_information(Vcb, (uint16_t)feofi->EndOfFile.QuadPart, fcb, fileref);
 
         if (NT_SUCCESS(Status)) {
             ccfs.AllocationSize = fcb->Header.AllocationSize;
@@ -3679,7 +3683,7 @@ static NTSTATUS set_allocation_information(device_extension* Vcb, PIRP Irp, PFIL
             goto end;
         }
 
-        Status = stream_set_end_of_file_information(Vcb, (uint16_t)fai->AllocationSize.QuadPart, fcb, fileref, false);
+        Status = stream_set_end_of_file_information(Vcb, (uint16_t)fai->AllocationSize.QuadPart, fcb, fileref);
 
         if (NT_SUCCESS(Status)) {
             ccfs.AllocationSize = fcb->Header.AllocationSize;
