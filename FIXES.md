@@ -95,6 +95,14 @@ image after the test.
 | `22807a71` | On RAID5 and RAID6, data could be lost for good after a disk had been away and come back: files that hadn't been touched since got the disk's old contents in their place. | When a part of a stripe was written, the rest was read from the disks and got new parity without a look at its checksums. It's checked now, and put right from the other disks first. | B20 |
 | `c0fc9eef` | After a balance that failed, blocks in use were taken for free, and could be overwritten. | Undoing it took back the wrong part of free space that lies next to other free space. | B22 |
 | `c24b5592` | The last bytes written to the end of a file could be missing on the disk. | A fast write let go of the file before the inode had the new size, and a flush at that moment left out what was behind the old one. | Code review |
+| `d5e03ae1` | An ACL that a program had removed and set again was gone after the next mount. | FSCTL_BTRFS_SET_XATTR noted that the old one was to be deleted. The note stayed when the new one was set, so the commit deleted that. | Code review, B26 |
+| `1bcb5721` | A folder could get many files of the same name while a subvolume was received into it, and a file could be made in a deleted folder. | FSCTL_BTRFS_MKNOD looked for the name long before it added its own, without the locks in between. | Code review, B26 |
+| `227e3afb` | A file could get inode flags that Linux doesn't know. Explorer's copy of a file with fs-verity was marked as having it, without the hashes. | FSCTL_BTRFS_SET_INODE_INFO stored whatever flags it was given. | Code review, B27 |
+| `5d027eeb` | A file without checksums, made by Linux with nodatasum, was said to have them once its flags had been changed. | FSCTL_BTRFS_SET_INODE_INFO took NODATASUM away from every file without NODATACOW. | Code review |
+| `edd71566` | A file became a symlink although its target couldn't be written. | set_symlink changed the type before it looked at the result of the write. | Code review |
+| `c53cf633` | The data of a file with several names could be made a stream; the other names then showed the stream's data, or a deleted file. | The file's fcb became the stream's, but the other names' filerefs went on using it. It's refused now if the file has more than one name. | Code review, B27 |
+| `ecef4492` | A subvolume in a read-only subvolume could be renamed and deleted, which changed the read-only one. | Only the subvolume's own flag was looked at, though its name is in the other one. | Code review, B27 |
+| `6f70c50f` | Extended attributes could be set in a read-only subvolume, through a handle from before it was made read-only. | drv_set_ea didn't look at the flag. | Code review, B27 |
 
 ## Crashes and hangs
 
@@ -167,6 +175,11 @@ image after the test.
 | `1f8f10af` | Removing or shrinking a device during a scrub crashed Windows. | Both keep their chunks in lists through the same member, and only a balance looked whether a scrub was running. | Code review, B18 |
 | `c0040cdb` | Closing a subvolume's handle during a send could hang for good. | The send cleared the event that tells it to stop, just before it waited for it. | Code review |
 | `2ca57c25` | A program that received a subvolume and freed its memory at the wrong moment could crash Windows. | FSCTL_BTRFS_FIND_SUBVOL wrote the path to the program's own address, not through the system's buffer. | Code review |
+| `dba283a4` | A program that can read the volume itself, as an administrator's can, crashed Windows (0x3B) by asking for a snapshot of it. | The volume's handle has no subvolume, and create_snapshot followed the null pointer. | Code review, B26 |
+| `0ab99645` | A write that failed, on a full disk for example, could write to freed memory and lose what it had replaced. | write_file2 let go of the file before the write was undone. A commit in between freed the extents that were to be brought back. | Code review |
+| `7b8e66ae` | A program could make the driver read past the end of its list of extended attributes, by changing the list during the request. The names in the list were also changed to upper case. | drv_set_ea checked the caller's memory, then read it again. It works on a copy now. | Code review, F37 |
+| `10d0f84a` | An array couldn't be opened ("access denied") until all of its disks were unplugged, if one of them had gone and come back at once. Windows does that to a disk that it sees for the first time after a restart. | The VPB is marked as locked before a disk is removed. uninit left the mark there, and Windows opens nothing whose VPB is locked. | B16, B27 |
+| `fbee01a1` | A subvolume could be made in a folder that had just been deleted. | create_subvol looked before it had tree_lock, and not again. | Code review |
 
 ## Wrong results
 
@@ -249,3 +262,8 @@ image after the test.
 | `20e18dc0` | A folder couldn't be renamed over an empty one with POSIX semantics, as git and WSL's programs do; NTFS allows it. | Folders were never replaced. The errors for what isn't replaced are NTFS' now, too. | F42, WinBtrfs' own tests |
 | `2c5c2433` | Reading a file again was as slow as reading it for the first time: about a fifth of NTFS' speed. | Each last close dropped the file's cache. It is only written out now, and Windows drops it when it needs the memory. | P2 |
 | `e834ddb9` | One failed allocation of memory in a commit made the volume read-only until the next mount. | Nothing was tried again. A commit now waits for up to half a second for each. | F17, F24 (Driver Verifier's low resources simulation) |
+| `26c19712` | Every file received stayed in memory until the volume was dismounted. | FSCTL_BTRFS_MKNOD never gave up its reference to the fileref. | Code review, B26 |
+| `99f352ac` | Folders in a received subvolume didn't inherit what the parent's ACL has for folders. | The type was set after SeAssignSecurityEx had been told whether it's a folder. | Code review, B26 |
+| `5814703b` | Changing a file's owner, mode or flags on a read-only volume reported success. | FSCTL_BTRFS_SET_INODE_INFO didn't look whether the volume is read-only. | Code review |
+| `1be48c0e` | The space used on each disk was wrong for RAID0, RAID10, RAID5 and RAID6 once a disk had been added. | get_usage took the number of stripes of the first chunk for all chunks of its type. | Code review |
+| `bb138937` | FSCTL_BTRFS_MKNOD refused names of one or two letters. | The request was compared with the padded size of its structure. | B26 |
