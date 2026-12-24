@@ -1983,6 +1983,10 @@ typedef BOOLEAN (__stdcall *tPsIsDiskCountersEnabled)();
 typedef VOID (__stdcall *tPsUpdateDiskCounters)(PEPROCESS Process, ULONG64 BytesRead, ULONG64 BytesWritten,
                                                 ULONG ReadOperationCount, ULONG WriteOperationCount, ULONG FlushOperationCount);
 
+typedef PFILE_OBJECT (__stdcall *tCcGetFileObjectFromSectionPtrsRef)(PSECTION_OBJECT_POINTERS SectionObjectPointer);
+
+typedef void (__stdcall *tObDereferenceObjectDeferDelete)(PVOID Object);
+
 typedef BOOLEAN (__stdcall *tCcCopyWriteEx)(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset, ULONG Length, BOOLEAN Wait,
                                             PVOID Buffer, PETHREAD IoIssuerThread);
 

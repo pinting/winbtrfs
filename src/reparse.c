@@ -18,6 +18,8 @@
 #include "btrfs_drv.h"
 
 extern tFsRtlValidateReparsePointBuffer fFsRtlValidateReparsePointBuffer;
+extern tCcGetFileObjectFromSectionPtrsRef fCcGetFileObjectFromSectionPtrsRef;
+extern tObDereferenceObjectDeferDelete fObDereferenceObjectDeferDelete;
 
 typedef struct {
     uint32_t unknown;
@@ -216,12 +218,144 @@ void symlink_to_file(fcb* fcb, file_ref* fileref, ccb* ccb) {
     fcb->subvol->root_item.ctime = now;
 }
 
+/* Writes an empty file's data, which isn't compressed: the target of a symlink. */
+static NTSTATUS write_small_data(fcb* fcb, PIRP Irp, const void* buf, ULONG length, LIST_ENTRY* rollback) {
+    NTSTATUS Status;
+    bool make_inline = length <= fcb->Vcb->options.max_inline;
+    ULONG header = make_inline ? offsetof(struct btrfs_file_extent_item, disk_bytenr) : 0;
+    ULONG alloc = header + (make_inline ? length : (ULONG)sector_align(length, fcb->Vcb->superblock.sectorsize));
+    uint8_t* data;
+
+    if (length == 0)
+        return STATUS_SUCCESS;
+
+    data = alloc_patiently(PagedPool, alloc);
+    if (!data) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlZeroMemory(data, alloc);
+    RtlCopyMemory(data + header, buf, length);
+
+    if (make_inline) {
+        struct btrfs_file_extent_item* ed = (struct btrfs_file_extent_item*)data;
+
+        ed->generation = fcb->Vcb->superblock.generation;
+        ed->ram_bytes = length;
+        ed->compression = BTRFS_COMPRESS_NONE;
+        ed->type = BTRFS_FILE_EXTENT_INLINE;
+
+        Status = add_extent_to_fcb(fcb, 0, ed, (uint16_t)alloc, false, NULL, rollback);
+        if (NT_SUCCESS(Status))
+            fcb->inode_item.nbytes += length;
+    } else {
+        Status = reserve_data_space(fcb, 0, alloc, true); // so that it's not what others' cached data needs
+        if (NT_SUCCESS(Status)) {
+            Status = do_write_file(fcb, 0, alloc, data, Irp, false, 0, rollback);
+            release_data_space(fcb, 0, alloc);
+        }
+    }
+
+    ExFreePool(data);
+
+    return Status;
+}
+
+/* The file's data becomes the reparse point's; the handle may be one to a stream of the file. If that fails, the file
+ * is as it was, and only what was done here is undone: the caller's list may have the file's name in it, if the file
+ * has just been made. Called with tree_lock and the file locked. */
+static NTSTATUS replace_data(fcb* fcb, PIRP Irp, const void* buf, ULONG length, LIST_ENTRY* rollback) {
+    NTSTATUS Status;
+    LARGE_INTEGER allocation_size = fcb->Header.AllocationSize, file_size = fcb->Header.FileSize,
+        valid_data_length = fcb->Header.ValidDataLength;
+    uint64_t size = fcb->inode_item.size;
+    LIST_ENTRY own;
+    PFILE_OBJECT cached = NULL;
+
+    // what is in the cache only goes to the disk first: should we fail, it's still the file's
+    if (fcb->nonpaged->segment_object.DataSectionObject) {
+        IO_STATUS_BLOCK iosb;
+
+        ExAcquireResourceExclusiveLite(fcb->Header.PagingIoResource, true);
+
+        CcFlushCache(&fcb->nonpaged->segment_object, NULL, 0, &iosb);
+
+        if (NT_SUCCESS(iosb.Status))
+            CcPurgeCacheSection(&fcb->nonpaged->segment_object, NULL, 0, false);
+
+        ExReleaseResourceLite(fcb->Header.PagingIoResource);
+
+        if (!NT_SUCCESS(iosb.Status)) {
+            ERR("CcFlushCache returned %08lx\n", iosb.Status);
+            return iosb.Status;
+        }
+    }
+
+    InitializeListHead(&own);
+
+    Status = truncate_file(fcb, 0, Irp, &own);
+    if (!NT_SUCCESS(Status))
+        ERR("truncate_file returned %08lx\n", Status);
+    else {
+        Status = write_small_data(fcb, Irp, buf, length, &own);
+        if (!NT_SUCCESS(Status))
+            ERR("write_small_data returned %08lx\n", Status);
+    }
+
+    fcb->extents_changed = true;
+    fcb->inode_item_changed = true;
+    mark_fcb_dirty(fcb);
+
+    if (!NT_SUCCESS(Status)) {
+        do_rollback(fcb->Vcb, &own);
+
+        fcb->inode_item.size = size;
+        fcb->Header.AllocationSize = allocation_size;
+        fcb->Header.FileSize = file_size;
+        fcb->Header.ValidDataLength = valid_data_length;
+
+        return Status;
+    }
+
+    fcb->inode_item.size = length;
+    fcb->Header.AllocationSize.QuadPart = sector_align(length, fcb->Vcb->superblock.sectorsize);
+    fcb->Header.FileSize.QuadPart = fcb->Header.ValidDataLength.QuadPart = length;
+
+    if (!IsListEmpty(&own)) { // to the end of the caller's
+        own.Flink->Blink = rollback->Blink;
+        rollback->Blink->Flink = own.Flink;
+        own.Blink->Flink = rollback;
+        rollback->Blink = own.Blink;
+    }
+
+    if (fCcGetFileObjectFromSectionPtrsRef && fObDereferenceObjectDeferDelete)
+        cached = fCcGetFileObjectFromSectionPtrsRef(&fcb->nonpaged->segment_object);
+
+    if (cached) {
+        CC_FILE_SIZES ccfs;
+
+        ccfs.AllocationSize = fcb->Header.AllocationSize;
+        ccfs.FileSize = fcb->Header.FileSize;
+        ccfs.ValidDataLength = fcb->Header.ValidDataLength;
+
+        try {
+            CcSetFileSizes(cached, &ccfs);
+        } except (EXCEPTION_EXECUTE_HANDLER) {
+            ERR("CcSetFileSizes threw exception %08lx\n", GetExceptionCode());
+        }
+
+        fObDereferenceObjectDeferDelete(cached); // (its last close mustn't come here, with the locks held)
+    }
+
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS set_symlink(PIRP Irp, file_ref* fileref, fcb* fcb, ccb* ccb, REPARSE_DATA_BUFFER* rdb, ULONG buflen, LIST_ENTRY* rollback) {
     NTSTATUS Status;
-    ULONG tlength;
     ANSI_STRING target;
     bool target_alloc = false;
-    LARGE_INTEGER offset, time;
+    LARGE_INTEGER time;
     struct btrfs_timespec now;
 
     if (rdb->ReparseTag == IO_REPARSE_TAG_SYMLINK) {
@@ -295,29 +429,13 @@ static NTSTATUS set_symlink(PIRP Irp, file_ref* fileref, fcb* fcb, ccb* ccb, REP
         return STATUS_INTERNAL_ERROR;
     }
 
-    Status = truncate_file(fcb, 0, Irp, rollback);
-    if (!NT_SUCCESS(Status)) {
-        ERR("truncate_file returned %08lx\n", Status);
-
-        if (target_alloc)
-            ExFreePool(target.Buffer);
-
-        return Status;
-    }
-
-    // the target is written while the inode is still a regular file: write_file2 turns a symlink into one
-    offset.QuadPart = 0;
-    tlength = target.Length;
-    Status = write_file2(fcb->Vcb, Irp, offset, target.Buffer, &tlength, false, true,
-                            true, false, false, rollback);
+    Status = replace_data(fcb, Irp, target.Buffer, target.Length, rollback);
 
     if (target_alloc)
         ExFreePool(target.Buffer);
 
-    if (!NT_SUCCESS(Status)) { // it stays a file, and the caller undoes the rest
-        ERR("write_file2 returned %08lx\n", Status);
+    if (!NT_SUCCESS(Status)) // it stays a file
         return Status;
-    }
 
     fcb->type = BTRFS_FT_SYMLINK;
     fcb->inode_item.mode &= ~__S_IFMT;
@@ -432,7 +550,7 @@ NTSTATUS set_reparse_point2(fcb* fcb, REPARSE_DATA_BUFFER* rdb, ULONG buflen, cc
 
         fcb->atts |= FILE_ATTRIBUTE_REPARSE_POINT;
     } else {
-        LARGE_INTEGER offset, time;
+        LARGE_INTEGER time;
         struct btrfs_timespec now;
 
         if (fcb->type == BTRFS_FT_DIR || fcb->type == BTRFS_FT_CHRDEV || fcb->type == BTRFS_FT_BLKDEV) { // store as xattr
@@ -458,19 +576,15 @@ NTSTATUS set_reparse_point2(fcb* fcb, REPARSE_DATA_BUFFER* rdb, ULONG buflen, cc
 
             Status = STATUS_SUCCESS;
         } else { // otherwise, store as file data
-            Status = truncate_file(fcb, 0, Irp, rollback);
-            if (!NT_SUCCESS(Status)) {
-                ERR("truncate_file returned %08lx\n", Status);
-                return Status;
-            }
+            if (fcb->type != BTRFS_FT_REG_FILE && fcb->type != BTRFS_FT_SYMLINK)
+                return STATUS_INVALID_DEVICE_REQUEST;
 
-            offset.QuadPart = 0;
-
-            Status = write_file2(fcb->Vcb, Irp, offset, rdb, &buflen, false, true, true, false, false, rollback);
-            if (!NT_SUCCESS(Status)) {
-                ERR("write_file2 returned %08lx\n", Status);
+            Status = replace_data(fcb, Irp, rdb, buflen, rollback);
+            if (!NT_SUCCESS(Status))
                 return Status;
-            }
+
+            if (fcb->type == BTRFS_FT_SYMLINK)
+                symlink_to_file(fcb, fileref, ccb);
         }
 
         KeQuerySystemTime(&time);

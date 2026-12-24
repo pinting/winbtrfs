@@ -94,6 +94,8 @@ UNICODE_STRING log_device, log_file, registry_path;
 tPsUpdateDiskCounters fPsUpdateDiskCounters;
 tCcCopyReadEx fCcCopyReadEx;
 tCcCopyWriteEx fCcCopyWriteEx;
+tCcGetFileObjectFromSectionPtrsRef fCcGetFileObjectFromSectionPtrsRef;
+tObDereferenceObjectDeferDelete fObDereferenceObjectDeferDelete;
 tCcSetAdditionalCacheAttributesEx fCcSetAdditionalCacheAttributesEx;
 tFsRtlUpdateDiskCounters fFsRtlUpdateDiskCounters;
 tIoUnregisterPlugPlayNotificationEx fIoUnregisterPlugPlayNotificationEx;
@@ -7147,6 +7149,12 @@ NTSTATUS __stdcall DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_S
 
     if (ver.dwMajorVersion > 6 || (ver.dwMajorVersion == 6 && ver.dwMinorVersion >= 1)) { // Windows 7 or above
         UNICODE_STRING name;
+
+        RtlInitUnicodeString(&name, L"CcGetFileObjectFromSectionPtrsRef");
+        fCcGetFileObjectFromSectionPtrsRef = (tCcGetFileObjectFromSectionPtrsRef)MmGetSystemRoutineAddress(&name);
+
+        RtlInitUnicodeString(&name, L"ObDereferenceObjectDeferDelete");
+        fObDereferenceObjectDeferDelete = (tObDereferenceObjectDeferDelete)MmGetSystemRoutineAddress(&name);
 
         RtlInitUnicodeString(&name, L"IoUnregisterPlugPlayNotificationEx");
         fIoUnregisterPlugPlayNotificationEx = (tIoUnregisterPlugPlayNotificationEx)MmGetSystemRoutineAddress(&name);
