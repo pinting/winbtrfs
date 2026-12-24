@@ -88,7 +88,11 @@ which holds the tests and the other drivers:
   aren't mounted. Volumes with an unknown read-only compatible feature are mounted read-only.
 * Files with fs-verity are read-only and aren't verified.
 * Defragmentation and Windows transactions (TxF) aren't supported.
-* RAID on removable media isn't supported. Volumes on Linux' software RAID or LVM aren't found.
+* RAID on USB disks and other removable ones works if the partitions have a Linux type. With a Windows
+  type such as basic data the volume isn't mounted.
+* Volumes on LVM aren't found. Linux' software RAID (md) isn't supported. If its metadata is at the end
+  of the disk (versions 0.90 and 1.0), each half of a mirror looks like a volume of its own. Don't use
+  it in Windows because writing to one half makes the two differ.
 * Windows uses the ACLs and doesn't enforce Linux' permissions.
 * File names have to be UTF-8 (Linux' default).
 * It is only tested on Windows 11 (x64). The original also supports older versions of Windows, 32-bit
