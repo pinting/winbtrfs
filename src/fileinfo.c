@@ -3402,6 +3402,21 @@ NTSTATUS stream_set_end_of_file_information(device_extension* Vcb, uint16_t end,
     return STATUS_SUCCESS;
 }
 
+// A file can't be cut short while it's mapped. Virus scanners map a file for an instant, when someone has written to it:
+// that's no reason to refuse it. Returns true, after a short wait, if it's to be tried again. (Not for paging requests:
+// those come with the locks of others held.)
+static bool still_mapped(NTSTATUS Status, PIRP Irp, unsigned int tries) {
+    LARGE_INTEGER delay;
+
+    if (Status != STATUS_USER_MAPPED_FILE || Irp->Flags & IRP_PAGING_IO || tries >= 10)
+        return false;
+
+    delay.QuadPart = -100000; // 10 ms
+    KeDelayExecutionThread(KernelMode, false, &delay);
+
+    return true;
+}
+
 static NTSTATUS set_end_of_file_information(device_extension* Vcb, PIRP Irp, PFILE_OBJECT FileObject, bool advance_only) {
     FILE_END_OF_FILE_INFORMATION* feofi = Irp->AssociatedIrp.SystemBuffer;
     fcb* fcb = FileObject->FsContext;
@@ -4398,6 +4413,9 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
 
             Status = set_allocation_information(Vcb, Irp, IrpSp->FileObject);
 
+            for (unsigned int i = 0; still_mapped(Status, Irp, i); i++)
+                Status = set_allocation_information(Vcb, Irp, IrpSp->FileObject);
+
             if (Status == STATUS_DISK_FULL && !fcb->ads && commit_to_make_room(Vcb, fcb, Irp))
                 Status = set_allocation_information(Vcb, Irp, IrpSp->FileObject);
             break;
@@ -4444,6 +4462,9 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
             }
 
             Status = set_end_of_file_information(Vcb, Irp, IrpSp->FileObject, IrpSp->Parameters.SetFile.AdvanceOnly);
+
+            for (unsigned int i = 0; still_mapped(Status, Irp, i); i++)
+                Status = set_end_of_file_information(Vcb, Irp, IrpSp->FileObject, IrpSp->Parameters.SetFile.AdvanceOnly);
 
             if (Status == STATUS_DISK_FULL && !fcb->ads && commit_to_make_room(Vcb, fcb, Irp))
                 Status = set_end_of_file_information(Vcb, Irp, IrpSp->FileObject, IrpSp->Parameters.SetFile.AdvanceOnly);
