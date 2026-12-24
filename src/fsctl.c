@@ -1384,6 +1384,8 @@ static NTSTATUS set_inode_info(PFILE_OBJECT FileObject, void* data, ULONG length
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
     if (bsii->flags_changed) {
+        uint64_t nodatasum = fcb->inode_item.flags & BTRFS_INODE_NODATASUM;
+
         if (fcb->type != BTRFS_FT_DIR && fcb->inode_item.size > 0 &&
             (bsii->flags & BTRFS_INODE_NODATACOW) != (fcb->inode_item.flags & BTRFS_INODE_NODATACOW)) {
             WARN("trying to change nocow flag on non-empty file\n");
@@ -1395,7 +1397,9 @@ static NTSTATUS set_inode_info(PFILE_OBJECT FileObject, void* data, ULONG length
          * (fs-verity) goes with items that the file has or hasn't: Explorer's copy sends the flags of the source. */
         fcb->inode_item.flags = (fcb->inode_item.flags & ~(uint64_t)BTRFS_INODE_SETTABLE) | (bsii->flags & BTRFS_INODE_SETTABLE);
 
-        if (fcb->inode_item.flags & BTRFS_INODE_NODATACOW)
+        if (fcb->type != BTRFS_FT_DIR && fcb->inode_item.size > 0) // it has to say whether the data there has checksums
+            fcb->inode_item.flags = (fcb->inode_item.flags & ~(uint64_t)BTRFS_INODE_NODATASUM) | nodatasum;
+        else if (fcb->inode_item.flags & BTRFS_INODE_NODATACOW)
             fcb->inode_item.flags |= BTRFS_INODE_NODATASUM;
         else
             fcb->inode_item.flags &= ~(uint64_t)BTRFS_INODE_NODATASUM;
