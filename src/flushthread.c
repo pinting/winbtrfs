@@ -1709,7 +1709,7 @@ static NTSTATUS update_root_root(device_extension* Vcb, bool no_cache, PIRP Irp)
 
 /* Whether what wtc has written to c can be read back: STATUS_SUCCESS, or the error of a write that no other copy or
  * parity makes up for. wtc->stripes has one entry for each stripe of the chunk, in order (see write_data). */
-static NTSTATUS check_tree_write(device_extension* Vcb, chunk* c, write_data_context* wtc) {
+NTSTATUS check_write(device_extension* Vcb, chunk* c, write_data_context* wtc) {
     NTSTATUS Status = STATUS_SUCCESS, group_status = STATUS_SUCCESS;
     uint16_t copies, i = 0, failed = 0, allowed = 0;
     bool group_ok = false;
@@ -1905,7 +1905,7 @@ NTSTATUS do_tree_writes(device_extension* Vcb, LIST_ENTRY* tree_writes, bool no_
 
         tw = CONTAINING_RECORD(le, tree_write, list_entry);
 
-        Status2 = check_tree_write(Vcb, tw->c, &wtc[i]);
+        Status2 = check_write(Vcb, tw->c, &wtc[i]);
         if (!NT_SUCCESS(Status2)) {
             ERR("writing trees at %I64x (%x bytes) returned %08lx\n", tw->address, tw->length, Status2);
             Status = Status2;
