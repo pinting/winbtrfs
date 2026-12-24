@@ -90,6 +90,8 @@ image after the test.
 | `4e40dd4c` | A balance went on writing after its volume had been dismounted while a file was open: over what the next mount, or a format, had written since. | Only the closing of the last file stopped it. | Code review, B18 |
 | `759445cc` | If a block of a tree couldn't be read when a file was opened, the file had zeros in place of all that came after it, and no error; a folder lacked names. What was in use could also be taken for free or trimmed, a balance could lose checksums, a send end early, and a new file get the number of another. | The error was taken for the end of the tree. | B16, B22 |
 | `fac1a67d` | A commit or a balance could go wrong if an extent's references couldn't be read. | They were taken for none. | Code review, B22 |
+| `00cd2139` | What programs on Linux had saved with `fsync` just before a crash or a power cut was lost once the volume had been used on Windows. | It is in the log tree until Linux replays it, which this driver can't; the first commit dropped it. Such a volume is mounted read-only now. | B23 |
+
 
 ## Crashes and hangs
 
@@ -237,3 +239,6 @@ image after the test.
 | `37528088` | Formatting a volume in use failed at times. | Every dismount brought back the programs that look at a new volume, and the lock was tried only once after each. | B2 |
 | `4cc4ecbb` | A folder couldn't be listed at all if what's known of one of its files couldn't be read. | The listing ended with the error. Now the file is listed, and opening it gives the error. | B22 |
 | `9c1a82d2` | Under Driver Verifier, Windows stopped (C4, 0xB1) when a virtual disk on the volume was written to. | The pages of a kernel driver's nonpaged memory were locked for the write, which isn't allowed. | F29 under Driver Verifier |
+| `20e18dc0` | A folder couldn't be renamed over an empty one with POSIX semantics, as git and WSL's programs do; NTFS allows it. | Folders were never replaced. The errors for what isn't replaced are NTFS' now, too. | F42, WinBtrfs' own tests |
+| `2c5c2433` | Reading a file again was as slow as reading it for the first time: about a fifth of NTFS' speed. | Each last close dropped the file's cache. It is only written out now, and Windows drops it when it needs the memory. | P2 |
+| `e834ddb9` | One failed allocation of memory in a commit made the volume read-only until the next mount. | Nothing was tried again. A commit now waits for up to half a second for each. | F17, F24 (Driver Verifier's low resources simulation) |
