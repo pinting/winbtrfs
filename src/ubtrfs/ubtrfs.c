@@ -1299,26 +1299,35 @@ static NTSTATUS open_volume(PUNICODE_STRING name, HANDLE* h) {
                       FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_ALERT);
 }
 
-static NTSTATUS try_lock(HANDLE h) {
+static NTSTATUS try_lock(HANDLE h, unsigned int tries, DWORD wait) {
+    NTSTATUS Status = STATUS_UNSUCCESSFUL;
     IO_STATUS_BLOCK iosb;
 
-    return NtFsControlFile(h, NULL, NULL, NULL, &iosb, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0);
+    for (unsigned int i = 0; i < tries; i++) {
+        if (i != 0)
+            Sleep(wait);
+
+        Status = NtFsControlFile(h, NULL, NULL, NULL, &iosb, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0);
+        if (NT_SUCCESS(Status))
+            break;
+    }
+
+    return Status;
 }
 
 /* As long as programs have files open on the volume, it can't be locked, and without the lock it can't be written to.
  * Many of them, such as virus scanners, are done in a moment; from the others it's taken away, as its contents are to go
- * anyway. It's mounted anew then, and has to be opened anew. If this fails, *h is NULL or not locked. */
+ * anyway. It's mounted anew then, and has to be opened anew. If this fails, *h is NULL or not locked.
+ *
+ * Many programs also have a look at a volume that has just been mounted. They have to be given the time for it: to
+ * dismount it again at once would only bring them back. */
 static NTSTATUS lock_volume(PUNICODE_STRING name, HANDLE* h) {
-    NTSTATUS Status = STATUS_UNSUCCESSFUL;
+    NTSTATUS Status;
     IO_STATUS_BLOCK iosb;
 
-    for (unsigned int i = 0; i < 20; i++) {
-        Status = try_lock(*h);
-        if (NT_SUCCESS(Status))
-            return Status;
-
-        Sleep(100);
-    }
+    Status = try_lock(*h, 20, 100);
+    if (NT_SUCCESS(Status))
+        return Status;
 
     for (unsigned int i = 0; i < 20; i++) {
         NtFsControlFile(*h, NULL, NULL, NULL, &iosb, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0);
@@ -1330,11 +1339,9 @@ static NTSTATUS lock_volume(PUNICODE_STRING name, HANDLE* h) {
             return Status;
         }
 
-        Status = try_lock(*h);
+        Status = try_lock(*h, 20, 50);
         if (NT_SUCCESS(Status))
             return Status;
-
-        Sleep(100);
     }
 
     return Status;
