@@ -1620,17 +1620,6 @@ static NTSTATUS get_usage(device_extension* Vcb, void* data, ULONG length, PIRP 
             bue->used = 0;
             bue->num_devices = 0;
 
-            if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID0)
-                factor = c->chunk_item->num_stripes;
-            else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID10)
-                factor = c->chunk_item->num_stripes / c->chunk_item->sub_stripes;
-            else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5)
-                factor = c->chunk_item->num_stripes - 1;
-            else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6)
-                factor = c->chunk_item->num_stripes - 2;
-            else
-                factor = 1;
-
             le2 = le;
             while (le2 != &Vcb->chunks) {
                 chunk* c2 = CONTAINING_RECORD(le2, chunk, list_entry);
@@ -1641,6 +1630,18 @@ static NTSTATUS get_usage(device_extension* Vcb, void* data, ULONG length, PIRP 
 
                     bue->size += c2->chunk_item->length;
                     bue->used += c2->used;
+
+                    // chunks of one type can have different numbers of stripes, if a disk was added in between
+                    if (c2->chunk_item->type & BTRFS_BLOCK_GROUP_RAID0)
+                        factor = c2->chunk_item->num_stripes;
+                    else if (c2->chunk_item->type & BTRFS_BLOCK_GROUP_RAID10)
+                        factor = c2->chunk_item->num_stripes / c2->chunk_item->sub_stripes;
+                    else if (c2->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5)
+                        factor = c2->chunk_item->num_stripes - 1;
+                    else if (c2->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6)
+                        factor = c2->chunk_item->num_stripes - 2;
+                    else
+                        factor = 1;
 
                     stripesize = c2->chunk_item->length / factor;
 
