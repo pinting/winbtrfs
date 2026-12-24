@@ -11,13 +11,12 @@
 > Everything is provided as is with no warranty of any kind!
 > It may corrupt your file system! Use at your own risk!
 
-A fork of [WinBtrfs](https://github.com/maharmstone/btrfs).
+A fork of [WinBtrfs](https://github.com/maharmstone/btrfs). Reads and writes Btrfs file systems on
+Windows 11 (x64). Subvolumes, snapshots, compression and RAID work as well. It is only tested on
+Windows 11 (x64). The original also supports older versions of Windows, 32-bit x86 and ARM. The fork
+has not been tried on them.
 
-WinBtrfsFork reads and writes Linux Btrfs file systems on Windows 11 (x64). Plug in a disk with a
-Btrfs partition and it gets a drive letter like any other volume. Subvolumes, snapshots, compression
-and RAID work as well.
-
-Please don't report problems with this fork to Mark Harmstone. They may well be the fork's own.
+Please do not report problems with this fork to Mark Harmstone, they may well be the fork's own!
 
 ## Credits
 
@@ -95,8 +94,6 @@ which holds the tests and the other drivers:
   it in Windows because writing to one half makes the two differ.
 * Windows uses the ACLs and doesn't enforce Linux' permissions.
 * File names have to be UTF-8 (Linux' default).
-* It is only tested on Windows 11 (x64). The original also supports older versions of Windows, 32-bit
-  x86 and ARM. The fork hasn't been tried on them.
 * Replacing or uninstalling `btrfs.sys` takes a restart because Windows doesn't unload file system
   drivers.
 
