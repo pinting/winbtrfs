@@ -182,6 +182,7 @@ image after the test.
 | `7b8e66ae` | A program could make the driver read past the end of its list of extended attributes, by changing the list during the request. The names in the list were also changed to upper case. | drv_set_ea checked the caller's memory, then read it again. It works on a copy now. | Code review, F37 |
 | `10d0f84a` | An array couldn't be opened ("access denied") until all of its disks were unplugged, if one of them had gone and come back at once. Windows does that to a disk that it sees for the first time after a restart. | The VPB is marked as locked before a disk is removed. uninit left the mark there, and Windows opens nothing whose VPB is locked. | B16, B27 |
 | `fbee01a1` | A subvolume could be made in a folder that had just been deleted. | create_subvol looked before it had tree_lock, and not again. | Code review |
+| `2727ad88` | A folder moved into itself (`move x x\y`) hung every program that used the volume, with a processor busy until a reset. | It became its own parent, and building its name never ended. Nothing checked where the new parent is. | F37, F44 |
 
 ## Wrong results
 
