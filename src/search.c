@@ -322,7 +322,6 @@ bool removable_refused(_In_ PDEVICE_OBJECT devobj) {
 
     ret = devobj->Characteristics & FILE_REMOVABLE_MEDIA;
 
-
     RtlZeroMemory(&spq, sizeof(spq));
     spq.PropertyId = StorageDeviceProperty;
     spq.QueryType = PropertyStandardQuery;

@@ -287,7 +287,7 @@ typedef struct _fcb {
     uint64_t grown_from; // from here on, SetEndOfFile made the file longer, see alloc_grown_part (UINT64_MAX: nowhere)
     struct {
         uint64_t length, start, end;
-    } unwritten; // cached data on a disk for quick removal, see limit_unwritten (protected by Header.FastMutex)
+    } unwritten; // cached data on a disk for quick removal, see write_promptly (protected by Header.FastMutex)
     bool mapped_for_writing; // a program has mapped it, at some time (the cache manager's own mapping doesn't count)
     ULONG atts;
     SHARE_ACCESS share_access;
@@ -854,7 +854,7 @@ typedef struct _device_extension {
     HANDLE flush_thread_handle;
     KTIMER flush_thread_timer;
     bool quick_removal; // Windows' policy for a device: it may be pulled out at any time
-    LONG commit_soon;
+    volatile LONG commit_soon; // COMMIT_IN_A_..., or 0
     LONG num_fcbs;
     LONG mapped_orphans; // there may be fcbs with mapped_orphan set
     KEVENT flush_thread_finished;
@@ -1424,7 +1424,7 @@ NTSTATUS write_file(device_extension* Vcb, PIRP Irp, bool wait, bool deferred_wr
 NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void* buf, ULONG* length, bool paging_io, bool no_cache,
                      bool wait, bool deferred_write, bool write_irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,2,4,5,11)));
 void note_write_time(fcb* fcb, ccb* ccb) __attribute__((nonnull(1)));
-void limit_unwritten(PFILE_OBJECT FileObject, uint64_t start, uint64_t end) __attribute__((nonnull(1)));
+NTSTATUS write_promptly(PFILE_OBJECT FileObject, uint64_t start, uint64_t end) __attribute__((nonnull(1)));
 NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,4)));
 NTSTATUS reserve_data_space(fcb* fcb, uint64_t start, uint64_t end, bool may_recalc) __attribute__((nonnull(1)));
 bool commit_to_make_room(device_extension* Vcb, fcb* fcb, PIRP Irp) __attribute__((nonnull(1,2)));
@@ -1569,13 +1569,16 @@ bool fcb_is_inline(fcb* fcb);
 void stop_balance_and_scrub(device_extension* Vcb);
 NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp);
 NTSTATUS flush_fcb_caches(device_extension* Vcb);
+void write_unwritten(device_extension* Vcb);
 void purge_fcb_caches(device_extension* Vcb);
 void volume_lost(device_extension* Vcb);
 
 // in flushthread.c
 
 _Function_class_(KSTART_ROUTINE)
-void commit_soon(device_extension* Vcb);
+#define COMMIT_IN_A_SECOND 1
+#define COMMIT_IN_A_MOMENT 2
+void commit_soon(device_extension* Vcb, bool closed);
 bool keep_while_mapped(fcb* fcb);
 #define MAX_CACHED_ORPHANS 16 // at a time
 #define MAX_FCBS_FOR_CACHE 50000 // see worth_keeping

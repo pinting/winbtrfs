@@ -2914,7 +2914,7 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
             commit_for_flush(fcb->Vcb, false, Irp);
 
         if (fcb->Vcb->quick_removal && fcb->Vcb->need_write && !fcb->Vcb->readonly && !fcb->Vcb->removing)
-            commit_soon(fcb->Vcb);
+            commit_soon(fcb->Vcb, true);
 
         FileObject->Flags |= FO_CLEANUP_COMPLETE;
     }

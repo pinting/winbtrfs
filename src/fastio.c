@@ -472,8 +472,14 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
     ExReleaseResourceLite(fcb->Header.Resource);
     ExReleaseResourceLite(&fcb->Vcb->tree_lock);
 
-    if (ret && !IoGetTopLevelIrp())
-        limit_unwritten(FileObject, start, start + Length);
+    if (ret && fcb->Vcb->quick_removal && !IoGetTopLevelIrp()) {
+        NTSTATUS Status = write_promptly(FileObject, start, start + Length);
+
+        if (!NT_SUCCESS(Status)) {
+            IoStatus->Status = Status;
+            IoStatus->Information = 0;
+        }
+    }
 
     FsRtlExitFileSystem();
 

@@ -5381,56 +5381,64 @@ void note_write_time(fcb* fcb, ccb* ccb) {
     fcb->inode_item_changed = true;
 }
 
-#define MAX_UNWRITTEN 0x1000000 // 16 MB
+#define WRITE_AT_ONCE 0x100000 // 1 MB
 
-// Called after a cached write, without locks. The cache manager limits the unwritten data of all files together. While a
-// big file is copied to a slow disk, the limit is reached all the time, and whoever else writes to the volume waits until
-// the copy has ended: on a USB stick, creating a small file took over a minute. NTFS avoids that on disks with the "quick
-// removal" policy, as USB sticks have by default, by caching next to nothing. Here, the one who writes a file there waits
-// each time for the last 16 MB of it to be written out. (The rest is written when the file is closed.)
-void limit_unwritten(PFILE_OBJECT FileObject, uint64_t start, uint64_t end) {
+/* Called after a write to a disk with the "quick removal" policy, without locks. Such a disk may be pulled out without
+ * notice, so nothing waits in the cache for long there. Whoever writes much waits for it to be on the disk, megabyte by
+ * megabyte, and hears of it if that fails; in smaller pieces each would become an extent of its own. What is less than
+ * that is written by the flush thread, which also commits, within a second (see commit_soon and write_unwritten).
+ *
+ * That costs speed, which is what the policy asks for: other disks, and those set to "better performance", are written
+ * to by the cache manager as it sees fit. */
+NTSTATUS write_promptly(PFILE_OBJECT FileObject, uint64_t start, uint64_t end) {
     fcb* fcb = FileObject->FsContext;
+    NTSTATUS Status = STATUS_SUCCESS;
     IO_STATUS_BLOCK iosb;
     LARGE_INTEGER offset;
     ULONG length = 0;
+    bool now;
 
-    if (!fcb->Vcb->quick_removal || fcb->ads || fcb->deleted || start >= end || FileObject->Flags & FO_WRITE_THROUGH)
-        return;
+    if (fcb->Vcb->readonly || fcb->Vcb->removing || fcb->deleted || start >= end)
+        return STATUS_SUCCESS;
 
-    ExAcquireFastMutex(fcb->Header.FastMutex);
+    if (!fcb->ads && !(FileObject->Flags & FO_WRITE_THROUGH)) {
+        ExAcquireFastMutex(fcb->Header.FastMutex);
 
-    if (fcb->unwritten.length == 0) {
-        fcb->unwritten.start = start;
-        fcb->unwritten.end = end;
-    } else {
-        fcb->unwritten.start = min(fcb->unwritten.start, start);
-        fcb->unwritten.end = max(fcb->unwritten.end, end);
-    }
+        if (fcb->unwritten.length == 0) {
+            fcb->unwritten.start = start;
+            fcb->unwritten.end = end;
+        } else {
+            fcb->unwritten.start = min(fcb->unwritten.start, start);
+            fcb->unwritten.end = max(fcb->unwritten.end, end);
+        }
 
-    fcb->unwritten.length += end - start;
+        fcb->unwritten.length += end - start;
+        now = fcb->unwritten.length >= WRITE_AT_ONCE;
 
-    if (fcb->unwritten.length < MAX_UNWRITTEN) {
+        if (now) {
+            offset.QuadPart = fcb->unwritten.start;
+
+            if (fcb->unwritten.end - fcb->unwritten.start <= 0x7fffffff)
+                length = (ULONG)(fcb->unwritten.end - fcb->unwritten.start);
+
+            fcb->unwritten.length = 0;
+        }
+
         ExReleaseFastMutex(fcb->Header.FastMutex);
-        return;
+
+        if (now && FileObject->SectionObjectPointer->DataSectionObject) {
+            CcFlushCache(FileObject->SectionObjectPointer, length != 0 ? &offset : NULL, length, &iosb);
+
+            Status = iosb.Status;
+
+            if (!NT_SUCCESS(Status))
+                WARN("CcFlushCache returned %08lx\n", Status);
+        }
     }
 
-    offset.QuadPart = fcb->unwritten.start;
+    commit_soon(fcb->Vcb, false);
 
-    if (fcb->unwritten.end - fcb->unwritten.start <= 0x7fffffff)
-        length = (ULONG)(fcb->unwritten.end - fcb->unwritten.start);
-
-    fcb->unwritten.length = 0;
-
-    ExReleaseFastMutex(fcb->Header.FastMutex);
-
-    if (!FileObject->SectionObjectPointer->DataSectionObject)
-        return;
-
-    CcFlushCache(FileObject->SectionObjectPointer, length != 0 ? &offset : NULL, length, &iosb);
-
-    // the data is still in the cache, and whoever flushes or closes the file will hear of it
-    if (!NT_SUCCESS(iosb.Status))
-        WARN("CcFlushCache returned %08lx\n", iosb.Status);
+    return Status;
 }
 
 // Whether a paging write's data came through the cache only: then space was reserved for all of it (see
@@ -6046,8 +6054,13 @@ end:
     if (paging_lock)
         ExReleaseResourceLite(fcb->Header.PagingIoResource);
 
-    if (NT_SUCCESS(Status) && !no_cache && !paging_io && write_irp && IoGetTopLevelIrp() == Irp)
-        limit_unwritten(FileObject, offset.QuadPart, offset.QuadPart + *length);
+    // (STATUS_PENDING: nothing has been written yet, the request will be run again)
+    if (Vcb->quick_removal && NT_SUCCESS(Status) && Status != STATUS_PENDING && !paging_io && write_irp && IoGetTopLevelIrp() == Irp) {
+        if (no_cache)
+            commit_soon(Vcb, false);
+        else
+            Status = write_promptly(FileObject, offset.QuadPart, offset.QuadPart + *length);
+    }
 
     return Status;
 }

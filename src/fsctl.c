@@ -2407,6 +2407,70 @@ NTSTATUS flush_fcb_caches(device_extension* Vcb) {
     return Status;
 }
 
+/* On a disk for quick removal: writes out what programs have written to their files since the last time (see
+ * write_promptly). Called by the flush thread, before it commits. */
+void write_unwritten(device_extension* Vcb) {
+    LIST_ENTRY* le;
+    ULONG count, num;
+    struct _fcb** fcbs;
+
+    do {
+        count = num = 0;
+        fcbs = NULL;
+
+        ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+        acquire_fcb_lock_shared(Vcb);
+
+        for (le = Vcb->all_fcbs.Flink; le != &Vcb->all_fcbs; le = le->Flink) {
+            if (CONTAINING_RECORD(le, struct _fcb, list_entry_all)->unwritten.length != 0)
+                count++;
+        }
+
+        if (count > 0) {
+            count = min(count, 1024);
+            fcbs = ExAllocatePoolWithTag(NonPagedPool, count * sizeof(struct _fcb*), ALLOC_TAG);
+
+            if (!fcbs)
+                ERR("out of memory\n"); // (the next time)
+        }
+
+        if (fcbs) {
+            for (le = Vcb->all_fcbs.Flink; le != &Vcb->all_fcbs && num < count; le = le->Flink) {
+                struct _fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_all);
+
+                if (fcb->unwritten.length != 0) {
+                    InterlockedIncrement(&fcb->refcount);
+                    fcbs[num] = fcb;
+                    num++;
+                }
+            }
+        }
+
+        release_fcb_lock(Vcb);
+        ExReleaseResourceLite(&Vcb->tree_lock);
+
+        for (ULONG i = 0; i < num; i++) {
+            IO_STATUS_BLOCK iosb = { .Status = STATUS_SUCCESS };
+
+            ExAcquireFastMutex(fcbs[i]->Header.FastMutex);
+            fcbs[i]->unwritten.length = 0;
+            ExReleaseFastMutex(fcbs[i]->Header.FastMutex);
+
+            if (!fcbs[i]->deleted && fcbs[i]->nonpaged->segment_object.DataSectionObject)
+                CcFlushCache(&fcbs[i]->nonpaged->segment_object, NULL, 0, &iosb);
+
+            // it's still in the cache then, and whoever flushes the file will hear of it
+            if (!NT_SUCCESS(iosb.Status))
+                WARN("inode %I64x: CcFlushCache returned %08lx\n", fcbs[i]->inode, iosb.Status);
+
+            free_fcb(fcbs[i]);
+        }
+
+        if (fcbs)
+            ExFreePool(fcbs);
+    } while (num == 1024);
+}
+
 // Lets go of the files of a volume that's going away. After the last handle to a file is closed, the
 // memory manager keeps its data section - and the file object the cache was set up with - for as long
 // as it likes, and with that the volume, its device and the device it was mounted on (a WinLUKS

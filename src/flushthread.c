@@ -8557,17 +8557,25 @@ static void do_flush(device_extension* Vcb) {
 
 _Function_class_(KSTART_ROUTINE)
 #define COMMIT_SOON_TIME -1000000 // 100 ms
+#define COMMIT_OPEN_TIME -10000000 // 1 second
 
-/* A disk with Windows' "quick removal" policy, as USB disks have by default, may be pulled out once nothing on it
- * is in use: what was changed is committed in a moment, not when flush_interval is up. Files copied one after
- * another share a commit. (Called with a file object open, so that the volume isn't torn down meanwhile.) */
-void commit_soon(device_extension* Vcb) {
+/* A disk with Windows' "quick removal" policy, as USB disks have by default, may be pulled out at any time, without
+ * "Safely remove": what was changed is committed in a moment, not when flush_interval is up. That is 100 ms after a
+ * handle was closed, when people think that a program has finished - files copied one after another share a commit -
+ * and a second after a change through a handle that stays open, of which there can be many in a row. Other disks never
+ * get here. (Called with a file object open, so that the volume isn't torn down meanwhile.) */
+void commit_soon(device_extension* Vcb, bool closed) {
+    LONG when = closed ? COMMIT_IN_A_MOMENT : COMMIT_IN_A_SECOND, old;
     LARGE_INTEGER time;
 
-    if (InterlockedExchange(&Vcb->commit_soon, 1))
-        return;
+    do {
+        old = Vcb->commit_soon;
 
-    time.QuadPart = COMMIT_SOON_TIME;
+        if (old >= when)
+            return;
+    } while (InterlockedCompareExchange(&Vcb->commit_soon, when, old) != old);
+
+    time.QuadPart = closed ? COMMIT_SOON_TIME : COMMIT_OPEN_TIME;
     KeSetTimer(&Vcb->flush_thread_timer, time, NULL);
 }
 
@@ -8592,6 +8600,9 @@ void __stdcall flush_thread(void* context) {
 
         InterlockedExchange(&Vcb->commit_soon, 0);
 
+        if (Vcb->quick_removal && !Vcb->locked && !Vcb->readonly)
+            write_unwritten(Vcb);
+
         if (!Vcb->locked)
             do_flush(Vcb);
 
@@ -8601,7 +8612,7 @@ void __stdcall flush_thread(void* context) {
         if (Vcb->commit_soon || Vcb->removing) {
             LARGE_INTEGER soon;
 
-            soon.QuadPart = COMMIT_SOON_TIME;
+            soon.QuadPart = Vcb->commit_soon == COMMIT_IN_A_SECOND && !Vcb->removing ? COMMIT_OPEN_TIME : COMMIT_SOON_TIME;
             KeSetTimer(&Vcb->flush_thread_timer, soon, NULL);
         }
     }
