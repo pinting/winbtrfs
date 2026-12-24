@@ -2412,7 +2412,7 @@ NTSTATUS flush_fcb_caches(device_extension* Vcb) {
 // as it likes, and with that the volume, its device and the device it was mounted on (a WinLUKS
 // volume could never be closed). So purge every file's cache and close its sections, as file systems
 // do when they're dismounted; a file mapped by somebody stays. The volume has to be marked removing,
-// and the caller has to hold a count on Vcb->open_files, so that a close here can't free it.
+// or locked, and the caller has to hold a count on Vcb->open_files, so that a close here can't free it.
 void purge_fcb_caches(device_extension* Vcb) {
     LIST_ENTRY* le;
     ULONG count = 0, i;
@@ -2549,6 +2549,8 @@ end:
 
     if (!NT_SUCCESS(Status))
         FsRtlNotifyVolumeEvent(IrpSp->FileObject, FSRTL_VOLUME_LOCK_FAILED);
+    else
+        purge_fcb_caches(Vcb); // whoever locks a volume may write to it: nothing cached may be older than that
 
     return Status;
 }

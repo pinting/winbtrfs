@@ -127,6 +127,7 @@ fcb* create_fcb(device_extension* Vcb, POOL_TYPE pool_type) {
     WARN("allocating fcb %p\n", fcb);
 #endif
     RtlZeroMemory(fcb, sizeof(struct _fcb));
+    fcb->Vcb = Vcb;
     fcb->pool_type = pool_type;
     InitializeListHead(&fcb->reserved);
     fcb->grown_from = UINT64_MAX;
@@ -146,6 +147,7 @@ fcb* create_fcb(device_extension* Vcb, POOL_TYPE pool_type) {
         return NULL;
     }
     RtlZeroMemory(fcb->nonpaged, sizeof(struct _fcb_nonpaged));
+    InterlockedIncrement(&Vcb->num_fcbs);
 
     ExInitializeResourceLite(&fcb->nonpaged->paging_resource);
     fcb->Header.PagingIoResource = &fcb->nonpaged->paging_resource;

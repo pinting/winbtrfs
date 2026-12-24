@@ -1824,6 +1824,7 @@ void free_fcb(_Inout_ fcb* fcb) {
 void reap_fcb(fcb* fcb) {
     uint8_t c = fcb->hash >> 24;
 
+    InterlockedDecrement(&fcb->Vcb->num_fcbs);
     release_data_space(fcb, 0, UINT64_MAX);
 
     if (fcb->subvol && fcb->subvol->fcbs_ptrs[c] == &fcb->list_entry) {
@@ -2506,6 +2507,10 @@ static NTSTATUS delete_fileref_fcb(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT
             ERR("CcSetFileSizes threw exception %08lx\n", Status);
             return Status;
         }
+    } else if (fileref->fcb->nonpaged->segment_object.DataSectionObject) { // nobody has it open: what's still cached goes
+        ExAcquireResourceExclusiveLite(fileref->fcb->Header.PagingIoResource, true);
+        CcPurgeCacheSection(&fileref->fcb->nonpaged->segment_object, NULL, 0, false);
+        ExReleaseResourceLite(fileref->fcb->Header.PagingIoResource);
     }
 
     fileref->fcb->deleted = true;
@@ -2692,6 +2697,13 @@ NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject
     return STATUS_SUCCESS;
 }
 
+/* Whether a file's cache is kept once nobody has it open. The cached file itself is Windows' to forget, but its fcb, its
+ * name and those of its folders stay with it, and lists of all that are searched and walked. So when there are very many
+ * already, as after a scan of a whole disk, only bigger files are: memory limits how many of those there can be. */
+static bool worth_keeping(fcb* fcb) {
+    return fcb->Vcb->num_fcbs < MAX_FCBS_FOR_CACHE || fcb->Header.FileSize.QuadPart >= SMALL_FILE_SIZE;
+}
+
 _Dispatch_type_(IRP_MJ_CLEANUP)
 _Function_class_(DRIVER_DISPATCH)
 static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
@@ -2743,7 +2755,7 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
         file_ref* fileref;
         bool locked = true;
         bool uninitialize_cache_map = false;
-        bool flush_and_purge_cache = false;
+        bool flush_cache = false;
         bool is_subvol;
 
         ccb = FileObject->FsContext2;
@@ -2849,7 +2861,7 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
 
                         clear_rollback(&rollback);
                     } else if (FileObject->Flags & FO_CACHE_SUPPORTED && FileObject->SectionObjectPointer->DataSectionObject)
-                        flush_and_purge_cache = true;
+                        flush_cache = true;
                 }
             }
         }
@@ -2860,11 +2872,10 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
         if (fcb->Vcb && fcb != fcb->Vcb->volume_fcb)
             uninitialize_cache_map = true;
 
-        // Nobody else has the file open, also by another name, and with its lock nobody can: whatever someone wrote
-        // between the flush and the purge would be lost. CcPurgeCacheSection also notes at its end that nothing is
-        // mapped. With a view that someone had got meanwhile, every later purge failed, and CcSetFileSizes, which
-        // tries until it works, never returned.
-        if (flush_and_purge_cache && fcb->share_access.OpenCount == 0) {
+        // Nobody else has the file open, also by another name, and with its lock nobody can: what has been written goes
+        // to the disk. What's cached stays, for whoever opens the file next, until Windows needs the memory (or the
+        // volume goes: see purge_fcb_caches). The file object that the cache was set up with is closed only then.
+        if (flush_cache && fcb->share_access.OpenCount == 0) {
             IO_STATUS_BLOCK iosb;
 
             CcFlushCache(FileObject->SectionObjectPointer, NULL, 0, &iosb);
@@ -2872,9 +2883,14 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
             if (!NT_SUCCESS(iosb.Status))
                 ERR("CcFlushCache returned %08lx\n", iosb.Status);
 
-            ExAcquireResourceExclusiveLite(fcb->Header.PagingIoResource, true);
-            CcPurgeCacheSection(FileObject->SectionObjectPointer, NULL, 0, false);
-            ExReleaseResourceLite(fcb->Header.PagingIoResource);
+            // Whatever someone wrote between the flush and the purge would be lost: so with the file locked, too.
+            // CcPurgeCacheSection also notes at its end that nothing is mapped. With a view that someone had got
+            // meanwhile, every later purge failed, and CcSetFileSizes, which tries until it works, never returned.
+            if (!NT_SUCCESS(iosb.Status) || !worth_keeping(fcb)) {
+                ExAcquireResourceExclusiveLite(fcb->Header.PagingIoResource, true);
+                CcPurgeCacheSection(FileObject->SectionObjectPointer, NULL, 0, false);
+                ExReleaseResourceLite(fcb->Header.PagingIoResource);
+            }
 
             TRACE("flushed cache on close (FileObject = %p, fcb = %p, AllocationSize = %I64x, FileSize = %I64x, ValidDataLength = %I64x)\n",
                   FileObject, fcb, fcb->Header.AllocationSize.QuadPart, fcb->Header.FileSize.QuadPart, fcb->Header.ValidDataLength.QuadPart);

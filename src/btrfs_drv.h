@@ -850,6 +850,7 @@ typedef struct _device_extension {
     KTIMER flush_thread_timer;
     bool quick_removal; // Windows' policy for a device: it may be pulled out at any time
     LONG commit_soon;
+    LONG num_fcbs;
     LONG mapped_orphans; // there may be fcbs with mapped_orphan set
     KEVENT flush_thread_finished;
     drv_calc_threads calcthreads;
@@ -1563,6 +1564,8 @@ _Function_class_(KSTART_ROUTINE)
 void commit_soon(device_extension* Vcb);
 bool keep_while_mapped(fcb* fcb);
 #define MAX_CACHED_ORPHANS 16 // at a time
+#define MAX_FCBS_FOR_CACHE 50000 // see worth_keeping
+#define SMALL_FILE_SIZE 0x100000
 unsigned int free_mapped_orphans(device_extension* Vcb, fcb** cached);
 void purge_mapped_orphans(fcb** cached, unsigned int num_cached);
 void __stdcall flush_thread(void* context);
