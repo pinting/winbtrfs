@@ -1647,9 +1647,9 @@ NTSTATUS space_list_add2(LIST_ENTRY* list, LIST_ENTRY* list_size, uint64_t addre
 
         // new entry overlaps end of old one
         if (address <= s2->address + s2->size && address + length > s2->address + s2->size) {
-            if (rollback) {
-                Status = add_rollback_space(rollback, true, list, list_size, address,
-                                            s2->address + s2->size - address, c);
+            if (rollback) { // what is new, not what they have in common
+                Status = add_rollback_space(rollback, true, list, list_size, s2->address + s2->size,
+                                            address + length - s2->address - s2->size, c);
                 if (!NT_SUCCESS(Status))
                     return Status;
             }
