@@ -5468,6 +5468,44 @@ static bool written_through_cache(fcb* fcb, uint64_t start, uint64_t end) {
     return ret;
 }
 
+typedef struct {
+    uint64_t size;
+    LARGE_INTEGER allocation_size, file_size, valid_data_length;
+} old_sizes;
+
+/* A write that was to make the file longer failed, and its extents have been rolled back: the file gets its old
+ * size back, or it would end in zeros or in part of the data. The file is still locked exclusively. */
+static void undo_growth(PFILE_OBJECT FileObject, const old_sizes* old) {
+    fcb* fcb = FileObject->FsContext;
+    CC_FILE_SIZES ccfs;
+
+    if (fcb->ads)
+        fcb->adsdata.Length = (USHORT)old->size;
+    else {
+        fcb->inode_item.size = old->size;
+        fcb->inode_item_changed = true;
+
+        // cached data beyond the end won't be written now
+        release_data_space(fcb, sector_align(old->size, fcb->Vcb->superblock.sectorsize), UINT64_MAX);
+    }
+
+    fcb->Header.AllocationSize = old->allocation_size;
+    fcb->Header.FileSize = old->file_size;
+    fcb->Header.ValidDataLength = old->valid_data_length;
+
+    mark_fcb_dirty(fcb);
+
+    ccfs.AllocationSize = fcb->Header.AllocationSize;
+    ccfs.FileSize = fcb->Header.FileSize;
+    ccfs.ValidDataLength = fcb->Header.ValidDataLength;
+
+    try {
+        CcSetFileSizes(FileObject, &ccfs);
+    } except (EXCEPTION_EXECUTE_HANDLER) {
+        ERR("CcSetFileSizes threw exception %08lx\n", GetExceptionCode());
+    }
+}
+
 __attribute__((nonnull(1,2,4,5,11)))
 NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void* buf, ULONG* length, bool paging_io, bool no_cache,
                      bool wait, bool deferred_write, bool write_irp, LIST_ENTRY* rollback) {
@@ -5488,6 +5526,8 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
     bool paging_lock = false, acquired_fcb_lock = false, acquired_tree_lock = false, pagefile, reserved = false;
     bool append = offset.LowPart == FILE_WRITE_TO_END_OF_FILE && offset.HighPart == -1;
     ULONG filter = 0, orig_length = *length;
+    old_sizes old;
+    bool grown = false;
 
     TRACE("(%p, %p, %I64x, %p, %lx, %u, %u)\n", Vcb, FileObject, offset.QuadPart, buf, *length, paging_io, no_cache);
 
@@ -5666,7 +5706,15 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
                 } else
                     acquired_tree_lock = true;
             }
+        }
 
+        old.size = fcb->ads ? fcb->adsdata.Length : fcb->inode_item.size;
+        old.allocation_size = fcb->Header.AllocationSize;
+        old.file_size = fcb->Header.FileSize;
+        old.valid_data_length = fcb->Header.ValidDataLength;
+        grown = true;
+
+        if (newlength > (uint64_t)fcb->Header.AllocationSize.QuadPart) {
             Status = extend_file(fcb, fileref, newlength, false, Irp, rollback);
             if (!NT_SUCCESS(Status)) {
                 ERR("extend_file returned %08lx\n", Status);
@@ -5741,7 +5789,7 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
             Status = GetExceptionCode();
         }
 
-        if (changed_length) {
+        if (changed_length && NT_SUCCESS(Status)) {
             queue_notification_fcb(fcb->ads ? fileref->parent : fileref, fcb->ads ? FILE_NOTIFY_CHANGE_STREAM_SIZE : FILE_NOTIFY_CHANGE_SIZE,
                                    fcb->ads ? FILE_ACTION_MODIFIED_STREAM : FILE_ACTION_MODIFIED, fcb->ads && fileref->dc ? &fileref->dc->name : NULL);
         }
@@ -6046,8 +6094,19 @@ end:
     }
 
     // While the file is still locked: a commit would free the extents that are to be brought back.
-    if (!NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status)) {
         do_rollback(Vcb, rollback);
+
+        if (grown) {
+            undo_growth(FileObject, &old);
+
+            // somebody else may append before the request is run again (see write_file): then it's a new place
+            if (append && write_irp) {
+                IrpSp->Parameters.Write.ByteOffset.LowPart = FILE_WRITE_TO_END_OF_FILE;
+                IrpSp->Parameters.Write.ByteOffset.HighPart = -1;
+            }
+        }
+    }
 
     if (acquired_fcb_lock)
         ExReleaseResourceLite(fcb->Header.Resource);
