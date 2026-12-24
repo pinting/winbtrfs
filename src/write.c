@@ -5893,7 +5893,8 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
             }
         } else {
             if (write_irp && Irp->MdlAddress && no_buf) {
-                bool locked = Irp->MdlAddress->MdlFlags & (MDL_PAGES_LOCKED | MDL_PARTIAL);
+                // nonpaged pool, which a kernel driver may write from (e.g. a virtual disk's), can't be locked
+                bool locked = Irp->MdlAddress->MdlFlags & (MDL_PAGES_LOCKED | MDL_PARTIAL | MDL_SOURCE_IS_NONPAGED_POOL);
 
                 if (!locked) {
                     Status = STATUS_SUCCESS;
