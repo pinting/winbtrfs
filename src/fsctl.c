@@ -1372,6 +1372,9 @@ static NTSTATUS set_inode_info(PFILE_OBJECT FileObject, void* data, ULONG length
     if (fcb->ads)
         fcb = ccb->fileref->parent->fcb;
 
+    if (fcb->Vcb->readonly)
+        return STATUS_MEDIA_WRITE_PROTECTED;
+
     if (is_subvol_readonly(fcb->subvol, Irp)) {
         WARN("trying to change inode on readonly subvolume\n");
         return STATUS_ACCESS_DENIED;
