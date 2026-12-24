@@ -662,7 +662,7 @@ static NTSTATUS create_snapshot(device_extension* Vcb, PFILE_OBJECT FileObject, 
     }
 
     subvol_fcb = subvol_obj->FsContext;
-    if (!subvol_fcb) {
+    if (!subvol_fcb || subvol_fcb == Vcb->volume_fcb) { // (the volume itself has no subvol)
         Status = STATUS_INVALID_PARAMETER;
         goto end;
     }
