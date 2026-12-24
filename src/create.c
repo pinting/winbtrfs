@@ -1727,6 +1727,18 @@ NTSTATUS open_fileref_child(_Requires_lock_held_(_Curr_->tree_lock) _Requires_ex
     return STATUS_SUCCESS;
 }
 
+// Whether a create asks for the reparse point itself: then a name with a stream means the stream of the link's own file.
+static bool opens_reparse_point(PIRP Irp) {
+    PIO_STACK_LOCATION IrpSp;
+
+    if (!Irp)
+        return false;
+
+    IrpSp = IoGetCurrentIrpStackLocation(Irp);
+
+    return IrpSp->MajorFunction == IRP_MJ_CREATE && IrpSp->Parameters.Create.Options & FILE_OPEN_REPARSE_POINT;
+}
+
 NTSTATUS open_fileref(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lock_held_(_Curr_->fcb_lock) _In_ device_extension* Vcb, _Out_ file_ref** pfr,
                       _In_ PUNICODE_STRING fnus, _In_opt_ file_ref* related, _In_ bool parent, _Out_opt_ USHORT* parsed, _Out_opt_ ULONG* fn_offset, _In_ POOL_TYPE pooltype,
                       _In_ bool case_sensitive, _In_opt_ PIRP Irp) {
@@ -1879,7 +1891,7 @@ NTSTATUS open_fileref(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusiv
             break;
         }
 
-        if (sf2->fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT) {
+        if (sf2->fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT && !(has_stream && le->Flink->Flink == &parts && opens_reparse_point(Irp))) {
             Status = STATUS_REPARSE;
 
             if (parsed) {
