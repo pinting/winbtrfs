@@ -6045,6 +6045,10 @@ end:
         TRACE("CurrentByteOffset now: %I64x\n", FileObject->CurrentByteOffset.QuadPart);
     }
 
+    // While the file is still locked: a commit would free the extents that are to be brought back.
+    if (!NT_SUCCESS(Status))
+        do_rollback(Vcb, rollback);
+
     if (acquired_fcb_lock)
         ExReleaseResourceLite(fcb->Header.Resource);
 
