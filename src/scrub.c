@@ -39,6 +39,14 @@ typedef struct _scrub_context {
     LONG stripes_left;
 } scrub_context;
 
+// A part of a stripe, with data that has no checksums, that couldn't be read
+typedef struct {
+    LIST_ENTRY list_entry;
+    uint16_t stripe;
+    uint64_t start; // in the stripe
+    uint32_t length;
+} unread_part;
+
 typedef struct {
     ANSI_STRING name;
     bool orig_subvol;
@@ -1433,7 +1441,9 @@ end:
     return Status;
 }
 
-static NTSTATUS scrub_extent(device_extension* Vcb, chunk* c, ULONG type, uint64_t offset, uint32_t size, void* csum) {
+// With unread given it's data without checksums, of which only what can't be read is known to be bad: that's added to the
+// list, for repair_unread.
+static NTSTATUS scrub_extent(device_extension* Vcb, chunk* c, ULONG type, uint64_t offset, uint32_t size, void* csum, LIST_ENTRY* unread) {
     ULONG i;
     scrub_context context;
     NTSTATUS Status;
@@ -1636,10 +1646,31 @@ static NTSTATUS scrub_extent(device_extension* Vcb, chunk* c, ULONG type, uint64
             if (is_disk_gone(Status))
                 goto end;
 
+            if (unread) {
+                unread_part* up = ExAllocatePoolWithTag(PagedPool, sizeof(unread_part), ALLOC_TAG);
+
+                if (!up) {
+                    ERR("out of memory\n");
+                    Status = STATUS_INSUFFICIENT_RESOURCES;
+                    goto end;
+                }
+
+                up->stripe = (uint16_t)i;
+                up->start = context.stripes[i].start;
+                up->length = context.stripes[i].length;
+                InsertTailList(unread, &up->list_entry);
+                continue;
+            }
+
             if (reread_sectors(Vcb, c->devices[i], c->chunk_item->stripe[i].offset + context.stripes[i].start, context.stripes[i].buf,
                                context.stripes[i].length, NULL) > 0)
                 context.stripes[i].read_error = true;
         }
+    }
+
+    if (unread) {
+        Status = STATUS_SUCCESS;
+        goto end;
     }
 
     if (type == BTRFS_BLOCK_GROUP_DUP) {
@@ -1686,46 +1717,138 @@ end:
     return Status;
 }
 
-static NTSTATUS scrub_data_extent(device_extension* Vcb, chunk* c, uint64_t offset, ULONG type, void* csum, RTL_BITMAP* bmp, ULONG bmplen) {
-    NTSTATUS Status;
-    ULONG runlength, index;
+static NTSTATUS scrub_data_extent(device_extension* Vcb, chunk* c, uint64_t offset, ULONG type, void* csum, RTL_BITMAP* bmp, ULONG bmplen,
+                                  LIST_ENTRY* unread) {
+    ULONG index = 0;
 
-    runlength = RtlFindFirstRunClear(bmp, &index);
+    while (index < bmplen) {
+        bool no_csum = RtlCheckBit(bmp, index);
+        ULONG run = 1;
+        NTSTATUS Status;
 
-    while (runlength != 0) {
-        if (index >= bmplen)
-            break;
-
-        if (index + runlength >= bmplen) {
-            runlength = bmplen - index;
-
-            if (runlength == 0)
-                break;
+        while (index + run < bmplen && run < SCRUB_UNIT >> Vcb->sector_shift && RtlCheckBit(bmp, index + run) == no_csum) {
+            run++;
         }
 
-        do {
-            ULONG rl;
+        Status = scrub_extent(Vcb, c, type, offset + ((uint64_t)index << Vcb->sector_shift), run << Vcb->sector_shift,
+                              no_csum ? NULL : (uint8_t*)csum + (index * Vcb->csum_size), no_csum ? unread : NULL);
+        if (!NT_SUCCESS(Status)) {
+            ERR("scrub_extent returned %08lx\n", Status);
+            return Status;
+        }
 
-            if (runlength << Vcb->sector_shift > SCRUB_UNIT)
-                rl = SCRUB_UNIT >> Vcb->sector_shift;
-            else
-                rl = runlength;
-
-            Status = scrub_extent(Vcb, c, type, offset + ((uint64_t)index << Vcb->sector_shift),
-                                  rl << Vcb->sector_shift, (uint8_t*)csum + (index * Vcb->csum_size));
-            if (!NT_SUCCESS(Status)) {
-                ERR("scrub_data_extent_dup returned %08lx\n", Status);
-                return Status;
-            }
-
-            runlength -= rl;
-            index += rl;
-        } while (runlength > 0);
-
-        runlength = RtlFindNextForwardRunClear(bmp, index, &index);
+        index += run;
     }
 
     return STATUS_SUCCESS;
+}
+
+// Whether an address is in a page file that's in use: Windows writes to those without any lock of ours.
+static bool is_in_page_file(device_extension* Vcb, uint64_t addr) {
+    bool found = false;
+
+    acquire_fcb_lock_shared(Vcb);
+
+    for (LIST_ENTRY* le = Vcb->all_fcbs.Flink; le != &Vcb->all_fcbs && !found; le = le->Flink) {
+        fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_all);
+
+        if (!(fcb->Header.Flags2 & FSRTL_FLAG2_IS_PAGING_FILE))
+            continue;
+
+        for (LIST_ENTRY* le2 = fcb->extents.Flink; le2 != &fcb->extents; le2 = le2->Flink) {
+            extent* ext = CONTAINING_RECORD(le2, extent, list_entry);
+
+            if (!ext->ignore && ext->extent_data.type != BTRFS_FILE_EXTENT_INLINE && addr >= ext->extent_data.disk_bytenr &&
+                addr < ext->extent_data.disk_bytenr + ext->extent_data.disk_num_bytes) {
+                found = true;
+                break;
+            }
+        }
+    }
+
+    release_fcb_lock(Vcb);
+
+    return found;
+}
+
+/* Writes what couldn't be read of data without checksums again, from another copy that can be read. Such data is written to in
+ * place: this is done with tree_lock held exclusively, so that nobody writes between our reading a copy and writing it. */
+static NTSTATUS repair_unread(device_extension* Vcb, chunk* c, ULONG type, LIST_ENTRY* unread) {
+    ULONG sectorsize = Vcb->superblock.sectorsize;
+    uint16_t copies = 1; // stripes next to each other with the same data
+    uint8_t* buf;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    if (type == BTRFS_BLOCK_GROUP_DUP)
+        copies = c->chunk_item->num_stripes;
+    else if (type == BTRFS_BLOCK_GROUP_RAID10)
+        copies = max(c->chunk_item->sub_stripes, 1);
+
+    buf = ExAllocatePoolWithTag(NonPagedPool, sectorsize, ALLOC_TAG);
+    if (!buf) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+    for (LIST_ENTRY* le = unread->Flink; le != unread; le = le->Flink) {
+        unread_part* up = CONTAINING_RECORD(le, unread_part, list_entry);
+        device* dev = c->devices[up->stripe];
+        uint16_t first = up->stripe - (up->stripe % copies);
+
+        for (uint64_t pos = up->start; pos < up->start + up->length; pos += sectorsize) {
+            uint64_t stripe_len = c->chunk_item->stripe_len, addr;
+            bool recovered = false;
+
+            if (!dev->devobj || Vcb->removing)
+                goto end;
+
+            Status = sync_read_phys(dev->devobj, dev->fileobj, c->chunk_item->stripe[up->stripe].offset + pos, sectorsize, buf, false);
+            if (NT_SUCCESS(Status))
+                continue;
+
+            if (is_disk_gone(Status))
+                goto end;
+
+            Status = STATUS_SUCCESS;
+
+            if (type == BTRFS_BLOCK_GROUP_DUP)
+                addr = c->offset + pos;
+            else
+                addr = c->offset + ((((pos / stripe_len) * (c->chunk_item->num_stripes / copies)) + (first / copies)) * stripe_len) + (pos % stripe_len);
+
+            if (is_in_page_file(Vcb, addr))
+                continue;
+
+            for (uint16_t k = first; k < first + copies && !recovered; k++) {
+                if (k == up->stripe || !c->devices[k]->devobj ||
+                    !NT_SUCCESS(sync_read_phys(c->devices[k]->devobj, c->devices[k]->fileobj, c->chunk_item->stripe[k].offset + pos, sectorsize, buf, false)))
+                    continue;
+
+                if (dev->readonly)
+                    break;
+
+                Status = write_data_phys(dev->devobj, dev->fileobj, c->chunk_item->stripe[up->stripe].offset + pos, buf, sectorsize);
+                if (!NT_SUCCESS(Status)) {
+                    ERR("write_data_phys returned %08lx\n", Status);
+                    log_device_error(Vcb, dev, BTRFS_DEV_STAT_WRITE_ERRS);
+                    goto end;
+                }
+
+                recovered = true;
+            }
+
+            log_error(Vcb, addr, dev->devitem.devid, false, recovered, false);
+        }
+    }
+
+end:
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    ExFreePool(buf);
+
+    return Status;
 }
 
 typedef struct {
@@ -3160,8 +3283,11 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
     bool end_of_tree, tree_run = false;
     ULONG type, num_extents = 0;
     uint64_t total_data = 0, tree_run_start = 0, tree_run_end = 0;
+    LIST_ENTRY unread;
 
     TRACE("chunk %I64x\n", c->offset);
+
+    InitializeListHead(&unread);
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
@@ -3305,7 +3431,7 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
 
             if (tree_run) {
                 if (!is_tree || tp.item->key.objectid > tree_run_end) {
-                    Status = scrub_extent(Vcb, c, type, tree_run_start, (uint32_t)(tree_run_end - tree_run_start), NULL);
+                    Status = scrub_extent(Vcb, c, type, tree_run_start, (uint32_t)(tree_run_end - tree_run_start), NULL, NULL);
                     if (!NT_SUCCESS(Status)) {
                         ERR("scrub_extent returned %08lx\n", Status);
 
@@ -3332,7 +3458,7 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
             }
 
             if (!is_tree) {
-                Status = scrub_data_extent(Vcb, c, tp.item->key.objectid, type, csum, &bmp, bmplen);
+                Status = scrub_data_extent(Vcb, c, tp.item->key.objectid, type, csum, &bmp, bmplen, &unread);
                 if (!NT_SUCCESS(Status)) {
                     ERR("scrub_data_extent returned %08lx\n", Status);
                     ExFreePool(csum);
@@ -3361,7 +3487,7 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
     } while (!end_of_tree);
 
     if (tree_run) {
-        Status = scrub_extent(Vcb, c, type, tree_run_start, (uint32_t)(tree_run_end - tree_run_start), NULL);
+        Status = scrub_extent(Vcb, c, type, tree_run_start, (uint32_t)(tree_run_end - tree_run_start), NULL, NULL);
         if (!NT_SUCCESS(Status)) {
             ERR("scrub_extent returned %08lx\n", Status);
             goto end;
@@ -3372,6 +3498,13 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
 
 end:
     ExReleaseResourceLite(&Vcb->tree_lock);
+
+    if (NT_SUCCESS(Status) && !IsListEmpty(&unread)) // (the chunk isn't dropped while its list_entry_balance is set)
+        Status = repair_unread(Vcb, c, type, &unread);
+
+    while (!IsListEmpty(&unread)) {
+        ExFreePool(CONTAINING_RECORD(RemoveHeadList(&unread), unread_part, list_entry));
+    }
 
     return Status;
 }
