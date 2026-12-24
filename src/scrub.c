@@ -1772,7 +1772,8 @@ static bool is_in_page_file(device_extension* Vcb, uint64_t addr) {
 }
 
 /* Writes what couldn't be read of data without checksums again, from another copy that can be read. Such data is written to in
- * place: this is done with tree_lock held exclusively, so that nobody writes between our reading a copy and writing it. */
+ * place: a sector is written with tree_lock held exclusively, so that nobody writes between our reading a copy and writing it.
+ * A failing disk may take seconds to say that it can't read a sector: that is waited for with the lock held shared. */
 static NTSTATUS repair_unread(device_extension* Vcb, chunk* c, ULONG type, LIST_ENTRY* unread) {
     ULONG sectorsize = Vcb->superblock.sectorsize;
     uint16_t copies = 1; // stripes next to each other with the same data
@@ -1790,8 +1791,6 @@ static NTSTATUS repair_unread(device_extension* Vcb, chunk* c, ULONG type, LIST_
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
-
     for (LIST_ENTRY* le = unread->Flink; le != unread; le = le->Flink) {
         unread_part* up = CONTAINING_RECORD(le, unread_part, list_entry);
         device* dev = c->devices[up->stripe];
@@ -1801,10 +1800,20 @@ static NTSTATUS repair_unread(device_extension* Vcb, chunk* c, ULONG type, LIST_
             uint64_t stripe_len = c->chunk_item->stripe_len, addr;
             bool recovered = false;
 
-            if (!dev->devobj || Vcb->removing)
+            if (Vcb->scrub.stopping)
                 goto end;
 
+            ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+
+            if (!dev->devobj || Vcb->removing) {
+                ExReleaseResourceLite(&Vcb->tree_lock);
+                goto end;
+            }
+
             Status = sync_read_phys(dev->devobj, dev->fileobj, c->chunk_item->stripe[up->stripe].offset + pos, sectorsize, buf, false);
+
+            ExReleaseResourceLite(&Vcb->tree_lock);
+
             if (NT_SUCCESS(Status))
                 continue;
 
@@ -1818,8 +1827,17 @@ static NTSTATUS repair_unread(device_extension* Vcb, chunk* c, ULONG type, LIST_
             else
                 addr = c->offset + ((((pos / stripe_len) * (c->chunk_item->num_stripes / copies)) + (first / copies)) * stripe_len) + (pos % stripe_len);
 
-            if (is_in_page_file(Vcb, addr))
+            ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+            if (!dev->devobj || Vcb->removing) {
+                ExReleaseResourceLite(&Vcb->tree_lock);
+                goto end;
+            }
+
+            if (is_in_page_file(Vcb, addr)) {
+                ExReleaseResourceLite(&Vcb->tree_lock);
                 continue;
+            }
 
             for (uint16_t k = first; k < first + copies && !recovered; k++) {
                 if (k == up->stripe || !c->devices[k]->devobj ||
@@ -1833,6 +1851,7 @@ static NTSTATUS repair_unread(device_extension* Vcb, chunk* c, ULONG type, LIST_
                 if (!NT_SUCCESS(Status)) {
                     ERR("write_data_phys returned %08lx\n", Status);
                     log_device_error(Vcb, dev, BTRFS_DEV_STAT_WRITE_ERRS);
+                    ExReleaseResourceLite(&Vcb->tree_lock);
                     goto end;
                 }
 
@@ -1840,12 +1859,12 @@ static NTSTATUS repair_unread(device_extension* Vcb, chunk* c, ULONG type, LIST_
             }
 
             log_error(Vcb, addr, dev->devitem.devid, false, recovered, false);
+
+            ExReleaseResourceLite(&Vcb->tree_lock);
         }
     }
 
 end:
-    ExReleaseResourceLite(&Vcb->tree_lock);
-
     ExFreePool(buf);
 
     return Status;
