@@ -3066,6 +3066,27 @@ static bool delete_not_shared(file_ref* fileref) {
     return fileref->open_count > 0 && fileref->fcb->share_access.SharedDelete < fileref->fcb->share_access.OpenCount;
 }
 
+// Whether POSIX semantics let a rename (or a new link) replace what has the name already, as far as folders go, with
+// NTFS' errors: a folder replaces an empty folder, a file a file.
+static NTSTATUS check_posix_replace(file_ref* fileref, file_ref* oldfileref) {
+    fcb* old = oldfileref->fcb;
+
+    if (fileref->fcb->type != BTRFS_FT_DIR)
+        return old->type == BTRFS_FT_DIR ? STATUS_FILE_IS_A_DIRECTORY : STATUS_SUCCESS;
+
+    if (old->type != BTRFS_FT_DIR)
+        return STATUS_NOT_A_DIRECTORY;
+
+    if (old->inode_item.size > 0)
+        return STATUS_DIRECTORY_NOT_EMPTY;
+
+    // a subvolume: deleting that is something else
+    if (old == old->Vcb->dummy_fcb || !oldfileref->parent || old->subvol != oldfileref->parent->fcb->subvol)
+        return STATUS_ACCESS_DENIED;
+
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OBJECT FileObject, PFILE_OBJECT tfo, bool ex,
                                        file_ref** busy) {
     FILE_RENAME_INFORMATION_EX* fri = Irp->AssociatedIrp.SystemBuffer;
@@ -3214,6 +3235,9 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
             } else if (fileref == oldfileref) {
                 Status = STATUS_ACCESS_DENIED;
                 goto end;
+            } else if (flags & FILE_RENAME_POSIX_SEMANTICS && !NT_SUCCESS(Status = check_posix_replace(fileref, oldfileref))) {
+                WARN("trying to overwrite file or directory which can't be replaced\n");
+                goto end;
             } else if ((flags & FILE_RENAME_POSIX_SEMANTICS ? delete_not_shared(oldfileref) :
                         (oldfileref->open_count > 0 || has_open_children(oldfileref))) && !oldfileref->deleted) {
                 Status = flags & FILE_RENAME_POSIX_SEMANTICS ? STATUS_SHARING_VIOLATION : STATUS_ACCESS_DENIED;
@@ -3229,7 +3253,7 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
                 WARN("trying to overwrite readonly file\n");
                 Status = STATUS_ACCESS_DENIED;
                 goto end;
-            } else if (oldfileref->fcb->type == BTRFS_FT_DIR) {
+            } else if (oldfileref->fcb->type == BTRFS_FT_DIR && !(flags & FILE_RENAME_POSIX_SEMANTICS)) {
                 WARN("trying to overwrite directory\n");
                 Status = STATUS_ACCESS_DENIED;
                 goto end;
@@ -3918,6 +3942,9 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
                 }
 
                 Status = STATUS_SUCCESS;
+                goto end;
+            } else if (flags & FILE_LINK_POSIX_SEMANTICS && !NT_SUCCESS(Status = check_posix_replace(fileref, oldfileref))) {
+                WARN("trying to overwrite directory\n");
                 goto end;
             } else if ((flags & FILE_LINK_POSIX_SEMANTICS ? delete_not_shared(oldfileref) :
                         (oldfileref->open_count > 0 || has_open_children(oldfileref))) && !oldfileref->deleted) {
