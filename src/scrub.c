@@ -2609,7 +2609,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
     uint64_t run_start, run_end, full_stripe_len, stripe;
     uint32_t max_read, num_sectors;
     ULONG errorlen;
-    ULONG arrlen, *allocarr, *csumarr = NULL, *treearr, *unknownarr, num_parity_stripes = c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6 ? 2 : 1;
+    ULONG arrlen, *allocarr, *csumarr, *treearr, *unknownarr, num_parity_stripes = c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6 ? 2 : 1;
     scrub_context_raid56 context;
     uint16_t i;
 
@@ -2653,6 +2653,19 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    csumarr = ExAllocatePoolWithTag(PagedPool, arrlen, ALLOC_TAG);
+    if (!csumarr) {
+        ERR("out of memory\n");
+        ExFreePool(allocarr);
+        ExFreePool(treearr);
+        ExFreePool(unknownarr);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    // in a metadata chunk it stays empty, but it's asked for the free space there
+    RtlInitializeBitMap(&context.has_csum, csumarr, num_sectors);
+    RtlClearAllBits(&context.has_csum);
+
     RtlInitializeBitMap(&context.unknown, unknownarr, num_sectors);
     RtlClearAllBits(&context.unknown);
 
@@ -2668,23 +2681,11 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
         ExFreePool(allocarr);
         ExFreePool(treearr);
         ExFreePool(unknownarr);
+        ExFreePool(csumarr);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     if (c->chunk_item->type & BTRFS_BLOCK_GROUP_DATA) {
-        csumarr = ExAllocatePoolWithTag(PagedPool, arrlen, ALLOC_TAG);
-        if (!csumarr) {
-            ERR("out of memory\n");
-            ExFreePool(allocarr);
-            ExFreePool(treearr);
-            ExFreePool(unknownarr);
-            ExFreePool(context.parity_scratch);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        RtlInitializeBitMap(&context.has_csum, csumarr, num_sectors);
-        RtlClearAllBits(&context.has_csum);
-
         context.csum = ExAllocatePoolWithTag(PagedPool, num_sectors * Vcb->csum_size, ALLOC_TAG);
         if (!context.csum) {
             ERR("out of memory\n");
@@ -2704,12 +2705,11 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
             ExFreePool(allocarr);
             ExFreePool(treearr);
             ExFreePool(unknownarr);
+            ExFreePool(csumarr);
             ExFreePool(context.parity_scratch);
 
-            if (c->chunk_item->type & BTRFS_BLOCK_GROUP_DATA) {
-                ExFreePool(csumarr);
+            if (c->chunk_item->type & BTRFS_BLOCK_GROUP_DATA)
                 ExFreePool(context.csum);
-            }
 
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -3057,15 +3057,14 @@ end:
     ExFreePool(treearr);
     ExFreePool(unknownarr);
     ExFreePool(allocarr);
+    ExFreePool(csumarr);
     ExFreePool(context.parity_scratch);
 
     if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6)
         ExFreePool(context.parity_scratch2);
 
-    if (c->chunk_item->type & BTRFS_BLOCK_GROUP_DATA) {
-        ExFreePool(csumarr);
+    if (c->chunk_item->type & BTRFS_BLOCK_GROUP_DATA)
         ExFreePool(context.csum);
-    }
 
     return Status;
 }
