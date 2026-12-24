@@ -1,9 +1,10 @@
-# WinBtrfs: bugs found and fixed
+# WinBtrfsFork: bugs found and fixed
 
-These bugs were found by testing WinBtrfs on Windows 11 in a KVM virtual machine, on plain disks and inside
+WinBtrfsFork is a fork of Mark Harmstone's [WinBtrfs](https://github.com/maharmstone/btrfs). These bugs were found by
+testing it on Windows 11 in a KVM virtual machine, on plain disks and inside
 [WinLUKS](https://github.com/pinting/winluks) volumes, with the test harness of the volume-drivers project that it
-is part of (not in this repository). Each fix is one commit in this repository, on top of upstream WinBtrfs. All
-of them are WinBtrfs's own code; no code was taken from Linux or other GPL sources.
+is part of (not in this repository). Each fix is one commit in this repository, on top of the original WinBtrfs. No
+code was taken from Linux or other GPL sources.
 
 The test named after each bug (B2, B5, ...) is one of that harness's Btrfs tests (`tests/suites/btrfs/features.go`
 there). Each one fails if its bug comes back. "btrfs check" means btrfs-progs' `btrfs check --readonly` on the disk
