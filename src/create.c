@@ -4395,7 +4395,8 @@ unlock:
     return Status;
 
 end:
-    if (!NT_SUCCESS(Status))
+    // (STATUS_REPARSE is a success too, but nothing was opened: Windows goes on to the link's target)
+    if (!NT_SUCCESS(Status) || Status == STATUS_REPARSE)
         free_fileref(fileref);
 
     return Status;
