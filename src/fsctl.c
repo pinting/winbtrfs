@@ -4841,6 +4841,7 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
             }
 
             RtlCopyMemory(fcb->sd, bsxa->data + bsxa->namelen, bsxa->valuelen);
+            fcb->sd_deleted = false; // it may have been deleted since the last commit
         } else if (fcb->sd)
             fcb->sd = NULL;
 
