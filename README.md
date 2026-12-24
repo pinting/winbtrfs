@@ -1,802 +1,246 @@
-WinBtrfs v1.10
---------------
+# WinBtrfsFork
 
-WinBtrfs is a Windows driver for the next-generation Linux filesystem Btrfs.
-A reimplementation from scratch, it contains no code from the Linux kernel,
-and should work on any version from Windows XP onwards. It is also included
-as part of the free operating system [ReactOS](https://www.reactos.org/).
+> [!WARNING]
+> **Disclaimer:** This project is a mad and dangerous experiment!
+> I wanted a way to access a LUKS encrypted disk from Windows without
+> booting up a Linux kernel. So I have been doing what the kiddos did
+> with that recently released triple A game: asking Claude to do it!
+> And not merely asking: I put an agent in a sandbox with a VM and run it
+> in an infinite loop so it can write and test drivers on its own.
+>
+> Everything is provided as is with no warranty of any kind!
+> It may corrupt your file system! Use at your own risk!
 
-If your Btrfs filesystem is on a MD software RAID device created by Linux, you
-will also need [WinMD](https://github.com/maharmstone/winmd) to get this to appear
-under Windows.
+A fork of [WinBtrfs](https://github.com/maharmstone/btrfs).
 
-See also [Quibble](https://github.com/maharmstone/quibble), an experimental
-bootloader allowing Windows to boot from Btrfs, and [Ntfs2btrfs](https://github.com/maharmstone/ntfs2btrfs),
-a tool which allows in-place conversion of NTFS filesystems.
+WinBtrfsFork reads and writes Linux Btrfs file systems on Windows 11 (x64). Plug in a disk with a
+Btrfs partition and it gets a drive letter like any other volume. Subvolumes, snapshots, compression
+and RAID work as well.
 
-First, a disclaimer:
+Please don't report problems with this fork to Mark Harmstone. They may well be the fork's own.
 
-You use this software at your own risk. I take no responsibility for any damage
-it may do to your filesystem. It ought to be suitable for day-to-day use, but
-make sure you take backups anyway.
+## Credits
 
-Everything here is released under the GNU Lesser General Public Licence (LGPL);
-see the file LICENCE for more info. You are encouraged to play about with the
-source code as you will, and I'd appreciate a note (mark@harmstone.com) if you
-come up with anything nifty.
+* Mark Harmstone created [WinBtrfs](https://github.com/maharmstone/btrfs) and has maintained it since
+  2016. He wrote the driver, the Explorer extension, `mkbtrfs` and the tests that came with it without
+  a line of Linux' code. Most of the code here is still his.
+* Pierre Schweitzer fixed many leaks and error paths in WinBtrfs and for
+  [ReactOS](https://reactos.org). Serge Gautherie, DjArt (ARM), 0xbadfca11, Les De Ridder and others
+  contributed as well.
+* Chris Mason created Btrfs. He and the developers of Btrfs in Linux and of btrfs-progs designed what
+  is on the disk.
 
-See at the end of this document for copyright details of third-party code that's
-included here.
+## Related projects
 
-Features
---------
+WinBtrfsFork is developed as part of [volume-drivers](https://github.com/pinting/volume-drivers),
+which holds the tests and the other drivers:
 
-* Reading and writing of Btrfs filesystems
-* Basic RAID: RAID0, RAID1, and RAID10
-* Advanced RAID: RAID5 and RAID6
-* Caching
-* Discovery of Btrfs partitions, even if Windows would normally ignore them
-* Getting and setting of Access Control Lists (ACLs), using the xattr
-  security.NTACL
-* Alternate Data Streams (e.g. :Zone.Identifier is stored as the xattr
-  user.Zone.Identifier)
-* Mappings from Linux users to Windows ones (see below)
-* Symlinks and other reparse points
-* Shell extension to identify and create subvolumes, including snapshots
-* Hard links
-* Sparse files
-* Free-space cache
-* Preallocation
-* Asynchronous reading and writing
-* Partition-less Btrfs volumes
-* Per-volume registry mount options (see below)
-* zlib compression
-* LZO compression
-* LXSS ("Ubuntu on Windows") support
-* Balancing (including resuming balances started on Linux)
-* Device addition and removal
-* Creation of new filesystems with `mkbtrfs.exe` and `ubtrfs.dll`
-* Scrubbing
-* TRIM/DISCARD
-* Reflink copy
-* Subvol send and receive
-* Degraded mounts
-* Free space tree (compat_ro flag `free_space_cache`)
-* Shrinking and expanding
-* Passthrough of permissions etc. for LXSS
-* Zstd compression
-* Windows 10 case-sensitive directory flag
-* Oplocks
-* Metadata UUID incompat flag (Linux 5.0)
-* Three- and four-disk RAID1 (Linux 5.5)
-* New checksum types (xxhash, sha256, blake2) (Linux 5.5)
-* Block group tree (Linux 6.1)
+* [WinLUKS](https://github.com/pinting/winluks) (`luks`) opens LUKS1 and LUKS2 containers as Windows volumes.
+* [WinExt4](https://github.com/pinting/winext4) (`ext4`) reads and writes ext2, ext3 and ext4. A complete rewrite based on [Ext4Fsd](https://github.com/bobranten/Ext4Fsd).
 
-Todo
-----
+## What has changed
 
-* Full fs-verity support (Linux 5.15)
-* Zoned support (Linux 5.11) (HM-SMR not supported on Windows?)
-* Defragmentation
-* Support for Btrfs quotas
-* Full transaction log support
-* Support for Windows transactions (TxF)
+[FIXES.md](FIXES.md) lists the bugs fixed with their causes and commits.
 
-Installation
-------------
+* A full disk is reported when a program writes. Accepted data isn't lost later.
+* `FlushFileBuffers` and write-through handles put data and metadata on the disk before they return.
+* If a commit fails, the disk keeps its last good state and the volume stays readable.
+* A volume with changes that only Linux can replay (a log tree) is mounted read-only to keep them.
+* "Safely remove" works. A disk that was pulled out can be plugged in again.
+* On USB disks set for quick removal (Windows' default), everything written is on the disk within
+  about a second. This makes writing to them slower. Other disks aren't affected.
+* RAID copes with failing disks. Unreadable sectors are repaired from the other copies or the parity.
+  A disk that was away and missed commits is no longer mixed with the others.
+* Scrub repairs unreadable sectors at all RAID levels. Files can be written while a balance runs.
+* Send and receive keep renamed and replaced files, hard links, clones, times and modes.
+* Access rights, renames, sharing, oplocks, file times and streams behave as on NTFS.
+* Running out of memory in the middle of an operation is handled.
+* A [`btrfs` command](#commands) is used like the one on Linux.
 
-To install the driver, [download and extract the latest release](https://github.com/maharmstone/btrfs/releases),
-right-click btrfs.inf, and choose Install. The driver is signed, so should work out
-of the box on modern versions of Windows.
+## Features
 
-If you using Windows 10 or 11 and have Secure Boot enabled, you may have to make a Registry
-change in order for the driver to be loaded - see [below](#secureboot). It's easier though
-just to turn off Secure Boot in your BIOS, unless you have a particular need for it. Bear in
-mind that Windows 11 soft-requires Secure Boot to be installed, but will work fine afterwords
-with it turned off.
+* Drive letters for Btrfs partitions and for disks without partitions
+* RAID0, RAID1 (with two, three or four copies), RAID10, RAID5, RAID6 and DUP
+* Degraded mounts, adding, removing and resizing devices, balance and scrub
+* Subvolumes, snapshots, send and receive and reflink copies
+* ACLs (`security.NTACL`), alternate data streams (`user.*` attributes) and extended attributes
+* Hard links, symlinks and other reparse points, sparse files, preallocation, oplocks, case-sensitive
+  folders and WSL's Linux metadata
+* zlib, LZO and Zstd compression for a volume or with the `btrfs.compression` property
+* CRC32C, xxHash, SHA-256 and BLAKE2 checksums
+* Free space cache, free space tree, block group tree, metadata UUID, mixed block groups, no-holes and
+  skinny metadata
+* TRIM
+* The [`btrfs` command](#commands), `mkbtrfs`, Windows' own `format /fs:btrfs` and Explorer menus and
+  property pages
 
-WinBtrfs is also available on the following package managers:
+## Limitations
 
-* [Chocolatey](https://chocolatey.org/packages/winbtrfs)
+* The log tree isn't replayed. If Linux crashed or lost power, the volume is mounted read-only without
+  the last changes that programs had saved with `fsync`. Mount it in Linux once and it mounts
+  read-write again.
+* If a commit fails because the disk refuses writes or Windows is out of memory, the volume is
+  read-only until it is mounted again.
+* Locking or dismounting a volume can fail while files are open, for example while an antivirus scans
+  them.
+* Quotas aren't supported and their counts aren't updated.
+* Volumes with zones, simple quotas, the RAID stripe tree or the second version of the extent tree
+  aren't mounted. Volumes with an unknown read-only compatible feature are mounted read-only.
+* Files with fs-verity are read-only and aren't verified.
+* Defragmentation and Windows transactions (TxF) aren't supported.
+* RAID on removable media isn't supported. Volumes on Linux' software RAID or LVM aren't found.
+* Windows uses the ACLs and doesn't enforce Linux' permissions.
+* File names have to be UTF-8 (Linux' default).
+* It is only tested on Windows 11 (x64). The original also supports older versions of Windows, 32-bit
+  x86 and ARM. The fork hasn't been tried on them.
+* Replacing or uninstalling `btrfs.sys` takes a restart because Windows doesn't unload file system
+  drivers.
+
+## Building
+
+```bash
+sudo apt-get install -y clang lld libclang-rt-dev cmake ninja-build gcc-mingw-w64-x86-64 \
+  g++-mingw-w64-x86-64 osslsigncode openssl
+
+git submodule update --init
+
+make
 ```
-choco install winbtrfs
-```
-* [Scoop](https://scoop.sh/#/apps?q=%22winbtrfs-np%22&s=0&d=1&o=true)
-```
-scoop bucket add nonportable
-scoop install winbtrfs-np -g
-```
 
-Uninstalling
-------------
+`clang` targeting MinGW-w64 builds the driver (for SEH support in kernel mode) and GCC its tools. The
+test-signed files are written to `dist`.
 
-If you want to uninstall, from an elevated command prompt first run:
+## Installing
 
-```pnputil /enum-drivers```
+Copy the contents of `dist` into one folder on the Windows machine (for example `C:\winbtrfs`).
 
-There should be two entries for `btrfs.inf` and `btrfs-vol.inf`, with files of
-the form `oemNN.inf`. Make a note of their names.
+1. Back up the disks you want to use. To try the driver without writing anything, set `Readonly` to 1
+   after installing (see [Configuration](#configuration)) and restart.
+2. If BitLocker protects the system drive, suspend it with `manage-bde -protectors -disable C:`.
+   Otherwise changing the boot configuration can trigger BitLocker recovery.
+3. Turn off Secure Boot in the firmware settings. Windows doesn't allow test signing while it is on.
+4. Turn off hibernation and Fast Startup with `powercfg /h off`. Linux can change a volume while
+   Windows is off and Windows must not go on with what it remembered.
+5. If Microsoft Defender quarantines the driver, exclude it (PowerShell):
+   `Add-MpPreference -ExclusionPath C:\opt\bin,C:\Windows\System32\drivers\btrfs.sys`
+6. If Mark Harmstone's WinBtrfs is installed, uninstall it and restart.
+7. Run `install.bat`. It asks for administrator rights if it needs them.
 
-Then for each run...
-```
-pnputil /delete-driver oemNN.inf /uninstall /force
-```
-...and reboot.
+   ```
+   install.bat [--uid N] [--file-mode MODE] [--dir-mode MODE] [--allow-removable | --no-removable]
+   ```
 
-If you need to uninstall via the registry, open regedit and set the value of
-HKLM\SYSTEM\CurrentControlSet\services\btrfs\Start to 4, to disable the service.
-After you reboot, you can then delete the btrfs key and remove
-C:\Windows\System32\drivers\btrfs.sys.
+   It turns on test signing and asks for what the flags don't give. Enter takes the default or keeps
+   what is already set:
 
-Compilation
------------
+   | Question | Flag | Default |
+   |---|---|---|
+   | Linux user and group that own the files you create | `--uid N` | 1000 |
+   | Permissions of new files | `--file-mode MODE` | 644 |
+   | Permissions of new folders | `--dir-mode MODE` | 755 |
+   | Mount USB and other removable disks | `--allow-removable`, `--no-removable` | no |
 
-To compile with Visual C++ 2019, open the directory and let CMake do its thing.
-If you have the Windows DDK installed correctly, it should just work.
+   This installs the driver, the Explorer extension and `mkbtrfs` and maps your Windows account and
+   Administrators to the Linux user. The `btrfs` command and `uninstall-winbtrfs.bat` go to
+   `C:\opt\bin`, which is added to the system `PATH`. The installer lets only administrators change
+   that folder and stops if it finds a file there that an administrator didn't put there.
 
-To compile with GCC on Linux, you will need a cross-compiler set up, for either
-`i686-w64-mingw32` or `x86_64-w64-mingw32`. Create a build directory, then use
-either `mingw-x86.cmake` or `mingw-amd64.cmake` as CMake toolchain files to
-generate your Makefile.
+   The driver is signed with a certificate made on your machine. Its private key is deleted right away.
+8. Restart Windows. `sc query btrfs` then shows the driver as `RUNNING` and Btrfs partitions get drive
+   letters.
 
-Mappings
---------
+For Btrfs inside a LUKS container, install [WinLUKS](https://github.com/pinting/winluks) as well and
+open the container with it. WinBtrfsFork then mounts the decrypted volume.
 
-The user mappings are stored in the registry key
-HKLM\SYSTEM\CurrentControlSet\services\btrfs\Mappings. Create a DWORD with the
-name of your Windows SID (e.g. S-1-5-21-1379886684-2432464051-424789967-1001),
-and the value of your Linux uid (e.g. 1000). It will take effect next time the
-driver is loaded.
+To uninstall, run `C:\opt\bin\uninstall-winbtrfs.bat` and restart. Once no test-signed driver is
+installed, turn test signing off with `bcdedit /set testsigning off`.
 
-You can find your current SID by running `whoami /user`.
+## Configuration
 
-Similarly, the group mappings are stored in under GroupMappings. You can find
-your group SIDs by running `whoami /groups`. The default entry maps Windows'
-Users group to gid 100, which is usually "users" on Linux.
+The settings are DWORDs in `HKLM\SYSTEM\CurrentControlSet\Services\btrfs`. Restart Windows after
+changing them. To change a setting for a single volume, use the subkey named after its UUID
+(`btrfs filesystem show` prints it). Those marked with * always apply to all volumes.
 
-You can also specify user SIDs here to force files created by a user to belong
-to a certain group. The setgid flag also works as on Linux.
+| Value | Meaning | Default |
+|---|---|---|
+| `AllowRemovable` * | 0: leave volumes on USB and other removable disks alone | 1 (`install.bat` asks) |
+| `DefaultFileMode`, `DefaultDirMode` | Permissions of new files and folders | those of the parent folder (`install.bat` asks) |
+| `Readonly` | 1: mount read-only | 0 |
+| `Ignore` | 1: don't mount (for a single volume only) | 0 |
+| `AllowDegraded` | 1: mount a volume with a disk missing | 0 |
+| `Compress` | 1: compress new files | 0 |
+| `CompressForce` | 1: compress files even if it doesn't seem worth it | 0 |
+| `CompressType` | 1: zlib, 2: LZO, 3: Zstd; 0: Zstd or LZO if the volume already uses it, else zlib | 0 |
+| `ZlibLevel`, `ZstdLevel` | Compression levels | 3 |
+| `FlushInterval` | Seconds between commits | 30 |
+| `MaxInline` | The size up to which a file is stored in the metadata | 2048 |
+| `NoDataCOW` | 1: no copy-on-write for new files | 0 |
+| `NoTrim` | 1: no TRIM | 0 |
+| `SubvolId` (QWORD) | The subvolume to mount as the root (for a single volume only) | the volume's default |
+| `NoRootDir` | 1: no hidden folder `$Root` if another subvolume is mounted as the root | 0 |
+| `SkipBalance` | 1: don't go on with an interrupted balance | 0 |
 
-Note that processes running under User Access Control tokens create files as
-the BUILTIN\Administrators SID (S-1-5-32-544), rather as a user account.
+Two subkeys map Windows accounts to Linux ones: `Mappings` holds user IDs and `GroupMappings` holds
+group IDs. Their values are DWORDs named after the account's SID (`whoami /user` and `whoami /groups`
+print them). `install.bat` fills in yours. Programs that run as administrator create files as
+Administrators (`S-1-5-32-544`).
 
-LXSS ("Ubuntu on Windows" / "Windows Subsystem for Linux")
-----------------------------------------------------------
-
-The driver will passthrough Linux metadata to recent versions of LXSS, but you
-will have to let Windows know that you wish to do this. From a Bash prompt on
-Windows, edit `/etc/wsl.conf` to look like the following:
+To use Linux' permissions in WSL, put this in `/etc/wsl.conf` there and restart:
 
 ```
 [automount]
 enabled = true
 options = "metadata"
-mountFsTab = false
 ```
 
-It will then take effect next time you reboot. Yes, you should be able to chroot
-into an actual Linux installation, if you wish.
+## Commands
 
-Commands
---------
+`btrfs` works as on Linux. Open a new prompt after installing. Most commands need an elevated one.
 
-The DLL file shellbtrfs.dll provides the GUI interface, but it can also be used
-with rundll32.exe to carry out some tasks from the command line, which may be
-useful if you wish to schedule something to run periodically.
-
-Bear in mind that rundll32 provides no mechanism to return any error codes, so
-any of these commands may fail silently.
-
-* `rundll32.exe shellbtrfs.dll,CreateSubvol <path>`
-
-* `rundll32.exe shellbtrfs.dll,CreateSnapshot <source> <destination>`
-
-* `rundll32.exe shellbtrfs.dll,ReflinkCopy <source> <destination>`
-This also accepts wildcards, and any number of source files.
-
-The following commands need various privileges, and so must be run as Administrator
-to work:
-
-* `rundll32.exe shellbtrfs.dll,SendSubvol <source> [-p <parent>] [-c <clone subvol>] <stream file>`
-The -p and -c flags are as `btrfs send` on Linux. You can specify any number of
-clone subvolumes.
-
-* `rundll32.exe shellbtrfs.dll,RecvSubvol <stream file> <destination>`
-
-* `rundll32.exe shellbtrfs.dll,StartScrub <drive>`
-
-* `rundll32.exe shellbtrfs.dll,StopScrub <drive>`
-
-Troubleshooting
----------------
-
-* How do I debug this?
-
-On the releases page, there's zip files to download containing the PDBs. Or you
-can try the symbols server http://symbols.burntcomma.com/ - in windbg, set your
-symbol path to something like this:
-
-```symsrv*symsrv.dll*C:\symbols*http://msdl.microsoft.com/download/symbols;symsrv*symsrv.dll*C:\symbols*http://symbols.burntcomma.com```
-
-* The filenames are weird!
-or
-* I get strange errors on certain files or directories!
-
-The driver assumes that all filenames are encoded in UTF-8. This should be the
-default on most setups nowadays - if you're not using UTF-8, it's probably worth
-looking into converting your files.
-
-* <a name="secureboot"></a>How do I get this working with Secure Boot turned on?
-
-For the later versions of Windows 10, Microsoft introduced more onerous
-requirements for signing, which seemingly aren't available for open-source drivers.
-
-To work around this, go to `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\CI\Policy` in Regedit,
-create a new DWORD value called `UpgradedSystem` and set to 1, and reboot.
-
-Or you could always just turn off Secure Boot in your BIOS settings.
-
-* The root of the drive isn't case-sensitive in LXSS
-
-This is something Microsoft hardcoded into LXSS, presumably to stop people hosing
-their systems by running `mkdir /mnt/c/WiNdOwS`.
-
-* How do I change the drive letter?
-
-With the shell extension installed, right-click the drive in Explorer, click Properties,
-and go to the Btrfs tab. There should be a button which allows you to change the drive
-letter.
-
-* I'm still having problems with drive letters
-
-In Regedit, try deleting the relevant entries in `HKEY_LOCAL_MACHINE\SYSTEM\MountedDevices`,
-then rebooting.
-
-* How do I format a partition as Btrfs?
-
-Use the included command line program mkbtrfs.exe. We can't add Btrfs to Windows' own
-dialog box, unfortunately, as its list of filesystems has been hardcoded. You can also
-run `format /fs:btrfs`, if you don't need to set any Btrfs-specific options.
-
-* I can't reformat a mounted Btrfs filesystem
-
-If Windows' Format dialog box refuses to appear, try running format.com with the /fs
-flag, e.g. `format /fs:ntfs D:`.
-
-* I can't mount a Synology NAS
-
-Synology seems to use LVM for its block devices. Until somebody writes an LVM driver
-for Windows, you're out of luck.
-
-* I can't mount a Thecus NAS
-
-Thecus uses Linux's MD raid for its block devices. You will need to install [WinMD](https://github.com/maharmstone/winmd)
-as well.
-
-* 64-bit Windows 7 won't load the driver
-
-Make sure that you have [KB3033929](https://www.microsoft.com/en-gb/download/details.aspx?id=46148) installed.
-Or consider installing from an "escrow" ISO which includes all updates.
-
-* The drive doesn't show up and Paragon software has been installed
-
-Paragon's filesystem-reading software is known to disable automount. Disable or
-uninstall Paragon, then re-enable automount by running `diskpart` and typing
-`automount enable`.
-
-* The drive doesn't show up on very old versions of Windows
-
-On very old versions of Windows (XP, Server 2003?), Windows ignores Linux partitions
-entirely. If this is the case for you, try running `fdisk` on Linux and changing your
-partition type from 83 to 7.
-
-* I can edit files on Windows that I shouldn't be able to
-
-There's no mapping between Windows and POSIX permission models, they're too
-different for this to be practical. If this bothers you, you can create a
-Windows ACL on files that you don't want to be able to edit.
-
-* I can't see my volume in Disk Management / diskmgmt.msc
-
-No, sorry, you can't. We use a fake block device so that RAID works properly,
-and diskmgmt doesn't know anything about this. Your volume should appear in
-Explorer, and you can use the property sheet to change the drive letter if you
-wish.
-
-* I have an ARM laptop and it won't let me install
-
-ARM seems to be funny in that requires you to be in test mode to install the
-driver, but not to use it otherwise. From an elevated command prompt, run
-`bcdedit /set testsigning on` and reboot, then try again. You can turn test
-mode off again afterwards: `bcdedit /set testsigning off`.
-
-* The shell extension doesn't work on Windows XP
-
-Recent versions of MSVC have dropped support for userspace programs on Windows
-XP - only the driver itself works. You might have some success with compiling
-shellbtrfs.dll yourself with mingw.
-
-* The driver doesn't load on Windows 11
-
-Recent versions of Windows 11 have added a driver whitelist, but only if you
-have more than 250 hours of cumulative uptime (see https://support.microsoft.com/en-us/windows/hardware/drivers/the-windows-driver-policy).
-
-Make sure you are fully updated, run `CiTool.exe --remove-policy "{8F9CB695-5D48-48D6-A329-7202B44607E3}"`
-from an elevated command prompt, and reboot.
-
-If that doesn't work, from an elevated PowerShell console try:
 ```
-mountvol S: /s
-Remove-Item "S:\EFI\Microsoft\Boot\CiPolicies\Active\{8F9CB695-5D48-48D6-A329-7202B44607E3}.cip" -Force
-Remove-Item "$env:windir\System32\CodeIntegrity\CiPolicies\Active\{8F9CB695-5D48-48D6-A329-7202B44607E3}.cip" -Force
-mountvol S: /d
+btrfs subvolume create E:\work
+btrfs subvolume snapshot -r E:\work E:\work-monday
+btrfs subvolume list E:\
+btrfs send -f D:\monday.stream E:\work-monday
+btrfs receive -f D:\monday.stream F:\backup
+btrfs scrub start -B E:\
+btrfs balance start -dusage=50 E:\
+btrfs device add disk2 E:\
+btrfs filesystem usage E:\
 ```
 
-Changelog
----------
-
-v1.10 (2026-09-01):
-* Added support for writing free-space bitmaps (reading was already supported)
-* Added support for writing compressed inline files (reading was already supported)
-* Improved handling of removable devices
-* Tightened up error recovery on OOMs and ENOSPCs
-* Fixed crash when moving files across subvolumes, such as to the Recycle Bin
-* Fixed crash when many files created simultaneously, e.g. by Steam
-* Fixed extent tree corruption when writing to snapshots
-* Fixed preallocation issues (fixes rclone)
-* Fixed deadlock when querying hard links
-* Fixed memory corruption relating to watching the Registry
-* Fixed disk usage statistics for multi-device volumes
-* Fixed FSCTL_DUPLICATE_EXTENTS_TO_FILE sent from 32-bit userspace
-* Refactored to use same struct and constant definitions as on Linux
-
-Note that the changes to the handling of removable devices mean that RAID is now
-no longer supported for these, if for some reason you were doing that.
-
-Thank you to Anthropic, whose gift of free Claude Max 20 under the Claude Open
-Source Programme helped greatly in bug-hunting and code reviews. All of the code
-here was still written by hand.
-
-v1.9 (2024-03-15):
-* Added support for block group tree (Linux 6.1)
-* Fixed hang when system under heavy load
-* Added /blockgrouptree and /freespacetree options to mkbtrfs
-* Follow Linux in defaulting /noholes to on in mkbtrfs
-* Added support for CRC32C instructions on aarch64
-
-v1.8.2 (2023-01-10):
-* Fixed UAC not working
-* Fixed Smartlocker crash on Windows 11 22H2
-* Rejigged INF file to work better on Windows 11
-* Files now signed with SHA256 hash rather than SHA1
-
-v1.8.1 (2022-08-23):
-* Fixed use-after-free when flushing
-* Fixed crash when opening volume when AppLocker installed
-* Compression now disabled for no-COW files, as on Linux
-* Flushing now scales better on very fast drives
-* Fixed small files getting padded to 4,096 bytes by lazy writer
-* Added NoDataCOW registry option
-
-v1.8 (2022-03-12):
-* Added minimal support for fs-verity
-* Added test suite
-* Fixed incorrect disk usage statistics
-* Fixed potential crashes when renaming stream to file or file to stream
-* Fixed potential crashes when querying hard links on file
-* Fixed potential hang when opening oplocked file
-* Fixed minor issues also uncovered by test suite
-
-v1.7.9 (2021-10-02):
-* Fixed deadlock when mounting on Windows 11
-* Added support for BitLocker-encrypted volumes
-* Improved filename checks when renaming or creating hard links
-* Miscellaneous bug fixes
-
-v1.7.8.1 (2021-06-13):
-* Fixed bug preventing new directories from appearing in listings
-* Fixed Release version of driver still not working on XP
-
-v1.7.8 (2021-06-09):
-* Upgraded zstd to version 1.5.0
-* Fixed regression stopping driver from working under XP
-* Fixed compilation on clang
-* Fixed corruption issue when Linux mount option `inode_cache` had been used
-* Fixed recursion issue involving virtual directory \\$Root
-
-v1.7.7 (2021-04-12):
-* Fixed deadlock on high load
-* Fixed free space issue when installing Genshin Impact
-* Fixed issue when copying files with wildcards in command prompt
-* Increased speed of directory lookups
-
-v1.7.6 (2021-01-14):
-* Fixed race condition when booting with Quibble
-* No longer need to restart Windows after initial installation
-* Forced maximum file name to 255 UTF-8 characters, to match Linux driver
-* Fixed issue where directories could be created with trailing backslash
-* Fixed potential deadlock when Windows calls NtCreateSection during flush
-* Miscellaneous bug fixes
-
-v1.7.5 (2020-10-31):
-* Fixed text display issue in shell extension
-* Added support for mingw 8
-* Fixed LXSS permissions not working in new versions of Windows
-* Fixed issue where truncating an inline file wouldn't change its size
-* Fixed crash with Quibble where driver would try to use AVX2 before Windows had enabled it
-
-v1.7.4 (2020-08-23):
-* Fixed issue when running compressed EXEs
-* Changed build system to cmake
-* Upgraded zstd to version 1.4.5
-* Added support for FSCTL_GET_RETRIEVAL_POINTERS
-* Miscellaneous bug fixes
-
-v1.7.3 (2020-05-24):
-* Fixed crash when sending file change notifications
-* Improved symlink handling with LXSS
-* Added support for undocumented flag SL_IGNORE_READONLY_ATTRIBUTE
-* Fixed corruption caused by edge case, where address allocated and freed in same flush
-* Improved handling of free space tree
-* Improved handling of very full volumes
-* Fixed spurious warnings raised by GCC 10 static analyser
-* Replaced multiplications and divisions with bit shift operations where appropriate
-* Fixed combobox stylings in shell extension
-
-v1.7.2 (2020-04-10):
-* Added more fixes for booting from Btrfs on Windows 10
-* Fixed occasional deadlock when deleting or closing files on Windows 10 1909
-* Fixed crash when reading large ADSes
-* Fixed occasional crash when writing files on RAID5/6
-* Miscellaneous bug fixes
-
-v1.7.1 (2020-03-02):
-* Fixed crash when reading beyond end of file
-* Fixed spurious checksum errors when doing unaligned read
-
-v1.7 (2020-02-26):
-* Added support for metadata_uuid incompat flag (Linux 5.0)
-* Added support for three- and four-disk RAID1 (Linux 5.5)
-* Added support for new checksum types: xxhash, sha256, blake2 (Linux 5.5)
-* Greatly increased checksumming speed
-* Greatly increased compression and decompression speed
-* Fixed bug causing incorrect free-space reporting when data is DUP
-* Fixed issue creating directories on LXSS when `case=dir` option set
-
-v1.6 (2020-02-04):
-* Added experimental (i.e. untested) ARM support (thanks to [DjArt](https://github.com/DjArt) for this)
-* Added fixes for booting from Btrfs on Windows 10
-* Volumes will now get remounted if changed while Windows is asleep or hibernating
-* Fixed corruption when mounting volume that hasn't been unmounted cleanly by Linux
-* Fixed crash when deleting subvolume
-
-v1.5 (2019-11-10):
-* More fixes for booting from Btrfs
-* Added virtual $Root directory (see "NoRootDir" below)
-* Added support for Windows XP
-* Added support for renaming alternative data streams
-* Added oplock support
-* Fixed potential deadlock on boot
-* Fixed possible crash on shutdown
-* Fixed a bunch of memory leaks
-* Many other miscellaneous bug fixes
-
-v1.4 (2019-08-31):
-* Added fragmentation percentage to property sheet
-* Added support for Windows Server 2003 and Windows Vista
-* Added pagefile support
-* Improved support for file locking
-* Added support for booting from Btrfs on Windows Server 2003 (see https://www.youtube.com/watch?v=-5E2CHmHEUs)
-* Fixed issue where driver could open same inode twice
-* Other miscellaneous bug fixes
-
-v1.3 (2019-06-10):
-* Added support for new rename and delete functions introduced to Windows 10
-* Added support for Windows 10's flag for case-sensitive directories
-* Changed free-space calculation method to be more like that of the Linux driver
-* Added more support for 128-bit file IDs
-* Fixed bug causing outdated root items
-* Fixed bug preventing writing to VHDs
-
-v1.2.1 (2019-05-06):
-* Reverted commit affecting the creation of streams
-
-v1.2 (2019-05-05):
-* Dramatic speed increase when opening many small files, such as with a Git repository
-* Fixed crash on surprise removals of removable devices
-* Added ability to change drive letters easily
-* No longer creates free-space cache for very small chunks, so as not to confuse the Linux driver
-* Fixed corruption when very large file created and then immediately deleted
-* Minor bug fixes
-
-v1.1 (2018-12-15):
-* Support for Zstd compression
-* Passthrough of Linux metadata to LXSS
-* Refactored shell extension
-* Fixed memory leaks
-* Many other bug fixes
-
-v1.0.2 (2018-05-19):
-* Minor bug fixes
-
-v1.0.1 (2017-10-15):
-* Fixed deadlock
-* Binaries now signed
-* Minor bug fixes
-
-v1.0 (2017-09-04):
-* First non-beta release!
-* Degraded mounts
-* New free space cache (compat_ro flag `free_space_cache`)
-* Shrinking and expanding of volumes
-* Registry options now re-read when changed, rather than just on startup
-* Improved balancing on very full filesystems
-* Fixed problem preventing user profile directory being stored on btrfs on Windows 8 and above
-* Better Plug and Play support
-* Miscellaneous bug fixes
-
-v0.10 (2017-05-02):
-* Reflink copy
-* Sending and receiving subvolumes
-* Group mappings (see Mappings section above)
-* Added commands for scripting etc. (see Commands section above)
-* Fixed an issue preventing mounting on non-PNP devices, such as VeraCrypt
-* Fixed an issue preventing new versions of LXSS from working
-* Fixed problem with the ordering of extent refs, which caused problems on Linux but wasn't picked up by `btrfs check`
-* Added support for reading compressed inline extents
-* Many miscellaneous bug fixes
-
-v0.9 (2017-03-05):
-* Scrubbing
-* TRIM/DISCARD
-* Better handling of multi-device volumes
-* Performance increases when reading from RAID filesystems
-* No longer lies about being NTFS, except when it has to
-* Volumes will now go readonly if there is an unrecoverable error, rather than blue-screening
-* Filesystems can now be created with Windows' inbuilt format.com
-* Zlib upgraded to version 1.2.11
-* Miscellaneous performance increases
-* Miscellaneous bug fixes
-
-v0.8 (2016-12-30):
-* Volume property sheet, for:
- * Balances
- * Adding and removing devices
- * Showing disk usage, i.e. the equivalent to `btrfs fi usage`
-* Checksums now calculated in parallel where appropriate
-* Creation of new filesystems, with mkbtrfs.exe
-* Plug and play support for RAID devices
-* Disk usage now correctly allocated to processes in taskmgr
-* Performance increases
-* Miscellaneous bug fixes
-
-v0.7 (2016-10-24):
-* Support for RAID5/6 (incompat flag `raid56`)
-* Seeding support
-* LXSS ("Ubuntu on Windows") support
-* Support for Windows Extended Attributes
-* Improved removable device support
-* Better snapshot support
-* Recovery from RAID checksum errors
-* Fixed issue where creating a lot of new files was taking a long time
-* Miscellaneous speed increases and bug fixes
-
-v0.6 (2016-08-21):
-* Compression support (both zlib and lzo)
-* Mixed groups support
-* No-holes support
-* Added inode property sheet to shell extension
-* Many more mount options (see below)
-* Better support for removable devices
-* Page file support
-* Many miscellaneous bug fixes
-
-v0.5 (2016-07-24):
-* Massive speed increases (from "sluggish" to "blistering")
-* Massive stability improvements
-* RAID support: RAID0, RAID1, and RAID10
-* Asynchronous reading and writing
-* Partition-less Btrfs volumes
-* Windows sparse file support
-* Object ID support
-* Beginnings of per-volume mount options
-* Security improvements
-* Notification improvements
-* Miscellaneous bug fixes
-
-v0.4 (2016-05-02):
-* Subvolume creation and deletion
-* Snapshots
-* Preallocation
-* Reparse points
-* Hard links
-* Plug and play
-* Free-space cache
-* Fix problems preventing volume from being shared over the network
-* Miscellaneous bug fixes
-
-v0.3 (2016-03-25):
-* Bug fixes:
- * Fixed crashes when metadata blocks were SINGLE, such as on SSDs
- * Fixed crash when splitting an internal tree
- * Fixed tree traversal failing when first item in tree had been deleted
- * Fixed emptying out of whole tree (probably only relevant to checksum tree)
- * Fixed "incorrect local backref count" message appearing in `btrfs check`
- * Miscellaneous other fixes
-* Added beginnings of shell extension, which currently only changes the icon of subvolumes
-
-v0.2 (2016-03-13):
-* Bug fix release:
- * Check memory allocations succeed
- * Check tree items are the size we're expecting
- * Added rollbacks, so failed operations are completely undone
- * Fixed driver claiming all unrecognized partitions (thanks Pierre Schweitzer)
- * Fixed deadlock within `CcCopyRead`
- * Fixed changing properties of a JPEG within Explorer
- * Lie about FS type, so UAC works
- * Many, many miscellaneous bug fixes
-* Rudimentary security support
-* Debug log support (see below)
-
-v0.1 (2016-02-21):
-* Initial alpha release.
-
-Debug log
----------
-
-WinBtrfs has three levels of debug messages: errors and FIXMEs, warnings, and traces.
-The release version of the driver only displays the errors and FIXMEs, which it logs
-via `DbgPrint`. You can view these messages via the Microsoft program DebugView, available
-at https://technet.microsoft.com/en-gb/sysinternals/debugview.
-
-If you want to report a problem, it'd be of great help if you could also attach a full
-debug log. To do this, you will need to use the debug versions of the drivers; copy the files
-in Debug\x64 or Debug\x86 into x64 or x86. You will also need to set the registry entries in
-HKLM\SYSTEM\CurrentControlSet\Services\btrfs:
-
-* `DebugLogLevel` (DWORD): 0 for no messages, 1 for errors and FIXMEs, 2 for warnings also,
-and 3 for absolutely everything, including traces.
-* `LogDevice` (string, optional): the serial device you want to output to, such as
-`\Device\Serial0`. This is probably only useful on virtual machines.
-* `LogFile` (string, optional): the file you wish to output to, if `LogDevice` isn't set.
-Bear in mind this is a kernel filename, so you'll have to prefix it with "\\??\\" (e.g.,
-"\\??\\C:\\btrfs.log"). It probably goes without saying, but don't store this on a volume the
-driver itself is using, or you'll cause an infinite loop.
-
-Mount options
--------------
-
-The driver will create subkeys in the registry under HKLM\SYSTEM\CurrentControlSet\Services\btrfs
-for each mounted filesystem, named after its UUID. If you're unsure which UUID refers to which
-volume, you can check using `btrfs fi show` on Linux. You can add per-volume mount options to this
-subkey, which will take effect on reboot. If a value is set in the key above this, it will use this
-by default.
-
-* `Ignore` (DWORD): set this to 1 to tell the driver not to attempt loading this filesystem. With the
-`Readonly` flag, this is probably redundant.
-
-* `Readonly` (DWORD): set this to 1 to tell the driver not to allow writing to this volume. This is
-the equivalent of the `ro` flag on Linux.
-
-* `Compress` (DWORD): set this to 1 to tell the driver to write files as compressed by default. This is
-the equivalent of the `compress` flag on Linux.
-
-* `CompressForce` (DWORD): set this to 1 to force compression, i.e. to ignore the `nocompress` inode
-flag and even attempt compression of incompressible files. This isn't a good idea, but is the equivalent
-of the `compress-force` flag on Linux.
-
-* `CompressType` (DWORD): set this to 1 to prefer zlib compression, 2 to prefer lzo compression, or 3
-to prefer zstd compression. The default is 0, which uses zstd or lzo compression if the incompat flags
-are set, and zlib otherwise.
-
-* `FlushInterval` (DWORD): the interval in seconds between metadata flushes. The default is 30, as on Linux -
-the parameter is called `commit` there.
-
-* `ZlibLevel` (DWORD): a number between -1 and 9, which determines how much CPU time is spent trying to
-compress files. You might want to fiddle with this if you have a fast CPU but a slow disk, or vice versa.
-The default is 3, which is the hard-coded value on Linux.
-
-* `MaxInline` (DWORD): the maximum size that will be allowed for "inline" files, i.e. those stored in the
-metadata. The default is 2048, which is also the default on modern versions of Linux - the parameter is
-called `max_inline` there. It will be clipped to the maximum value, which unless you've changed your node
-size will be a shade under 16 KB.
-
-* `SubvolId` (QWORD): the ID of the subvolume that we will attempt to mount as the root. If it doesn't
-exist, this parameter will be silently ignored. The subvolume ID can be found on the inode property
-sheet; it's in hex there, as opposed to decimal on the Linux tools. The default is whatever has been set
-via `btrfs subvolume set-default`; or, failing that, subvolume 5. The equivalent parameter on Linux is
-called `subvolid`.
-
-* `SkipBalance` (DWORD): set to 1 to tell the driver not to attempt resuming a balance which was running
-when the system last powered down. The default is 0. The equivalent parameter on Linux is `skip_balance`.
-
-* `NoPNP` (DWORD): useful for debugging only, this forces any volumes to appear rather than exposing them
-via the usual Plug and Play method.
-
-* `ZstdLevel` (DWORD): Zstd compression level, default 3.
-
-* `NoTrim` (DWORD): set this to 1 to disable TRIM support.
-
-* `AllowDegraded` (DWORD): set this to 1 to allow mounting a degraded volume, i.e. one with a device
-missing. You are strongly advised not to enable this unless you need to.
-
-* `NoRootDir` (DWORD): if you have changed your default subvolume, either natively or by a registry option,
-there will be a hidden directory called $Root which points to where the root would normally be. Set this
-value to 1 to prevent this appearing.
-
-* `NoDataCOW` (DWORD): set this to 1 to disable copy-on-write for new files. This is the equivalent of the
-`nodatacow` flag on Linux.
-
-Contact
--------
-
-I'd appreciate any feedback you might have, positive or negative:
-mark@harmstone.com.
-
-Copyright
----------
-
-This code contains portions of the following software:
-
-### Zlib
-
-  Copyright (C) 1995-2017 Jean-loup Gailly and Mark Adler
-
-  This software is provided 'as-is', without any express or implied
-  warranty.  In no event will the authors be held liable for any damages
-  arising from the use of this software.
-
-  Permission is granted to anyone to use this software for any purpose,
-  including commercial applications, and to alter it and redistribute it
-  freely, subject to the following restrictions:
-
-  1. The origin of this software must not be misrepresented; you must not
-     claim that you wrote the original software. If you use this software
-     in a product, an acknowledgment in the product documentation would be
-     appreciated but is not required.
-  2. Altered source versions must be plainly marked as such, and must not be
-     misrepresented as being the original software.
-  3. This notice may not be removed or altered from any source distribution.
-
-### LZO
-
-WinBtrfs contains portions of an early version of lzo, which is copyright 1996
-Markus Oberhumer. Modern versions are licensed under the GPL, but this was
-licensed under the LGPL, so I believe it is okay to use.
-
-### Zstd
-
-Copyright (c) 2016-present, Facebook, Inc. All rights reserved.
-
-Redistribution and use in source and binary forms, with or without modification,
-are permitted provided that the following conditions are met:
-
- * Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-
- * Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
-
- * Neither the name Facebook nor the names of its contributors may be used to
-   endorse or promote products derived from this software without specific
-   prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
-ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
-WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
-ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
-(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
-ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-### BLAKE2
-
-[https://github.com/BLAKE2/BLAKE2](https://github.com/BLAKE2/BLAKE2) (public domain)
-
-### SHA256
-
-[https://github.com/amosnier/sha-2](https://github.com/amosnier/sha-2) (public domain)
+| Command | What for |
+|---|---|
+| `subvolume` | `create`, `snapshot`, `list`, `delete` |
+| `filesystem` | `show`, `df`, `usage`, `label`, `resize`, `sync` |
+| `device` | `add`, `remove`, `usage`, `stats` |
+| `balance` | `start` (with filters and `convert`), `pause`, `resume`, `cancel`, `status` |
+| `scrub` | `start`, `cancel`, `resume`, `status` |
+| `send`, `receive` | whole and incremental streams, compatible with Linux |
+| `property` | `get`, `set`, `list`: `ro`, `label`, `compression` |
+| `reflink clone` | copies a file or folder without copying its data |
+| `inspect-internal rootid` | the ID of a path's subvolume |
+
+* `btrfs help` lists the commands and `btrfs <command> --help` their options. Commands can be
+  shortened (`btrfs fi us E:\`).
+* Devices are named by drive (`E:`), disk (`disk2`) or partition (`disk2p1`).
+* `btrfs send ... | btrfs receive ...` works in `cmd`. PowerShell before 7.4 damages what goes through
+  a pipe. Use `-f` there.
+
+`mkbtrfs` creates file systems. Run it without parameters to list its options.
+
+## Troubleshooting
+
+* To give a volume a drive letter or change it, open the Btrfs tab of its Properties in Explorer. Disk
+  Management doesn't show Btrfs volumes.
+* If nothing appears at all, other software for Linux file systems (Paragon's for example) may have
+  turned off automatic mounting. Uninstall it and run `automount enable` in `diskpart`.
+* To get a log from the driver, install a build made with `make BUILD_TYPE=Debug`. In the registry key
+  above, set `DebugLogLevel` to 1 (errors), 2 (warnings) or 3 (everything). Then set the string
+  `LogFile` to a file on another volume (`\??\C:\btrfs.log`) or `LogDevice` to a serial port
+  (`\Device\Serial0`).
+
+## Licence
+
+LGPL-3.0-or-later like the original, see [LICENSE](LICENSE). It also holds the licences of the code
+included. No code was taken from Linux or other GPL sources.
