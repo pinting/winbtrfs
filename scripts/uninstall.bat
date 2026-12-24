@@ -8,7 +8,6 @@ setlocal EnableExtensions DisableDelayedExpansion
 set "SELF_BAT=%~f0"
 set "SELF_ARGS="
 set "ELEVATED="
-set "SRC_DIR=%~dp0"
 if /I "%~1"=="--elevated" set "ELEVATED=1"
 
 net session >nul 2>&1
@@ -22,15 +21,18 @@ if errorlevel 1 (
     exit /b
 )
 
+set "INSTALL_DIR=%SystemDrive%\opt\bin"
 call :uninstall
-set "RC=%errorlevel%"
 rem the window that UAC opened closes at the end
 if defined ELEVATED pause
-exit /b %RC%
+if /I not "%~f0"=="%INSTALL_DIR%\uninstall-winbtrfs.bat" (
+    if exist "%INSTALL_DIR%\uninstall-winbtrfs.bat" del /F /Q "%INSTALL_DIR%\uninstall-winbtrfs.bat" >nul 2>&1
+    exit /b 0
+)
+rem the installed copy deletes itself: the goto ends the batch file, the line is already read
+(goto) 2>nul & del /F /Q "%~f0" & ver >nul
 
 :uninstall
-set "INSTALL_DIR=%SystemDrive%\opt\winbtrfs"
-
 echo Uninstalling WinBtrfs driver...
 for %%K in (0 1 2 3) do reg delete "HKCR\CLSID\{2690B74F-F353-422D-BB12-401581EEF8F%%K}" /f >nul 2>&1
 reg delete "HKCR\*\ShellEx\PropertySheetHandlers\WinBtrfs" /f >nul 2>&1
@@ -45,12 +47,19 @@ sc delete btrfs >nul 2>&1
 rem its device goes when the driver doesn't run any more: removing it from under mounted volumes can hang Windows
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v WinBtrfs /d "pnputil /remove-device ROOT\BTRFS\0000" /f >nul
 
+echo Removing installed WinBtrfs files from %INSTALL_DIR%...
+if exist "%INSTALL_DIR%\btrfs.exe" del /F /Q "%INSTALL_DIR%\btrfs.exe" >nul 2>&1
+
+echo Checking system PATH cleanup...
+powershell -NoProfile -Command ^
+    "$dir = $env:INSTALL_DIR.TrimEnd('\');" ^
+    "$other = @(Get-ChildItem -Path $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'uninstall-winluks.bat', 'uninstall-winext4.bat', 'uninstall-winbtrfs.bat' });" ^
+    "if ($other.Count -eq 0) {" ^
+    "  $cur = [Environment]::GetEnvironmentVariable('Path', 'Machine');" ^
+    "  if ($cur) { $parts = $cur -split ';' | Where-Object { $_ -ne '' };" ^
+    "    $kept = @($parts | Where-Object { $_.TrimEnd('\') -ine $dir });" ^
+    "    if ($kept.Count -ne $parts.Count) { [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'Machine'); Write-Host ('Removed ' + $dir + ' from system PATH.') } }" ^
+    "} else { Write-Host ('Kept ' + $dir + ' in PATH (other tools still installed).') }"
+
 echo WinBtrfs uninstallation complete. Restart Windows to unload btrfs.sys.
-if /I not "%SRC_DIR%"=="%INSTALL_DIR%\" (
-    rmdir /S /Q "%INSTALL_DIR%" >nul 2>&1
-    exit /b 0
-)
-rem the installed copy is in that folder, and goes once this script has ended
-cd /d "%SystemDrive%\"
-start "" /b cmd /c "ping -n 4 127.0.0.1 >nul & rmdir /S /Q %INSTALL_DIR%"
 exit /b 0

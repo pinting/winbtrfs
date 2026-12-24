@@ -745,6 +745,13 @@ void error_message(HWND hwnd, const char* msg) {
     MessageBoxW(hwnd, wmsg.c_str(), title.c_str(), MB_ICONERROR);
 }
 
+// Passes an error on to btrfs.exe.
+void return_error(const exception& e, LPWSTR error, ULONG len) {
+    auto msg = utf8_to_utf16(e.what());
+
+    lstrcpynW(error, msg.c_str(), (int)len);
+}
+
 ntstatus_error::ntstatus_error(NTSTATUS Status) : Status(Status) {
     _RtlNtStatusToDosError RtlNtStatusToDosError;
     HMODULE ntdll = LoadLibraryW(L"ntdll.dll");

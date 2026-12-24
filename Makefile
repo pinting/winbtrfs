@@ -25,7 +25,7 @@ all:
 		echo "The sources of zstd or zlib are missing: git submodule update --init" >&2; exit 1; }
 	cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/mingw-amd64.cmake -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DWITH_TEST=ON \
 		-DCMAKE_C_FLAGS="$(FLAGS)" -DCMAKE_CXX_FLAGS="$(FLAGS)" -S . -B $(BUILD)/tools >/dev/null
-	cmake --build $(BUILD)/tools --target shellbtrfs ubtrfs mkbtrfs test
+	cmake --build $(BUILD)/tools --target shellbtrfs ubtrfs mkbtrfs btrfs-cli test
 	cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/clang-mingw64.cmake -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
 		-DCMAKE_C_FLAGS="$(FLAGS) -fms-extensions -mllvm -trap-unreachable -Xclang -fasync-exceptions" \
 		-DCMAKE_CXX_FLAGS="$(FLAGS)" -S . -B $(BUILD)/driver >/dev/null
@@ -34,14 +34,14 @@ all:
 	[ -f $(CERT).key ] || openssl req -x509 -newkey rsa:2048 -nodes -keyout $(CERT).key -out $(CERT).crt \
 		-days 3650 -subj "/CN=WinBtrfs Test Signing" -addext basicConstraints=critical,CA:FALSE \
 		-addext keyUsage=critical,digitalSignature -addext extendedKeyUsage=codeSigning >/dev/null 2>&1
-	mkdir -p dist/amd64
-	for f in driver/btrfs.sys tools/shellbtrfs.dll tools/ubtrfs.dll tools/mkbtrfs.exe; do
+	mkdir -p dist
+	for f in driver/btrfs.sys tools/shellbtrfs.dll tools/ubtrfs.dll tools/mkbtrfs.exe tools/btrfs.exe; do
 		osslsigncode sign -certs $(CERT).crt -key $(CERT).key -n WinBtrfs -h sha256 -ph \
 			-in $(BUILD)/$$f -out $(BUILD)/signed.tmp >/dev/null
-		mv -f $(BUILD)/signed.tmp dist/amd64/$${f#*/}
+		mv -f $(BUILD)/signed.tmp dist/$${f#*/}
 	done
 	cp src/btrfs.inf src/btrfs-vol.inf scripts/install.bat scripts/uninstall.bat dist/
-	cd dist && sha256sum amd64/* btrfs.inf btrfs-vol.inf install.bat uninstall.bat
+	cd dist && sha256sum btrfs.sys btrfs.exe mkbtrfs.exe shellbtrfs.dll ubtrfs.dll btrfs.inf btrfs-vol.inf install.bat uninstall.bat
 
 clean:
 	rm -rf build dist

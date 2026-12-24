@@ -178,6 +178,9 @@ public:
     win_handle() {
     }
 
+    win_handle(const win_handle&) = delete;
+    win_handle& operator=(const win_handle&) = delete;
+
     win_handle(HANDLE nh) {
         h = nh;
     }
@@ -344,3 +347,4 @@ void wstring_sprintf(wstring& s, wstring fmt, ...);
 void command_line_to_args(LPWSTR cmdline, vector<wstring>& args);
 wstring utf8_to_utf16(string_view utf8);
 void error_message(HWND hwnd, const char* msg);
+void return_error(const exception& e, LPWSTR error, ULONG len);

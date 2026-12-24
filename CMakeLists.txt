@@ -354,6 +354,26 @@ endif()
 
 # --------------------------------------
 
+# btrfs.exe (its target can't have the driver's name)
+
+configure_file(src/cli/btrfs-cli.rc.in btrfs-cli.rc)
+
+add_executable(btrfs-cli src/cli/btrfs.cpp ${CMAKE_CURRENT_BINARY_DIR}/btrfs-cli.rc)
+
+if(MSVC)
+    set_property(TARGET btrfs-cli PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(btrfs-cli PUBLIC /EHsc)
+else()
+    target_link_options(btrfs-cli PUBLIC -static -static-libgcc -municode)
+    target_compile_options(btrfs-cli PUBLIC -Wall -Wno-expansion-to-defined -Wunused-parameter -Wtype-limits -Wextra)
+endif()
+
+target_compile_definitions(btrfs-cli PUBLIC UNICODE _UNICODE BTRFS_VERSION=L\"${PROJECT_VERSION}\")
+target_link_libraries(btrfs-cli ntdll advapi32)
+set_target_properties(btrfs-cli PROPERTIES OUTPUT_NAME btrfs)
+
+# --------------------------------------
+
 # test.exe
 
 if(WITH_TEST)
@@ -400,3 +420,4 @@ install(TARGETS btrfs DESTINATION bin)
 install(TARGETS shellbtrfs DESTINATION bin)
 install(TARGETS ubtrfs DESTINATION bin)
 install(TARGETS mkbtrfs DESTINATION bin)
+install(TARGETS btrfs-cli DESTINATION bin)

@@ -79,10 +79,12 @@ if defined ELEVATED pause
 exit /b %RC%
 
 :install
-set "INSTALL_DIR=%SystemDrive%\opt\winbtrfs"
+set "INSTALL_DIR=%SystemDrive%\opt\bin"
+set "SETUP_DIR=%INSTALL_DIR%\winbtrfs-setup"
+set "SETUP_FILES=btrfs.inf btrfs-vol.inf btrfs.sys shellbtrfs.dll ubtrfs.dll mkbtrfs.exe"
 set "SERVICE=HKLM\SYSTEM\CurrentControlSet\Services\btrfs"
 
-for %%F in (btrfs.inf btrfs-vol.inf amd64\btrfs.sys amd64\shellbtrfs.dll amd64\ubtrfs.dll amd64\mkbtrfs.exe uninstall.bat) do (
+for %%F in (%SETUP_FILES% btrfs.exe uninstall.bat) do (
     if not exist "%SRC_DIR%%%F" (
         echo Error: missing "%SRC_DIR%%%F"
         exit /b 1
@@ -117,18 +119,52 @@ set /a "FILE_MODE=0%FILE_MODE%, DIR_MODE=0%DIR_MODE%"
 call :test_signing || exit /b 1
 
 echo Installing WinBtrfs files to %INSTALL_DIR%...
-if not exist "%INSTALL_DIR%\amd64" mkdir "%INSTALL_DIR%\amd64"
+if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
 call :lock_dir "%INSTALL_DIR%" || exit /b 1
-if /I not "%SRC_DIR%"=="%INSTALL_DIR%\" (
-    for %%F in (btrfs.inf btrfs-vol.inf uninstall.bat) do copy /Y "%SRC_DIR%%%F" "%INSTALL_DIR%\%%F" >nul || exit /b 1
-    for %%F in (btrfs.sys shellbtrfs.dll ubtrfs.dll mkbtrfs.exe) do copy /Y "%SRC_DIR%amd64\%%F" "%INSTALL_DIR%\amd64\%%F" >nul || exit /b 1
+copy /Y "%SRC_DIR%btrfs.exe" "%INSTALL_DIR%\btrfs.exe" >nul || exit /b 1
+copy /Y "%SRC_DIR%uninstall.bat" "%INSTALL_DIR%\uninstall-winbtrfs.bat" >nul || exit /b 1
+call :install_driver
+set "RC=%errorlevel%"
+call :remove_dir "%SETUP_DIR%" %SETUP_FILES% btrfs-setup.inf btrfs.cat
+if not "%RC%"=="0" exit /b %RC%
+rem where it was installed before
+call :remove_dir "%SystemDrive%\opt\winbtrfs\amd64" btrfs.sys shellbtrfs.dll ubtrfs.dll mkbtrfs.exe
+call :remove_dir "%SystemDrive%\opt\winbtrfs" btrfs.inf btrfs-vol.inf btrfs.cat uninstall.bat
+
+rem the user, and Administrators, who own what elevated programs create
+for %%K in (Mappings GroupMappings) do for %%S in (%USER_SID% S-1-5-32-544) do (
+    reg add "%SERVICE%\%%K" /v %%S /t REG_DWORD /d %LINUX_UID% /f >nul || exit /b 1
 )
+rem (WinBtrfs' own default, Users are group 100, which it adds only if there is no GroupMappings)
+reg add "%SERVICE%\GroupMappings" /v S-1-5-32-545 /t REG_DWORD /d 100 /f >nul || exit /b 1
+
+reg add "%SERVICE%" /v DefaultFileMode /t REG_DWORD /d %FILE_MODE% /f >nul || exit /b 1
+reg add "%SERVICE%" /v DefaultDirMode /t REG_DWORD /d %DIR_MODE% /f >nul || exit /b 1
+reg add "%SERVICE%" /v AllowRemovable /t REG_DWORD /d %ALLOW_REMOVABLE% /f >nul || exit /b 1
+
+echo Checking system PATH...
+powershell -NoProfile -Command ^
+    "$dir = $env:INSTALL_DIR.TrimEnd('\');" ^
+    "$cur = [Environment]::GetEnvironmentVariable('Path', 'Machine');" ^
+    "$parts = @(); if ($cur) { $parts = $cur -split ';' | Where-Object { $_ -ne '' } };" ^
+    "$exists = $false; foreach ($p in $parts) { if ($p.TrimEnd('\') -ieq $dir) { $exists = $true; break } };" ^
+    "if (-not $exists) { [Environment]::SetEnvironmentVariable('Path', (($parts + $dir) -join ';'), 'Machine'); Write-Host ('Added ' + $dir + ' to system PATH.') } else { Write-Host ($dir + ' is already in system PATH.') }"
+if errorlevel 1 exit /b 1
+
+echo WinBtrfs installation complete. Restart Windows to start the driver.
+echo Uninstaller saved to %INSTALL_DIR%\uninstall-winbtrfs.bat
+exit /b 0
+
+rem Puts the driver and its tools into Windows, from a folder that only administrators can write to.
+:install_driver
+if not exist "%SETUP_DIR%" mkdir "%SETUP_DIR%"
+for %%F in (%SETUP_FILES%) do copy /Y "%SRC_DIR%%%F" "%SETUP_DIR%\%%F" >nul || exit /b 1
 
 rem Windows takes the volume devices' driver (btrfs-vol.inf) only with a catalog signed by somebody
 rem it trusts: a certificate made here, whose private key is deleted once the catalog is signed
 echo Signing the driver package...
 powershell -NoProfile -Command ^
-    "$ErrorActionPreference = 'Stop'; $dir = $env:INSTALL_DIR; $subject = 'CN=WinBtrfs on ' + $env:COMPUTERNAME;" ^
+    "$ErrorActionPreference = 'Stop'; $dir = $env:SETUP_DIR; $subject = 'CN=WinBtrfs on ' + $env:COMPUTERNAME;" ^
     "$tmp = Join-Path $env:TEMP ('btrfs-' + [guid]::NewGuid() + '.cat'); $cat = Join-Path $dir 'btrfs.cat';" ^
     "if (Test-Path $cat) { Remove-Item $cat };" ^
     "New-FileCatalog -Path $dir -CatalogFilePath $tmp -CatalogVersion 2.0 | Out-Null;" ^
@@ -146,16 +182,15 @@ if errorlevel 1 (
 echo Installing WinBtrfs driver via INF...
 rem left over from uninstall.bat if no administrator has logged on since: it would remove the device at the next logon
 reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v WinBtrfs /f >nul 2>&1
-pnputil /add-driver "%INSTALL_DIR%\btrfs-vol.inf" >nul
+pnputil /add-driver "%SETUP_DIR%\btrfs-vol.inf" >nul
 if errorlevel 1 (
     echo Error: Windows refused btrfs-vol.inf.
     exit /b 1
 )
 rem as a device driver's, the INF would have Windows ask for a restart right here: it needn't be one
-findstr /V /B "Class CatalogFile" "%INSTALL_DIR%\btrfs.inf" > "%INSTALL_DIR%\btrfs-setup.inf" || exit /b 1
+findstr /V /B "Class CatalogFile" "%SETUP_DIR%\btrfs.inf" > "%SETUP_DIR%\btrfs-setup.inf" || exit /b 1
 rem (no quotes around the path: with them InstallHinfSection does nothing, and says so nowhere)
-rundll32.exe setupapi.dll,InstallHinfSection DefaultInstall.NTamd64 128 %INSTALL_DIR%\btrfs-setup.inf
-del "%INSTALL_DIR%\btrfs-setup.inf"
+rundll32.exe setupapi.dll,InstallHinfSection DefaultInstall.NTamd64 128 %SETUP_DIR%\btrfs-setup.inf
 
 sc query btrfs >nul 2>&1
 if errorlevel 1 (
@@ -168,20 +203,19 @@ for %%F in (drivers\btrfs.sys shellbtrfs.dll ubtrfs.dll mkbtrfs.exe) do (
         exit /b 1
     )
 )
+exit /b 0
 
-rem the user, and Administrators, who own what elevated programs create
-for %%K in (Mappings GroupMappings) do for %%S in (%USER_SID% S-1-5-32-544) do (
-    reg add "%SERVICE%\%%K" /v %%S /t REG_DWORD /d %LINUX_UID% /f >nul || exit /b 1
+rem Removes the folder %1 with the files that are named after it, unless something else is in it.
+:remove_dir
+set "OLD_DIR=%~1"
+if not exist "%OLD_DIR%" exit /b 0
+:remove_next
+shift
+if not "%~1"=="" (
+    if exist "%OLD_DIR%\%~1" del /F /Q "%OLD_DIR%\%~1" >nul 2>&1
+    goto remove_next
 )
-rem (WinBtrfs' own default, Users are group 100, which it adds only if there is no GroupMappings)
-reg add "%SERVICE%\GroupMappings" /v S-1-5-32-545 /t REG_DWORD /d 100 /f >nul || exit /b 1
-
-reg add "%SERVICE%" /v DefaultFileMode /t REG_DWORD /d %FILE_MODE% /f >nul || exit /b 1
-reg add "%SERVICE%" /v DefaultDirMode /t REG_DWORD /d %DIR_MODE% /f >nul || exit /b 1
-reg add "%SERVICE%" /v AllowRemovable /t REG_DWORD /d %ALLOW_REMOVABLE% /f >nul || exit /b 1
-
-echo WinBtrfs installation complete. Restart Windows to start the driver.
-echo Uninstaller saved to %INSTALL_DIR%\uninstall.bat
+rmdir "%OLD_DIR%" >nul 2>&1
 exit /b 0
 
 rem Asks for LINUX_UID; %1 is what Enter means.

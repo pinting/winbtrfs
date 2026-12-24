@@ -22,5 +22,8 @@ EXPORTS
     SendSubvolW			PRIVATE
     RecvSubvolW			PRIVATE
     ResizeDeviceW		PRIVATE
+    SendStreamW			PRIVATE
+    ReceiveStreamW		PRIVATE
+    ReflinkFileW		PRIVATE
     ShowChangeDriveLetterW	PRIVATE
     MappingsTest		PRIVATE

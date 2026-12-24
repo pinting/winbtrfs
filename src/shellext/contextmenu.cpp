@@ -1623,6 +1623,19 @@ static void reflink_copy2(const wstring& srcfn, const wstring& destdir, const ws
     }
 }
 
+// For btrfs.exe: clones a file, or a folder with all that's in it, as destdir (which ends with a backslash) + destname,
+// and says what went wrong.
+extern "C" BOOL CALLBACK ReflinkFileW(LPCWSTR source, LPCWSTR destdir, LPCWSTR destname, LPWSTR error, ULONG error_len) {
+    try {
+        reflink_copy2(source, destdir, destname);
+    } catch (const exception& e) {
+        return_error(e, error, error_len);
+        return false;
+    }
+
+    return true;
+}
+
 extern "C" void CALLBACK ReflinkCopyW(HWND, HINSTANCE, LPWSTR lpszCmdLine, int) {
     vector<wstring> args;
 

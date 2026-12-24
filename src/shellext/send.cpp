@@ -557,119 +557,113 @@ extern "C" void CALLBACK SendSubvolGUIW(HWND hwnd, HINSTANCE, LPWSTR lpszCmdLine
     }
 }
 
-static void send_subvol(const wstring& subvol, const wstring& file, const wstring& parent, const vector<wstring>& clones) {
-    char* buf;
-    win_handle dirh, stream;
-    ULONG i;
-    btrfs_send_subvol* bss;
+static void write_stream(HANDLE stream, const void* data, DWORD len) {
+    DWORD written;
+
+    if (len > 0 && !WriteFile(stream, data, len, &written, nullptr)) // (nothing written to a pipe would look like its end)
+        throw last_error(GetLastError());
+}
+
+static HANDLE open_subvol(const wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+
+    if (h == INVALID_HANDLE_VALUE)
+        throw last_error(GetLastError());
+
+    return h;
+}
+
+// Several subvolumes can be sent as one stream: with a header only before the first, and an end only after the last.
+static void write_subvol(HANDLE stream, const wstring& subvol, const wstring& parent, const vector<wstring>& clones, bool first, bool last) {
+    win_handle dirh, parenth;
+    vector<win_handle> cloneh(clones.size());
+    vector<uint8_t> bssbuf(offsetof(btrfs_send_subvol, clones[0]) + (clones.size() * sizeof(HANDLE)));
+    vector<char> buf(SEND_BUFFER_LEN);
+    auto bss = (btrfs_send_subvol*)bssbuf.data();
     IO_STATUS_BLOCK iosb;
     NTSTATUS Status;
     btrfs_stream_header header;
     btrfs_cmd_header end;
 
-    buf = (char*)malloc(SEND_BUFFER_LEN);
+    dirh = open_subvol(subvol);
 
-    try {
-        dirh = CreateFileW(subvol.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-        if (dirh == INVALID_HANDLE_VALUE)
-            throw last_error(GetLastError());
-
-        stream = CreateFileW(file.c_str(), FILE_WRITE_DATA | DELETE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (stream == INVALID_HANDLE_VALUE)
-            throw last_error(GetLastError());
-
-        try {
-            size_t bss_size = offsetof(btrfs_send_subvol, clones[0]) + (clones.size() * sizeof(HANDLE));
-            bss = (btrfs_send_subvol*)malloc(bss_size);
-            memset(bss, 0, bss_size);
-
-            if (parent != L"") {
-                HANDLE parenth;
-
-                parenth = CreateFileW(parent.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-                if (parenth == INVALID_HANDLE_VALUE)
-                    throw last_error(GetLastError());
-
-                bss->parent = parenth;
-            } else
-                bss->parent = nullptr;
-
-            bss->num_clones = (ULONG)clones.size();
-
-            for (i = 0; i < bss->num_clones; i++) {
-                HANDLE h;
-
-                h = CreateFileW(clones[i].c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-                if (h == INVALID_HANDLE_VALUE) {
-                    auto le = GetLastError();
-                    ULONG j;
-
-                    for (j = 0; j < i; j++) {
-                        CloseHandle(bss->clones[j]);
-                    }
-
-                    if (bss->parent) CloseHandle(bss->parent);
-
-                    throw last_error(le);
-                }
-
-                bss->clones[i] = h;
-            }
-
-            Status = NtFsControlFile(dirh, nullptr, nullptr, nullptr, &iosb, FSCTL_BTRFS_SEND_SUBVOL, bss, (ULONG)bss_size, nullptr, 0);
-
-            for (i = 0; i < bss->num_clones; i++) {
-                CloseHandle(bss->clones[i]);
-            }
-
-            if (bss->parent) CloseHandle(bss->parent);
-
-            if (!NT_SUCCESS(Status))
-                throw ntstatus_error(Status);
-
-            memcpy(header.magic, BTRFS_SEND_STREAM_MAGIC, sizeof(header.magic));
-            header.version = 1;
-
-            if (!WriteFile(stream, &header, sizeof(header), nullptr, nullptr))
-                throw last_error(GetLastError());
-
-            do {
-                Status = NtFsControlFile(dirh, nullptr, nullptr, nullptr, &iosb, FSCTL_BTRFS_READ_SEND_BUFFER, nullptr, 0, buf, SEND_BUFFER_LEN);
-
-                if (NT_SUCCESS(Status)) {
-                    if (!WriteFile(stream, buf, (DWORD)iosb.Information, nullptr, nullptr))
-                        throw last_error(GetLastError());
-                }
-            } while (NT_SUCCESS(Status));
-
-            if (Status != STATUS_END_OF_FILE)
-                throw ntstatus_error(Status);
-
-            end.len = 0;
-            end.cmd = BTRFS_SEND_C_END;
-            end.crc = 0x9dc96c50;
-
-            if (!WriteFile(stream, &end, sizeof(end), nullptr, nullptr))
-                throw last_error(GetLastError());
-
-            SetEndOfFile(stream);
-        } catch (...) {
-            FILE_DISPOSITION_INFO fdi;
-
-            fdi.DeleteFile = true;
-
-            Status = NtSetInformationFile(stream, &iosb, &fdi, sizeof(FILE_DISPOSITION_INFO), FileDispositionInformation);
-            if (!NT_SUCCESS(Status))
-                throw ntstatus_error(Status);
-
-            throw;
-        }
-    } catch (...) {
-        free(buf);
-        throw;
+    if (parent != L"") {
+        parenth = open_subvol(parent);
+        bss->parent = parenth;
     }
 
-    free(buf);
+    bss->num_clones = (ULONG)clones.size();
+
+    for (size_t i = 0; i < clones.size(); i++) {
+        cloneh[i] = open_subvol(clones[i]);
+        bss->clones[i] = cloneh[i];
+    }
+
+    Status = NtFsControlFile(dirh, nullptr, nullptr, nullptr, &iosb, FSCTL_BTRFS_SEND_SUBVOL, bss, (ULONG)bssbuf.size(), nullptr, 0);
+    if (!NT_SUCCESS(Status))
+        throw ntstatus_error(Status);
+
+    if (first) {
+        memcpy(header.magic, BTRFS_SEND_STREAM_MAGIC, sizeof(header.magic));
+        header.version = 1;
+
+        write_stream(stream, &header, sizeof(header));
+    }
+
+    do {
+        Status = NtFsControlFile(dirh, nullptr, nullptr, nullptr, &iosb, FSCTL_BTRFS_READ_SEND_BUFFER, nullptr, 0, buf.data(), SEND_BUFFER_LEN);
+
+        if (NT_SUCCESS(Status))
+            write_stream(stream, buf.data(), (DWORD)iosb.Information);
+    } while (NT_SUCCESS(Status));
+
+    if (Status != STATUS_END_OF_FILE)
+        throw ntstatus_error(Status);
+
+    if (last) {
+        end.len = 0;
+        end.cmd = BTRFS_SEND_C_END;
+        end.crc = 0x9dc96c50;
+
+        write_stream(stream, &end, sizeof(end));
+    }
+}
+
+static void send_subvol(const wstring& subvol, const wstring& file, const wstring& parent, const vector<wstring>& clones) {
+    win_handle stream;
+    IO_STATUS_BLOCK iosb;
+
+    stream = CreateFileW(file.c_str(), FILE_WRITE_DATA | DELETE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (stream == INVALID_HANDLE_VALUE)
+        throw last_error(GetLastError());
+
+    try {
+        write_subvol(stream, subvol, parent, clones, true, true);
+        SetEndOfFile(stream);
+    } catch (...) {
+        FILE_DISPOSITION_INFO fdi;
+
+        fdi.DeleteFile = true;
+
+        NTSTATUS Status = NtSetInformationFile(stream, &iosb, &fdi, sizeof(FILE_DISPOSITION_INFO), FileDispositionInformation);
+        if (!NT_SUCCESS(Status))
+            throw ntstatus_error(Status);
+
+        throw;
+    }
+}
+
+// For btrfs.exe: writes a subvolume to a file or a pipe, and says what went wrong.
+extern "C" BOOL CALLBACK SendStreamW(HANDLE stream, LPCWSTR subvol, LPCWSTR parent, const LPCWSTR* clones, ULONG num_clones,
+                                     BOOL first, BOOL last, LPWSTR error, ULONG error_len) {
+    try {
+        write_subvol(stream, subvol, parent ? parent : L"", vector<wstring>(clones, clones + num_clones), first, last);
+    } catch (const exception& e) {
+        return_error(e, error, error_len);
+        return false;
+    }
+
+    return true;
 }
 
 extern "C" void CALLBACK SendSubvolW(HWND, HINSTANCE, LPWSTR lpszCmdLine, int) {

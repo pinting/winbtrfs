@@ -41,6 +41,7 @@ public:
         stransid = 0;
         num_received = 0;
         hwnd = nullptr;
+        on_subvol = nullptr;
         cache.clear();
     }
 
@@ -50,6 +51,7 @@ public:
     }
 
     void Open(HWND hwnd, const wstring& file, const wstring& path, bool quiet);
+    void Receive(HANDLE stream, const wstring& path, bool once, void (CALLBACK* on_subvol)(LPCWSTR name, BOOL snapshot));
     DWORD recv_thread();
     INT_PTR CALLBACK RecvProgressDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
 
@@ -74,7 +76,8 @@ private:
     void close_handles();
     void finish_subvol();
     void discard();
-    void do_recv(const win_handle& f, uint64_t* pos, uint64_t size, const win_handle& parent);
+    bool do_recv(HANDLE f, uint64_t* pos, uint64_t size, const win_handle& parent);
+    void recv_all(HANDLE f, bool once);
 
     HANDLE dir, master, thread, lastwritefile;
     HWND hwnd;
@@ -84,5 +87,6 @@ private:
     uint64_t stransid;
     uint8_t subvol_uuid[BTRFS_UUID_SIZE];
     bool running, cancelling;
+    void (CALLBACK* on_subvol)(LPCWSTR name, BOOL snapshot);
     vector<subvol_cache> cache;
 };

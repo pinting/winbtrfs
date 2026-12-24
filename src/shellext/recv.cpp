@@ -141,6 +141,9 @@ void BtrfsRecv::cmd_subvol(btrfs_cmd_header* cmd, uint8_t* data, const win_handl
 
     auto nameu = utf8_to_utf16(name);
 
+    if (on_subvol)
+        on_subvol(nameu.c_str(), false);
+
     size_t bcslen = offsetof(btrfs_create_subvol, name[0]) + (nameu.length() * sizeof(WCHAR));
     bcs = (btrfs_create_subvol*)malloc(bcslen);
 
@@ -239,6 +242,9 @@ void BtrfsRecv::cmd_snapshot(btrfs_cmd_header* cmd, uint8_t* data, const win_han
     this->stransid = *gen;
 
     auto nameu = utf8_to_utf16(name);
+
+    if (on_subvol)
+        on_subvol(nameu.c_str(), true);
 
     memcpy(bfs.uuid, parent_uuid, BTRFS_UUID_SIZE);
     bfs.ctransid = *parent_transid;
@@ -1260,13 +1266,44 @@ void BtrfsRecv::finish_subvol() {
     num_received++;
 }
 
-void BtrfsRecv::do_recv(const win_handle& f, uint64_t* pos, uint64_t size, const win_handle& parent) {
+// Reads len bytes, or what is left of the stream, and returns how many. A pipe gives them in pieces.
+static ULONG read_stream(HANDLE f, void* data, ULONG len) {
+    ULONG got = 0;
+
+    while (got < len) {
+        DWORD n;
+
+        if (!ReadFile(f, (uint8_t*)data + got, len - got, &n, nullptr)) {
+            auto le = GetLastError();
+
+            if (le == ERROR_BROKEN_PIPE || le == ERROR_HANDLE_EOF)
+                break;
+
+            throw string_error(IDS_RECV_READFILE_FAILED, le, format_message(le).c_str());
+        }
+
+        if (n == 0)
+            break;
+
+        got += n;
+    }
+
+    return got;
+}
+
+// Receives one stream, up to its end command; returns false if there is none.
+bool BtrfsRecv::do_recv(HANDLE f, uint64_t* pos, uint64_t size, const win_handle& parent) {
     try {
         btrfs_stream_header header;
         bool ended = false;
+        ULONG got;
 
-        if (!ReadFile(f, &header, sizeof(btrfs_stream_header), nullptr, nullptr))
-            throw string_error(IDS_RECV_READFILE_FAILED, GetLastError(), format_message(GetLastError()).c_str());
+        got = read_stream(f, &header, sizeof(btrfs_stream_header));
+        if (got == 0)
+            return false;
+
+        if (got < sizeof(btrfs_stream_header))
+            throw string_error(IDS_RECV_NOT_A_SEND_STREAM);
 
         *pos += sizeof(btrfs_stream_header);
 
@@ -1293,12 +1330,8 @@ void BtrfsRecv::do_recv(const win_handle& f, uint64_t* pos, uint64_t size, const
             progress = (ULONG)((float)*pos * 65536.0f / (float)size);
             SendMessageW(GetDlgItem(hwnd, IDC_RECV_PROGRESS), PBM_SETPOS, progress, 0);
 
-            if (!ReadFile(f, &cmd, sizeof(btrfs_cmd_header), nullptr, nullptr)) {
-                if (GetLastError() != ERROR_HANDLE_EOF)
-                    throw string_error(IDS_RECV_READFILE_FAILED, GetLastError(), format_message(GetLastError()).c_str());
-
+            if (read_stream(f, &cmd, sizeof(btrfs_cmd_header)) < sizeof(btrfs_cmd_header))
                 break;
-            }
 
             *pos += sizeof(btrfs_cmd_header);
 
@@ -1313,8 +1346,8 @@ void BtrfsRecv::do_recv(const win_handle& f, uint64_t* pos, uint64_t size, const
 
             try {
                 if (data) {
-                    if (!ReadFile(f, data, cmd.len, nullptr, nullptr))
-                        throw string_error(IDS_RECV_READFILE_FAILED, GetLastError(), format_message(GetLastError()).c_str());
+                    if (read_stream(f, data, cmd.len) < cmd.len)
+                        throw string_error(IDS_RECV_FILE_TRUNCATED);
 
                     *pos += cmd.len;
                 }
@@ -1435,7 +1468,7 @@ void BtrfsRecv::do_recv(const win_handle& f, uint64_t* pos, uint64_t size, const
 
         if (cancelling && !ended) {
             discard();
-            return;
+            return true;
         }
 
         if (!ended)
@@ -1446,6 +1479,29 @@ void BtrfsRecv::do_recv(const win_handle& f, uint64_t* pos, uint64_t size, const
         discard();
         throw;
     }
+
+    return true;
+}
+
+// Receives the streams of a file or a pipe, or only the first one.
+void BtrfsRecv::recv_all(HANDLE f, bool once) {
+    LARGE_INTEGER size;
+    uint64_t pos = 0;
+
+    if (GetFileType(f) != FILE_TYPE_DISK)
+        size.QuadPart = INT64_MAX; // a pipe: it's over when it is
+    else if (!GetFileSizeEx(f, &size))
+        throw string_error(IDS_RECV_GETFILESIZEEX_FAILED, GetLastError(), format_message(GetLastError()).c_str());
+
+    win_handle parent = CreateFileW(dirpath.c_str(), FILE_ADD_SUBDIRECTORY | FILE_ADD_FILE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS, nullptr);
+    if (parent == INVALID_HANDLE_VALUE)
+        throw string_error(IDS_RECV_CANT_OPEN_PATH, dirpath.c_str(), GetLastError(), format_message(GetLastError()).c_str());
+
+    if (!do_recv(f, &pos, size.QuadPart, parent))
+        throw string_error(IDS_RECV_NOT_A_SEND_STREAM);
+
+    while (!once && !cancelling && do_recv(f, &pos, size.QuadPart, parent)) { }
 }
 
 #if defined(_X86_) || defined(_AMD64_)
@@ -1476,8 +1532,6 @@ static void check_cpu() {
 #endif
 
 DWORD BtrfsRecv::recv_thread() {
-    LARGE_INTEGER size;
-    uint64_t pos = 0;
     bool b = true;
 
     running = true;
@@ -1487,19 +1541,7 @@ DWORD BtrfsRecv::recv_thread() {
         if (f == INVALID_HANDLE_VALUE)
             throw string_error(IDS_RECV_CANT_OPEN_FILE, funcname, streamfile.c_str(), GetLastError(), format_message(GetLastError()).c_str());
 
-        if (!GetFileSizeEx(f, &size))
-            throw string_error(IDS_RECV_GETFILESIZEEX_FAILED, GetLastError(), format_message(GetLastError()).c_str());
-
-        {
-            win_handle parent = CreateFileW(dirpath.c_str(), FILE_ADD_SUBDIRECTORY | FILE_ADD_FILE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS, nullptr);
-            if (parent == INVALID_HANDLE_VALUE)
-                throw string_error(IDS_RECV_CANT_OPEN_PATH, dirpath.c_str(), GetLastError(), format_message(GetLastError()).c_str());
-
-            do {
-                do_recv(f, &pos, size.QuadPart, parent);
-            } while (pos < (uint64_t)size.QuadPart && !cancelling);
-        }
+        recv_all(f, false);
     } catch (const exception& e) {
         if (!hwnd) { // RecvSubvolW says what went wrong
             running = false;
@@ -1633,6 +1675,33 @@ void BtrfsRecv::Open(HWND hwnd, const wstring& file, const wstring& path, bool q
         if (DialogBoxParamW(module, MAKEINTRESOURCEW(IDD_RECV_PROGRESS), hwnd, stub_RecvProgressDlgProc, (LPARAM)this) <= 0)
             throw last_error(GetLastError());
     }
+}
+
+void BtrfsRecv::Receive(HANDLE stream, const wstring& path, bool once, void (CALLBACK* on_subvol)(LPCWSTR name, BOOL snapshot)) {
+    dirpath = path;
+    subvolpath = L"";
+    this->on_subvol = on_subvol;
+
+#if defined(_X86_) || defined(_AMD64_)
+    check_cpu();
+#endif
+
+    recv_all(stream, once);
+}
+
+// For btrfs.exe: receives what a file or a pipe has, and says what went wrong.
+extern "C" BOOL CALLBACK ReceiveStreamW(HANDLE stream, LPCWSTR path, BOOL once, void (CALLBACK* on_subvol)(LPCWSTR name, BOOL snapshot),
+                                        LPWSTR error, ULONG error_len) {
+    try {
+        BtrfsRecv br;
+
+        br.Receive(stream, path, once, on_subvol);
+    } catch (const exception& e) {
+        return_error(e, error, error_len);
+        return false;
+    }
+
+    return true;
 }
 
 extern "C" void CALLBACK RecvSubvolGUIW(HWND hwnd, HINSTANCE, LPWSTR lpszCmdLine, int) {
