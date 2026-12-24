@@ -4353,6 +4353,14 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
     name.Length = name.MaximumLength = bmn->namelen;
     name.Buffer = bmn->name;
 
+    // so that no commit happens in between
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+
+    if (parfileref->deleted) {
+        Status = STATUS_FILE_DELETED;
+        goto end;
+    }
+
     Status = find_file_in_dir(&name, parfcb, &subvol, &inode, &dc, true);
     if (!NT_SUCCESS(Status) && Status != STATUS_OBJECT_NAME_NOT_FOUND) {
         ERR("find_file_in_dir returned %08lx\n", Status);
@@ -4563,12 +4571,38 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
     fcb->subvol->root_item.ctransid = Vcb->superblock.generation;
     fcb->subvol->root_item.ctime = now;
 
+    /* Somebody may have created a file of this name since we looked, or deleted the directory (which takes fileref_lock).
+     * From here on, nobody can. */
+    ExAcquireResourceExclusiveLite(&parfcb->nonpaged->dir_children_lock, true);
+
+    if (parfileref->deleted)
+        Status = STATUS_FILE_DELETED;
+    else
+        Status = find_file_in_dir(&name, parfcb, &subvol, &inode, &dc, true);
+
+    if (Status != STATUS_OBJECT_NAME_NOT_FOUND) {
+        ExReleaseResourceLite(&parfcb->nonpaged->dir_children_lock);
+
+        if (NT_SUCCESS(Status))
+            Status = STATUS_OBJECT_NAME_COLLISION;
+        else if (Status != STATUS_FILE_DELETED)
+            ERR("find_file_in_dir returned %08lx\n", Status);
+
+        reap_fileref(Vcb, fileref);
+        reap_fcb(fcb);
+        release_fcb_lock(Vcb);
+        ExReleaseResourceLite(&Vcb->fileref_lock);
+        goto end;
+    }
+
     // no rollback machinery, as this is the only thing that can fail
     Status = add_dir_child(parfileref->fcb, fcb->inode, false, &utf8, &name,
                            fcb->type, &dc, NULL);
     if (!NT_SUCCESS(Status)) {
+        ExReleaseResourceLite(&parfcb->nonpaged->dir_children_lock);
         ERR("add_dir_child returned %08lx\n", Status);
-        free_fileref(fileref);
+        reap_fileref(Vcb, fileref);
+        reap_fcb(fcb);
         release_fcb_lock(Vcb);
         ExReleaseResourceLite(&Vcb->fileref_lock);
         goto end;
@@ -4582,9 +4616,8 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
     fileref->dc = dc;
     dc->fileref = fileref;
 
-    ExAcquireResourceExclusiveLite(&parfileref->fcb->nonpaged->dir_children_lock, true);
     InsertTailList(&parfileref->children, &fileref->list_entry);
-    ExReleaseResourceLite(&parfileref->fcb->nonpaged->dir_children_lock);
+    ExReleaseResourceLite(&parfcb->nonpaged->dir_children_lock);
 
     increase_fileref_refcount(parfileref);
 
@@ -4624,6 +4657,7 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
     Status = STATUS_SUCCESS;
 
 end:
+    ExReleaseResourceLite(&Vcb->tree_lock);
     ExFreePool(utf8.Buffer);
 
     return Status;
