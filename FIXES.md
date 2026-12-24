@@ -106,6 +106,7 @@ image after the test.
 | `19223f19` | A file was left longer by a write to its end that failed, with zeros or a part of the data there. | The extents were rolled back, the size wasn't. | Code review, B28 |
 | `36b99183` | A reparse point set through a handle to a stream emptied the file and replaced the stream's data. One that couldn't be written left the file empty. | The target was written to the handle's own stream; the emptying was undone without the cache and the size. | Code review, F37 |
 | `25782783` | Space allocated for an empty file (as programs do before they write a file) was lost for good, and `btrfs check` found errors, if the file was closed and opened again before anything was written to it. This also happened when such a file was deleted. | open_fcb didn't load the extents of a file whose size is 0. New ones took their place, and the old ones kept their references. | F44 |
+| `925d5e3d` | Scrub said that all was well, though files without checksums (nodatacow) had sectors that one of the disks couldn't read. They were lost if the other disk failed. RAID5 and RAID6 weren't affected. | Only data with checksums was read. The rest is now read as well, and what can't be read is written again from another copy. | B29 |
 
 ## Crashes and hangs
 
