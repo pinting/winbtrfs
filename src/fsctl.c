@@ -1391,7 +1391,9 @@ static NTSTATUS set_inode_info(PFILE_OBJECT FileObject, void* data, ULONG length
             goto end;
         }
 
-        fcb->inode_item.flags = bsii->flags;
+        /* Only the flags we know. Linux refuses a whole leaf if an inode in it has others, and what's in the upper half
+         * (fs-verity) goes with items that the file has or hasn't: Explorer's copy sends the flags of the source. */
+        fcb->inode_item.flags = (fcb->inode_item.flags & ~(uint64_t)BTRFS_INODE_SETTABLE) | (bsii->flags & BTRFS_INODE_SETTABLE);
 
         if (fcb->inode_item.flags & BTRFS_INODE_NODATACOW)
             fcb->inode_item.flags |= BTRFS_INODE_NODATASUM;
