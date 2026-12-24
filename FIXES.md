@@ -165,6 +165,7 @@ image after the test.
 | `96d7b58f` | Sending a subvolume that was deleted at the same moment could crash Windows. | The subvolumes weren't kept in memory between their check and the start of the send. | Code review, B19 |
 | `1f8f10af` | Removing or shrinking a device during a scrub crashed Windows. | Both keep their chunks in lists through the same member, and only a balance looked whether a scrub was running. | Code review, B18 |
 | `c0040cdb` | Closing a subvolume's handle during a send could hang for good. | The send cleared the event that tells it to stop, just before it waited for it. | Code review |
+| `2ca57c25` | A program that received a subvolume and freed its memory at the wrong moment could crash Windows. | FSCTL_BTRFS_FIND_SUBVOL wrote the path to the program's own address, not through the system's buffer. | Code review |
 
 ## Wrong results
 
