@@ -3343,6 +3343,15 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
         goto end;
     }
 
+    // a folder can't be moved into itself: it would be its own parent, and have no path (whoever looked for its name
+    // would do so forever)
+    for (file_ref* fr = related; fr; fr = fr->parent) {
+        if (fr == fileref) {
+            Status = STATUS_INVALID_PARAMETER;
+            goto end;
+        }
+    }
+
     if (oldfileref) {
         bool may_delete;
 
