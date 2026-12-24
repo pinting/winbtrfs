@@ -6442,7 +6442,7 @@ static NTSTATUS __stdcall drv_power(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP 
         PoStartNextPowerIrp(Irp);
 
         if (vde->detached) { // (see drv_pnp)
-            Status = STATUS_NO_SUCH_DEVICE;
+            Status = IrpSp->MinorFunction == IRP_MN_SET_POWER ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE; // set-power mustn't fail
             Irp->IoStatus.Status = Status;
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
             goto exit;
