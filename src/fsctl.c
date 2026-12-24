@@ -4619,6 +4619,8 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
     if (!parccb->user_set_write_time)
         queue_notification_fcb(parfileref, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED, NULL);
 
+    free_fileref(fileref); // the commit still has a reference
+
     Status = STATUS_SUCCESS;
 
 end:
