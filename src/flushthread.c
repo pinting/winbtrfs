@@ -7900,11 +7900,11 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
 
     InitializeListHead(&batchlist);
 
-    // find_next_item and find_prev_item answer false both at the end of a tree and when the next
-    // block can't be read (for want of memory, say), and their callers take it for the end: a walk
-    // that the commit makes - updating the free space tree, dropping a chunk - then rewrites part
-    // of what it should. Nobody else walks the trees meanwhile (we hold tree_lock exclusively), so
-    // a walk that stopped early since now fails the commit before the superblock is written.
+    // find_next_item answers false both at the end of a tree and when the next block can't be read (for
+    // want of memory, say), as the reference counts are 0 both for what isn't there and for what can't be
+    // looked up. What the commit makes of it - updating the free space tree, dropping a chunk, freeing an
+    // extent - is wrong then. Nobody else reads the trees meanwhile (we hold tree_lock exclusively), so any
+    // block that can't be read from now on fails the commit before the superblock is written.
     Vcb->tree_load_failed = false;
 
 #ifdef DEBUG_FLUSH_TIMES

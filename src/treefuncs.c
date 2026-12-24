@@ -248,16 +248,10 @@ static NTSTATUS do_load_tree2(device_extension* Vcb, tree_holder* th, uint8_t* b
 }
 
 __attribute__((nonnull(1,2,3)))
-NTSTATUS do_load_tree(device_extension* Vcb, tree_holder* th, root* r, tree* t, tree_data* td, PIRP Irp) {
+static NTSTATUS read_tree(device_extension* Vcb, tree_holder* th, root* r, tree* t, tree_data* td, PIRP Irp) {
     NTSTATUS Status;
     uint8_t* buf;
     chunk* c;
-
-    if (th->address == 0 && Vcb->rolled_back) // a subvolume made after the last commit
-        return STATUS_FILE_INVALID;
-
-    if (r->dropped) // its blocks are free, and reap_fcb frees the root without looking for trees
-        return STATUS_FILE_DELETED;
 
     buf = ExAllocatePoolWithTag(PagedPool, Vcb->superblock.nodesize, ALLOC_TAG);
     if (!buf) {
@@ -292,6 +286,24 @@ NTSTATUS do_load_tree(device_extension* Vcb, tree_holder* th, root* r, tree* t, 
         ERR("do_load_tree2 returned %08lx\n", Status);
         return Status;
     }
+
+    return Status;
+}
+
+__attribute__((nonnull(1,2,3)))
+NTSTATUS do_load_tree(device_extension* Vcb, tree_holder* th, root* r, tree* t, tree_data* td, PIRP Irp) {
+    NTSTATUS Status;
+
+    if (th->address == 0 && Vcb->rolled_back) // a subvolume made after the last commit
+        return STATUS_FILE_INVALID;
+
+    if (r->dropped) // its blocks are free, and reap_fcb frees the root without looking for trees
+        return STATUS_FILE_DELETED;
+
+    Status = read_tree(Vcb, th, r, t, td, Irp);
+
+    if (!NT_SUCCESS(Status))
+        Vcb->tree_load_failed = true;
 
     return Status;
 }
@@ -764,7 +776,6 @@ NTSTATUS get_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension*
         Status = do_load_tree(Vcb, &td->treeholder, t->parent->root, t->parent, td, Irp);
         if (!NT_SUCCESS(Status)) {
             ERR("do_load_tree returned %08lx\n", Status);
-            Vcb->tree_load_failed = true;
             return Status;
         }
     }
@@ -783,7 +794,6 @@ NTSTATUS get_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension*
             Status = do_load_tree(Vcb, &fi->treeholder, t->parent->root, t, fi, Irp);
             if (!NT_SUCCESS(Status)) {
                 ERR("do_load_tree returned %08lx\n", Status);
-                Vcb->tree_load_failed = true;
                 return Status;
             }
         }
@@ -890,7 +900,6 @@ NTSTATUS get_prev_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension*
         Status = do_load_tree(Vcb, &td->treeholder, t->parent->root, t->parent, td, Irp);
         if (!NT_SUCCESS(Status)) {
             ERR("do_load_tree returned %08lx\n", Status);
-            Vcb->tree_load_failed = true;
             return Status;
         }
     }
@@ -906,7 +915,6 @@ NTSTATUS get_prev_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension*
             Status = do_load_tree(Vcb, &li->treeholder, t->parent->root, t, li, Irp);
             if (!NT_SUCCESS(Status)) {
                 ERR("do_load_tree returned %08lx\n", Status);
-                Vcb->tree_load_failed = true;
                 return Status;
             }
         }

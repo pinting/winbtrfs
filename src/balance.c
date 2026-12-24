@@ -1161,6 +1161,8 @@ static NTSTATUS balance_metadata_chunk(device_extension* Vcb, chunk* c, bool* ch
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
+    Vcb->tree_load_failed = false;
+
     searchkey.objectid = c->offset;
     searchkey.type = BTRFS_METADATA_ITEM_KEY;
     searchkey.offset = 0xffffffffffffffff;
@@ -1227,6 +1229,11 @@ static NTSTATUS balance_metadata_chunk(device_extension* Vcb, chunk* c, bool* ch
     Vcb->need_write = true;
 
 end:
+    if (NT_SUCCESS(Status) && Vcb->tree_load_failed) { // references may have been overlooked
+        ERR("a tree couldn't be read: not moving anything\n");
+        Status = STATUS_IO_DEVICE_ERROR;
+    }
+
     if (NT_SUCCESS(Status)) {
         Status = do_write(Vcb, NULL);
         if (!NT_SUCCESS(Status))
@@ -1862,6 +1869,8 @@ static NTSTATUS balance_data_chunk(device_extension* Vcb, chunk* c, bool* change
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
+    Vcb->tree_load_failed = false;
+
     searchkey.objectid = c->offset;
     searchkey.type = BTRFS_EXTENT_ITEM_KEY;
     searchkey.offset = 0xffffffffffffffff;
@@ -2280,6 +2289,11 @@ static NTSTATUS balance_data_chunk(device_extension* Vcb, chunk* c, bool* change
     Vcb->need_write = true;
 
 end:
+    if (NT_SUCCESS(Status) && Vcb->tree_load_failed) { // references may have been overlooked
+        ERR("a tree couldn't be read: not moving anything\n");
+        Status = STATUS_IO_DEVICE_ERROR;
+    }
+
     if (NT_SUCCESS(Status)) {
         // update extents in cache inodes before we flush
         le = Vcb->chunks.Flink;
