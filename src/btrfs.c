@@ -5123,9 +5123,11 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     Vcb->superblock.generation++;
     Vcb->superblock.incompat_flags |= BTRFS_FEATURE_INCOMPAT_MIXED_BACKREF;
 
-    if (Vcb->superblock.log_root != 0) {
-        FIXME("FIXME - replay transaction log (clearing for now)\n");
-        Vcb->superblock.log_root = 0;
+    // What programs on Linux had made safe with fsync since the last commit is only there, and Linux takes it in when
+    // it mounts the volume. We can't, and a commit of ours would end the log: so there's none.
+    if (Vcb->superblock.log_root != 0 && !Vcb->readonly) {
+        WARN("mounting read-only because there's a log that Linux has yet to replay\n");
+        Vcb->readonly = true;
     }
 
     switch (Vcb->superblock.csum_type) {
