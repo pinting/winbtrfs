@@ -2371,7 +2371,9 @@ void uninit(_In_ device_extension* Vcb) {
     leave_volume_device(Vcb);
 
     IoAcquireVpbSpinLock(&irql);
-    Vcb->Vpb->Flags &= ~VPB_MOUNTED;
+    // It may have been locked for the removal of a disk that came back at once. Windows refuses every open of a device
+    // whose VPB is locked, so nothing could be mounted there again.
+    Vcb->Vpb->Flags &= ~(VPB_MOUNTED | VPB_LOCKED);
     Vcb->Vpb->Flags |= VPB_DIRECT_WRITES_ALLOWED;
     Vcb->Vpb->DeviceObject = NULL;
     IoReleaseVpbSpinLock(irql);
