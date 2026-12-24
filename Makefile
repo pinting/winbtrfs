@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# Copyright (C) 2026 Dénes Tornyi
+#
+#   make          Build and test-sign the driver and its tools into dist/ (BUILD_TYPE=Debug)
+#
+#   make clean    Remove build/ and dist/
+
+SHELL := bash
+.SHELLFLAGS := -euo pipefail -c
+.ONESHELL:
+.SILENT:
+
+BUILD_TYPE ?= Release
+BUILD := build/$(BUILD_TYPE)
+CERT := build/test-signing
+
+# The driver is built by Clang (see clang-mingw64.cmake), the rest by GCC. The compilers of some
+# distributions lack things it needs, which src/mingw-compat.h adds.
+FLAGS := -idirafter /usr/x86_64-w64-mingw32/include/ddk -include $(CURDIR)/src/mingw-compat.h
+
+.PHONY: all clean
+
+all:
+	[ -f src/zstd/lib/zstd.h ] && [ -f src/zlib/zlib.h ] || {
+		echo "The sources of zstd or zlib are missing: git submodule update --init" >&2; exit 1; }
+	cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/mingw-amd64.cmake -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DWITH_TEST=ON \
+		-DCMAKE_C_FLAGS="$(FLAGS)" -DCMAKE_CXX_FLAGS="$(FLAGS)" -S . -B $(BUILD)/tools >/dev/null
+	cmake --build $(BUILD)/tools --target shellbtrfs ubtrfs mkbtrfs test
+	cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/clang-mingw64.cmake -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
+		-DCMAKE_C_FLAGS="$(FLAGS) -fms-extensions -mllvm -trap-unreachable -Xclang -fasync-exceptions" \
+		-DCMAKE_CXX_FLAGS="$(FLAGS)" -S . -B $(BUILD)/driver >/dev/null
+	cmake --build $(BUILD)/driver --target btrfs
+	# Windows loads a test-signed driver with test signing on (bcdedit /set testsigning on)
+	[ -f $(CERT).key ] || openssl req -x509 -newkey rsa:2048 -nodes -keyout $(CERT).key -out $(CERT).crt \
+		-days 3650 -subj "/CN=WinBtrfs Test Signing" -addext basicConstraints=critical,CA:FALSE \
+		-addext keyUsage=critical,digitalSignature -addext extendedKeyUsage=codeSigning >/dev/null 2>&1
+	mkdir -p dist/amd64
+	for f in driver/btrfs.sys tools/shellbtrfs.dll tools/ubtrfs.dll tools/mkbtrfs.exe; do
+		osslsigncode sign -certs $(CERT).crt -key $(CERT).key -n WinBtrfs -h sha256 -ph \
+			-in $(BUILD)/$$f -out $(BUILD)/signed.tmp >/dev/null
+		mv -f $(BUILD)/signed.tmp dist/amd64/$${f#*/}
+	done
+	cp src/btrfs.inf src/btrfs-vol.inf scripts/install.bat scripts/uninstall.bat dist/
+	cd dist && sha256sum amd64/* btrfs.inf btrfs-vol.inf install.bat uninstall.bat
+
+clean:
+	rm -rf build dist
