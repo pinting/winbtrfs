@@ -837,7 +837,8 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
             fcb->type = BTRFS_FT_REG_FILE;
     }
 
-    no_data = fcb->inode_item.size == 0 || (fcb->type != BTRFS_FT_REG_FILE && fcb->type != BTRFS_FT_SYMLINK);
+    // (an empty file can have extents: space that has been allocated beyond its end)
+    no_data = fcb->type != BTRFS_FT_REG_FILE && fcb->type != BTRFS_FT_SYMLINK;
 
     while (true) {
         bool end;
