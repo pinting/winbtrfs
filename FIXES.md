@@ -185,6 +185,7 @@ image after the test.
 | `fbee01a1` | A subvolume could be made in a folder that had just been deleted. | create_subvol looked before it had tree_lock, and not again. | Code review |
 | `2727ad88` | A folder moved into itself (`move x x\y`) hung every program that used the volume, with a processor busy until a reset. | It became its own parent, and building its name never ended. Nothing checked where the new parent is. | F37, F44 |
 | `29a71289` | Each time a program opened a symlink's target through the link, a few hundred bytes of the kernel's memory were gone until the volume was unmounted. A deleted link's structures stayed, too. | open_file2 released the link on failure only. STATUS_REPARSE is a success to NT_SUCCESS, though nothing was opened. | F44 |
+| `f25af523` | Scrub crashed Windows (0x7E) on a RAID5 or RAID6 if a sector couldn't be read in the free space beside a tree block, and that block had to be repaired, too. | The bitmap of the sectors with checksums was only set up for data. For metadata, whatever was on the stack was used. | B29 |
 
 ## Wrong results
 
