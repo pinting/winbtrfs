@@ -6179,6 +6179,107 @@ static NTSTATUS drop_chunk(device_extension* Vcb, chunk* c, LIST_ENTRY* batchlis
     return STATUS_SUCCESS;
 }
 
+/* Works out a part of a stripe from what the other disks have: "stripe" is the one that is missing or wrong, "bad" (RAID6
+ * only, else NO_STRIPE) one more that isn't to be trusted. offset and len are in sectors, offset from the stripe's start. */
+#define NO_STRIPE 0xffff
+
+static NTSTATUS partial_stripe_rebuild(device_extension* Vcb, chunk* c, uint64_t startoff, uint16_t parity, uint16_t stripe, uint16_t bad,
+                                       ULONG offset, ULONG len, uint8_t* dest) {
+    NTSTATUS Status;
+    ULONG readlen = len << Vcb->sector_shift;
+    uint64_t off = startoff + ((uint64_t)offset << Vcb->sector_shift);
+
+    if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5) {
+        uint16_t i;
+        uint8_t* scratch;
+
+        scratch = alloc_patiently(NonPagedPool, readlen);
+        if (!scratch) {
+            ERR("out of memory\n");
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        for (i = 0; i < c->chunk_item->num_stripes; i++) {
+            if (i != stripe) {
+                bool first = i == 0 || (stripe == 0 && i == 1);
+
+                if (!c->devices[i]->devobj) {
+                    ExFreePool(scratch);
+                    return STATUS_UNEXPECTED_IO_ERROR;
+                }
+
+                Status = sync_read_phys(c->devices[i]->devobj, c->devices[i]->fileobj, c->chunk_item->stripe[i].offset + off, readlen,
+                                        first ? dest : scratch, false);
+                if (!NT_SUCCESS(Status)) {
+                    ERR("sync_read_phys returned %08lx\n", Status);
+                    ExFreePool(scratch);
+                    return Status;
+                }
+
+                if (!first)
+                    do_xor(dest, scratch, readlen);
+            }
+        }
+
+        ExFreePool(scratch);
+    } else {
+        uint8_t* scratch;
+        uint16_t k, i, logstripe, error_stripe = 0, num_errors = 0;
+
+        scratch = alloc_patiently(NonPagedPool, (c->chunk_item->num_stripes + 2) * readlen);
+        if (!scratch) {
+            ERR("out of memory\n");
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        i = (parity + 1) % c->chunk_item->num_stripes;
+        logstripe = (c->chunk_item->num_stripes + c->chunk_item->num_stripes - 1 - parity + stripe) % c->chunk_item->num_stripes;
+
+        for (k = 0; k < c->chunk_item->num_stripes; k++) {
+            if (i != stripe) {
+                if (c->devices[i]->devobj && i != bad) {
+                    Status = sync_read_phys(c->devices[i]->devobj, c->devices[i]->fileobj, c->chunk_item->stripe[i].offset + off,
+                                            readlen, scratch + (k * readlen), false);
+                    if (!NT_SUCCESS(Status)) {
+                        ERR("sync_read_phys returned %08lx\n", Status);
+                        num_errors++;
+                        error_stripe = k;
+                    }
+                } else {
+                    num_errors++;
+                    error_stripe = k;
+                }
+
+                if (num_errors > 1) {
+                    ExFreePool(scratch);
+                    return STATUS_UNEXPECTED_IO_ERROR;
+                }
+            }
+
+            i = (i + 1) % c->chunk_item->num_stripes;
+        }
+
+        if (num_errors == 0 || error_stripe == c->chunk_item->num_stripes - 1) {
+            for (k = 0; k < c->chunk_item->num_stripes - 1; k++) {
+                if (k != logstripe) {
+                    if (k == 0 || (k == 1 && logstripe == 0))
+                        RtlCopyMemory(dest, scratch + (k * readlen), readlen);
+                    else
+                        do_xor(dest, scratch + (k * readlen), readlen);
+                }
+            }
+        } else {
+            raid6_recover2(scratch, c->chunk_item->num_stripes, readlen, logstripe, error_stripe, scratch + (c->chunk_item->num_stripes * readlen));
+
+            RtlCopyMemory(dest, scratch + (c->chunk_item->num_stripes * readlen), readlen);
+        }
+
+        ExFreePool(scratch);
+    }
+
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS partial_stripe_read(device_extension* Vcb, chunk* c, partial_stripe* ps, uint64_t startoff, uint16_t parity, ULONG offset, ULONG len) {
     NTSTATUS Status;
     ULONG sl = (ULONG)(c->chunk_item->stripe_len >> Vcb->sector_shift);
@@ -6205,106 +6306,10 @@ static NTSTATUS partial_stripe_read(device_extension* Vcb, chunk* c, partial_str
             }
         }
 
-        if (!rebuild) {
-            // read
-        } else if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID5) {
-            uint16_t i;
-            uint8_t* scratch;
-
-            scratch = alloc_patiently(NonPagedPool, readlen << Vcb->sector_shift);
-            if (!scratch) {
-                ERR("out of memory\n");
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-
-            for (i = 0; i < c->chunk_item->num_stripes; i++) {
-                if (i != stripe) {
-                    if (!c->devices[i]->devobj) {
-                        ExFreePool(scratch);
-                        return STATUS_UNEXPECTED_IO_ERROR;
-                    }
-
-                    if (i == 0 || (stripe == 0 && i == 1)) {
-                        Status = sync_read_phys(c->devices[i]->devobj, c->devices[i]->fileobj, c->chunk_item->stripe[i].offset + startoff + ((offset % sl) << Vcb->sector_shift),
-                                                readlen << Vcb->sector_shift, ps->data + (offset << Vcb->sector_shift), false);
-                        if (!NT_SUCCESS(Status)) {
-                            ERR("sync_read_phys returned %08lx\n", Status);
-                            ExFreePool(scratch);
-                            return Status;
-                        }
-                    } else {
-                        Status = sync_read_phys(c->devices[i]->devobj, c->devices[i]->fileobj, c->chunk_item->stripe[i].offset + startoff + ((offset % sl) << Vcb->sector_shift),
-                                                readlen << Vcb->sector_shift, scratch, false);
-                        if (!NT_SUCCESS(Status)) {
-                            ERR("sync_read_phys returned %08lx\n", Status);
-                            ExFreePool(scratch);
-                            return Status;
-                        }
-
-                        do_xor(ps->data + (offset << Vcb->sector_shift), scratch, readlen << Vcb->sector_shift);
-                    }
-                }
-            }
-
-            ExFreePool(scratch);
-        } else {
-            uint8_t* scratch;
-            uint16_t k, i, logstripe, error_stripe, num_errors = 0;
-
-            scratch = alloc_patiently(NonPagedPool, (c->chunk_item->num_stripes + 2) * readlen << Vcb->sector_shift);
-            if (!scratch) {
-                ERR("out of memory\n");
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-
-            i = (parity + 1) % c->chunk_item->num_stripes;
-            logstripe = (c->chunk_item->num_stripes + c->chunk_item->num_stripes - 1 - parity + stripe) % c->chunk_item->num_stripes;
-
-            for (k = 0; k < c->chunk_item->num_stripes; k++) {
-                if (i != stripe) {
-                    if (c->devices[i]->devobj) {
-                        Status = sync_read_phys(c->devices[i]->devobj, c->devices[i]->fileobj, c->chunk_item->stripe[i].offset + startoff + ((offset % sl) << Vcb->sector_shift),
-                                                readlen << Vcb->sector_shift, scratch + (k * readlen << Vcb->sector_shift), false);
-                        if (!NT_SUCCESS(Status)) {
-                            ERR("sync_read_phys returned %08lx\n", Status);
-                            num_errors++;
-                            error_stripe = k;
-                        }
-                    } else {
-                        num_errors++;
-                        error_stripe = k;
-                    }
-
-                    if (num_errors > 1) {
-                        ExFreePool(scratch);
-                        return STATUS_UNEXPECTED_IO_ERROR;
-                    }
-                }
-
-                i = (i + 1) % c->chunk_item->num_stripes;
-            }
-
-            if (num_errors == 0 || error_stripe == c->chunk_item->num_stripes - 1) {
-                for (k = 0; k < c->chunk_item->num_stripes - 1; k++) {
-                    if (k != logstripe) {
-                        if (k == 0 || (k == 1 && logstripe == 0)) {
-                            RtlCopyMemory(ps->data + (offset << Vcb->sector_shift), scratch + (k * readlen << Vcb->sector_shift),
-                                          readlen << Vcb->sector_shift);
-                        } else {
-                            do_xor(ps->data + (offset << Vcb->sector_shift), scratch + (k * readlen << Vcb->sector_shift),
-                                   readlen << Vcb->sector_shift);
-                        }
-                    }
-                }
-            } else {
-                raid6_recover2(scratch, c->chunk_item->num_stripes, readlen << Vcb->sector_shift, logstripe,
-                               error_stripe, scratch + (c->chunk_item->num_stripes * readlen << Vcb->sector_shift));
-
-                RtlCopyMemory(ps->data + (offset << Vcb->sector_shift), scratch + (c->chunk_item->num_stripes * readlen << Vcb->sector_shift),
-                              readlen << Vcb->sector_shift);
-            }
-
-            ExFreePool(scratch);
+        if (rebuild) {
+            Status = partial_stripe_rebuild(Vcb, c, startoff, parity, stripe, NO_STRIPE, offset % sl, readlen, ps->data + (offset << Vcb->sector_shift));
+            if (!NT_SUCCESS(Status))
+                return Status;
         }
 
         offset += readlen;
@@ -6312,6 +6317,147 @@ static NTSTATUS partial_stripe_read(device_extension* Vcb, chunk* c, partial_str
     }
 
     return STATUS_SUCCESS;
+}
+
+/* What a block of the stripe that isn't written now has to be, as the trees know it: a sector of data by its checksum, a
+ * tree block by its address and generation. */
+typedef struct {
+    uint64_t address;
+    uint64_t generation; // of a tree block, or 0
+    void* csum;
+} kept_block;
+
+static bool is_kept_block(device_extension* Vcb, uint8_t* data, const kept_block* kb) {
+    struct btrfs_header* th = (struct btrfs_header*)data;
+
+    if (kb->csum)
+        return check_sector_csum(Vcb, data, kb->csum);
+
+    return th->bytenr == kb->address && th->generation == kb->generation && check_tree_checksum(Vcb, th);
+}
+
+// Makes a block of the stripe right, if it isn't, with the help of the other disks.
+static void repair_kept_block(device_extension* Vcb, chunk* c, partial_stripe* ps, uint64_t startoff, uint16_t parity, ULONG offset, ULONG len,
+                              const kept_block* kb) {
+    ULONG sl = (ULONG)(c->chunk_item->stripe_len >> Vcb->sector_shift);
+    uint8_t* data = ps->data + (offset << Vcb->sector_shift);
+    uint16_t stripe = (parity + (offset / sl) + 1) % c->chunk_item->num_stripes;
+    uint8_t* buf;
+    bool repaired = false;
+
+    if (is_kept_block(Vcb, data, kb))
+        return;
+
+    buf = alloc_patiently(NonPagedPool, len << Vcb->sector_shift);
+    if (!buf) {
+        ERR("out of memory\n");
+        return;
+    }
+
+    if (NT_SUCCESS(partial_stripe_rebuild(Vcb, c, startoff, parity, stripe, NO_STRIPE, offset % sl, len, buf)))
+        repaired = is_kept_block(Vcb, buf, kb);
+
+    if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6) { // another disk may be wrong, too
+        for (uint16_t bad = 0; bad < c->chunk_item->num_stripes && !repaired; bad++) {
+            if (bad != stripe && NT_SUCCESS(partial_stripe_rebuild(Vcb, c, startoff, parity, stripe, bad, offset % sl, len, buf)))
+                repaired = is_kept_block(Vcb, buf, kb);
+        }
+    }
+
+    if (c->devices[stripe]->devobj && (repaired || kb->csum))
+        log_device_error(Vcb, c->devices[stripe], kb->csum ? BTRFS_DEV_STAT_CORRUPTION_ERRS : BTRFS_DEV_STAT_GENERATION_ERRS);
+
+    if (repaired) {
+        WARN("recovered %I64x, which was wrong on device %I64x\n", kb->address, c->devices[stripe]->devitem.devid);
+        RtlCopyMemory(data, buf, len << Vcb->sector_shift);
+    } else
+        ERR("unrecoverable error at %I64x\n", kb->address);
+
+    ExFreePool(buf);
+}
+
+/* A stripe is written as a whole, with new parity, although only a part of it is new. The rest comes from the disks, and one
+ * of them may have it wrong: a disk that was away has what was there before. Parity worked out from that would fit it, and
+ * the right data, which can still be worked out from the other disks and the old parity, would be lost for good. So the rest
+ * is checked, and put right, before anything is written. What the trees know nothing of can't be checked: files without
+ * checksums, and extents that have been allocated, but not written.
+ *
+ * The bits that are set in ps->bmp are the sectors that are kept. (Called during a commit, with tree_lock held.) */
+static void check_kept_sectors(device_extension* Vcb, chunk* c, partial_stripe* ps, uint64_t startoff, uint16_t parity) {
+    NTSTATUS Status;
+    struct btrfs_key searchkey;
+    traverse_ptr tp, next_tp;
+    kept_block kb;
+    uint64_t end = ps->address + ((uint64_t)ps->bmplen << Vcb->sector_shift);
+    ULONG node_sectors = Vcb->superblock.nodesize >> Vcb->sector_shift;
+
+    if (RtlAreBitsClear(&ps->bmp, 0, ps->bmplen))
+        return;
+
+    if (c->chunk_item->type & BTRFS_BLOCK_GROUP_DATA && Vcb->checksum_root) {
+        searchkey.objectid = BTRFS_EXTENT_CSUM_OBJECTID;
+        searchkey.type = BTRFS_EXTENT_CSUM_KEY;
+        searchkey.offset = ps->address;
+
+        kb.generation = 0;
+
+        Status = find_item(Vcb, Vcb->checksum_root, &tp, &searchkey, false, NULL);
+
+        while (NT_SUCCESS(Status)) {
+            if (tp.item->key.objectid == BTRFS_EXTENT_CSUM_OBJECTID && tp.item->key.type == BTRFS_EXTENT_CSUM_KEY) {
+                uint64_t item_end = tp.item->key.offset + ((uint64_t)(tp.item->size / Vcb->csum_size) << Vcb->sector_shift);
+
+                if (tp.item->key.offset >= end)
+                    break;
+
+                for (kb.address = max(ps->address, tp.item->key.offset); kb.address < min(end, item_end); kb.address += Vcb->superblock.sectorsize) {
+                    ULONG i = (ULONG)((kb.address - ps->address) >> Vcb->sector_shift);
+
+                    if (RtlCheckBit(&ps->bmp, i)) {
+                        kb.csum = tp.item->data + (((kb.address - tp.item->key.offset) >> Vcb->sector_shift) * Vcb->csum_size);
+                        repair_kept_block(Vcb, c, ps, startoff, parity, i, 1, &kb);
+                    }
+                }
+            }
+
+            if (!find_next_item(Vcb, &tp, &next_tp, false, NULL))
+                break;
+
+            tp = next_tp;
+        }
+    }
+
+    if (!(c->chunk_item->type & (BTRFS_BLOCK_GROUP_METADATA | BTRFS_BLOCK_GROUP_SYSTEM)))
+        return;
+
+    kb.csum = NULL;
+
+    for (ULONG i = 0; i + node_sectors <= ps->bmplen; i++) {
+        struct btrfs_extent_item* ei;
+
+        if (!RtlAreBitsSet(&ps->bmp, i, node_sectors))
+            continue;
+
+        kb.address = ps->address + ((uint64_t)i << Vcb->sector_shift);
+
+        searchkey.objectid = kb.address;
+        searchkey.type = BTRFS_METADATA_ITEM_KEY;
+        searchkey.offset = 0xffffffffffffffff;
+
+        Status = find_item(Vcb, Vcb->extent_root, &tp, &searchkey, false, NULL);
+        if (!NT_SUCCESS(Status) || tp.item->key.objectid != kb.address || tp.item->size < sizeof(struct btrfs_extent_item) ||
+            (tp.item->key.type != BTRFS_METADATA_ITEM_KEY && tp.item->key.type != BTRFS_EXTENT_ITEM_KEY))
+            continue;
+
+        ei = (struct btrfs_extent_item*)tp.item->data;
+
+        // a block of this commit isn't on the disks yet
+        if (ei->flags & BTRFS_EXTENT_FLAG_TREE_BLOCK && ei->generation != Vcb->superblock.generation) {
+            kb.generation = ei->generation;
+            repair_kept_block(Vcb, c, ps, startoff, parity, i, node_sectors, &kb);
+            i += node_sectors - 1;
+        }
+    }
 }
 
 // Whether the other disks make up for one that couldn't be written to
@@ -6392,6 +6538,7 @@ NTSTATUS flush_partial_stripe(device_extension* Vcb, chunk* c, partial_stripe* p
             uint64_t end = min(ps->address + ps_length, s->address + s->size);
 
             RtlZeroMemory(ps->data + start - ps->address, (ULONG)(end - start));
+            RtlClearBits(&ps->bmp, (ULONG)((start - ps->address) >> Vcb->sector_shift), (ULONG)((end - start) >> Vcb->sector_shift));
         } else if (s->address >= ps->address + ps_length)
             break;
 
@@ -6407,11 +6554,14 @@ NTSTATUS flush_partial_stripe(device_extension* Vcb, chunk* c, partial_stripe* p
             uint64_t end = min(ps->address + ps_length, s->address + s->size);
 
             RtlZeroMemory(ps->data + start - ps->address, (ULONG)(end - start));
+            RtlClearBits(&ps->bmp, (ULONG)((start - ps->address) >> Vcb->sector_shift), (ULONG)((end - start) >> Vcb->sector_shift));
         } else if (s->address >= ps->address + ps_length)
             break;
 
         le = le->Flink;
     }
+
+    check_kept_sectors(Vcb, c, ps, startoff, parity2);
 
     stripe = (parity2 + 1) % c->chunk_item->num_stripes;
 
