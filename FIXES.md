@@ -89,6 +89,7 @@ image after the test.
 | `657bebb7` | Shrinking a device after another one had been removed could remove it from the file system as well, or failed with "disk full". | A flag of the removal was still set. | Code review, B18 |
 | `4e40dd4c` | A balance went on writing after its volume had been dismounted while a file was open: over what the next mount, or a format, had written since. | Only the closing of the last file stopped it. | Code review, B18 |
 | `759445cc` | If a block of a tree couldn't be read when a file was opened, the file had zeros in place of all that came after it, and no error; a folder lacked names. What was in use could also be taken for free or trimmed, a balance could lose checksums, a send end early, and a new file get the number of another. | The error was taken for the end of the tree. | B16, B22 |
+| `fac1a67d` | A commit or a balance could go wrong if an extent's references couldn't be read. | They were taken for none. | Code review, B22 |
 
 ## Crashes and hangs
 
