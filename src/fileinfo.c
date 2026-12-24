@@ -1616,6 +1616,12 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
         return STATUS_INVALID_PARAMETER;
     }
 
+    // see rename_file_to_stream
+    if (ofr->fcb->inode_item.nlink > 1) {
+        WARN("not allowing a stream to replace the data of a file with several names\n");
+        return STATUS_INVALID_PARAMETER;
+    }
+
     dummyfcb = create_fcb(Vcb, PagedPool);
     if (!dummyfcb) {
         ERR("out of memory\n");
@@ -2173,6 +2179,12 @@ static NTSTATUS rename_file_to_stream(device_extension* Vcb, file_ref* fileref, 
 
     if (fileref->fcb->type != BTRFS_FT_REG_FILE)
         return STATUS_INVALID_PARAMETER;
+
+    // This fcb becomes the stream's. The filerefs of the file's other names would go on using it as the file's.
+    if (fileref->fcb->inode_item.nlink > 1) {
+        WARN("not allowing the data of a file with several names to become a stream\n");
+        return STATUS_INVALID_PARAMETER;
+    }
 
     fn.Buffer = &fri->FileName[1];
     fn.Length = fn.MaximumLength = (USHORT)(fri->FileNameLength - sizeof(WCHAR));
