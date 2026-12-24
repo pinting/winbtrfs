@@ -85,6 +85,9 @@ uint32_t mount_allow_degraded = 0;
 uint32_t mount_readonly = 0;
 uint32_t mount_no_root_dir = 0;
 uint32_t mount_nodatacow = 0;
+uint32_t mount_allow_removable = 1;
+uint32_t mount_file_mode = MODE_INHERIT;
+uint32_t mount_dir_mode = MODE_INHERIT;
 uint32_t no_pnp = 0;
 bool log_started = false;
 UNICODE_STRING log_device, log_file, registry_path;
@@ -4765,6 +4768,11 @@ static NTSTATUS check_mount_device(_In_ PDEVICE_OBJECT DeviceObject,
     }
 
     if (!check_superblock_checksum(sb)) {
+        Status = STATUS_SUCCESS;
+        goto end;
+    }
+
+    if (removable_refused(DeviceObject)) {
         Status = STATUS_SUCCESS;
         goto end;
     }

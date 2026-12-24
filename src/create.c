@@ -2043,6 +2043,21 @@ uint32_t inherit_mode(fcb* parfcb, bool is_dir) {
     return mode;
 }
 
+/* The permissions of what's created from Windows: those that the volume's options give (DefaultFileMode, DefaultDirMode),
+ * or else the directory's, less the right to execute a file. As on Linux, the setgid bit goes on to subdirectories. */
+uint32_t new_mode(fcb* parfcb, bool is_dir) {
+    uint32_t mode = inherit_mode(parfcb, is_dir);
+
+    if (parfcb && is_dir && parfcb->Vcb->options.dir_mode != MODE_INHERIT)
+        mode = (parfcb->Vcb->options.dir_mode & 0777) | (mode & S_ISGID);
+    else if (parfcb && !is_dir && parfcb->Vcb->options.file_mode != MODE_INHERIT)
+        mode = parfcb->Vcb->options.file_mode & 0777;
+    else if (!is_dir)
+        mode &= ~(S_IXUSR | S_IXGRP | S_IXOTH);
+
+    return mode;
+}
+
 static NTSTATUS file_create_parse_ea(fcb* fcb, FILE_FULL_EA_INFORMATION* ea) {
     NTSTATUS Status;
     LIST_ENTRY ealist, *le;
@@ -2402,7 +2417,7 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
     fcb->inode_item.block_group = 0;
     fcb->inode_item.nlink = 1;
     fcb->inode_item.gid = GID_NOBODY; // FIXME?
-    fcb->inode_item.mode = inherit_mode(parfileref->fcb, type == BTRFS_FT_DIR); // use parent's permissions by default
+    fcb->inode_item.mode = new_mode(parfileref->fcb, type == BTRFS_FT_DIR); // use parent's permissions by default
     fcb->inode_item.rdev = 0;
     fcb->inode_item.flags = 0;
     fcb->inode_item.sequence = 1;
@@ -2413,10 +2428,8 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
 
     if (type == BTRFS_FT_DIR)
         fcb->inode_item.mode |= S_IFDIR;
-    else {
+    else
         fcb->inode_item.mode |= S_IFREG;
-        fcb->inode_item.mode &= ~(S_IXUSR | S_IXGRP | S_IXOTH); // remove executable bit if not directory
-    }
 
     if (IrpSp->Flags & SL_OPEN_PAGING_FILE) {
         fcb->inode_item.flags = BTRFS_INODE_NODATACOW | BTRFS_INODE_NODATASUM | BTRFS_INODE_NOCOMPRESS;

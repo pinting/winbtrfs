@@ -971,7 +971,7 @@ static NTSTATUS create_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, vo
     rootfcb->inode_item.generation = Vcb->superblock.generation;
     rootfcb->inode_item.transid = Vcb->superblock.generation;
     rootfcb->inode_item.nlink = 1;
-    rootfcb->inode_item.mode = __S_IFDIR | inherit_mode(fileref->fcb, true);
+    rootfcb->inode_item.mode = __S_IFDIR | new_mode(fileref->fcb, true);
     rootfcb->inode_item.atime = rootfcb->inode_item.ctime = rootfcb->inode_item.mtime = rootfcb->inode_item.otime = now;
     rootfcb->inode_item.gid = GID_NOBODY;
 

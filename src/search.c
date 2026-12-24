@@ -307,6 +307,40 @@ static void register_fve_callback(PDEVICE_OBJECT devobj, PFILE_OBJECT fileobj,
     KeReleaseSpinLock(&fve_data_lock, irql);
 }
 
+/* Whether it's a disk that is made to be pulled out - on USB, FireWire or a card reader, or with a medium that can be
+ * changed - and the administrator chose not to have those mounted (AllowRemovable). */
+bool removable_refused(_In_ PDEVICE_OBJECT devobj) {
+    NTSTATUS Status;
+    STORAGE_PROPERTY_QUERY spq;
+    STORAGE_DEVICE_DESCRIPTOR sdd;
+    IO_STATUS_BLOCK iosb;
+    bool ret;
+
+    if (mount_allow_removable)
+        return false;
+
+    ret = devobj->Characteristics & FILE_REMOVABLE_MEDIA;
+
+    RtlZeroMemory(&spq, sizeof(spq));
+    spq.PropertyId = StorageDeviceProperty;
+    spq.QueryType = PropertyStandardQuery;
+
+    RtlZeroMemory(&sdd, sizeof(sdd));
+    Status = dev_ioctl(devobj, IOCTL_STORAGE_QUERY_PROPERTY, &spq, sizeof(spq), &sdd, sizeof(sdd), true, &iosb);
+
+    // (the strings that follow the structure don't fit: that's no error)
+    if (NT_SUCCESS(Status) && iosb.Information >= offsetof(STORAGE_DEVICE_DESCRIPTOR, RawPropertiesLength))
+        ret = ret || sdd.RemovableMedia || sdd.BusType == BusTypeUsb || sdd.BusType == BusType1394 ||
+              sdd.BusType == BusTypeSd || sdd.BusType == BusTypeMmc;
+    else
+        WARN("IOCTL_STORAGE_QUERY_PROPERTY returned %08lx\n", Status);
+
+    if (ret)
+        WARN("not mounting a removable disk (AllowRemovable is 0)\n");
+
+    return ret;
+}
+
 static bool test_vol(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
                      PUNICODE_STRING devpath, DWORD disk_num, DWORD part_num, uint64_t length,
                      bool fve_callback) {
@@ -400,7 +434,7 @@ static bool test_vol(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
                 ExFreePool(sb2);
             }
 
-            if (!fs_ignored(sb->fsid)) {
+            if (!fs_ignored(sb->fsid) && !removable_refused(DeviceObject)) {
                 DeviceObject->Flags &= ~DO_VERIFY_VOLUME;
                 add_volume_device(sb, devpath, length, disk_num, part_num);
             }

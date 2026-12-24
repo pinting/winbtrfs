@@ -695,7 +695,11 @@ typedef struct {
     bool allow_degraded;
     bool no_root_dir;
     bool nodatacow;
+    uint32_t file_mode; // of new files and directories
+    uint32_t dir_mode;
 } mount_options;
+
+#define MODE_INHERIT 0xffffffff // the permissions of the directory it's made in
 
 #define VCB_TYPE_FS         1
 #define VCB_TYPE_CONTROL    2
@@ -1232,6 +1236,9 @@ extern uint32_t mount_allow_degraded;
 extern uint32_t mount_readonly;
 extern uint32_t mount_no_root_dir;
 extern uint32_t mount_nodatacow;
+extern uint32_t mount_allow_removable;
+extern uint32_t mount_file_mode;
+extern uint32_t mount_dir_mode;
 extern uint32_t no_pnp;
 
 #ifndef __GNUC__
@@ -1400,6 +1407,7 @@ NTSTATUS __stdcall volume_notification(PVOID NotificationStructure, PVOID Contex
 void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lock) _Releases_exclusive_lock_(_Curr_->child_lock) _In_ volume_device_extension* vde,
                          _In_ volume_child* vc, _In_ bool skip_dev);
 bool should_ignore_volume_arrival(_In_ PDEVICE_OBJECT devobj);
+bool removable_refused(_In_ PDEVICE_OBJECT devobj);
 extern KSPIN_LOCK fve_data_lock;
 
 // in cache.c
@@ -1543,6 +1551,7 @@ NTSTATUS open_fileref_child(_Requires_lock_held_(_Curr_->tree_lock) _Requires_ex
 fcb* create_fcb(device_extension* Vcb, POOL_TYPE pool_type);
 NTSTATUS find_file_in_dir(PUNICODE_STRING filename, fcb* fcb, root** subvol, uint64_t* inode, dir_child** pdc, bool case_sensitive);
 uint32_t inherit_mode(fcb* parfcb, bool is_dir);
+uint32_t new_mode(fcb* parfcb, bool is_dir);
 file_ref* create_fileref(device_extension* Vcb);
 NTSTATUS open_fileref_by_inode(_Requires_exclusive_lock_held_(_Curr_->fcb_lock) device_extension* Vcb, root* subvol, uint64_t inode, file_ref** pfr, PIRP Irp);
 
