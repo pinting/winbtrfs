@@ -125,6 +125,21 @@ ERESOURCE log_lock;
 HANDLE serial_thread_handle = NULL;
 
 static void init_serial(bool first_time);
+
+/* What goes to the log file is written by a thread of its own, log_writer. Messages come from everywhere, also from paging
+ * I/O and from under the volume's locks: a write from there may never end, and then the volume hangs. */
+typedef struct {
+    LIST_ENTRY list_entry;
+    char text[1];
+} log_message;
+
+#define MAX_LOG_MESSAGES 4096 // waiting to be written; what comes on top is lost
+
+static LIST_ENTRY log_messages;
+static KSPIN_LOCK log_messages_lock;
+static KSEMAPHORE log_messages_waiting;
+static ULONG num_log_messages = 0, num_lost_log_messages = 0;
+static PKTHREAD log_writer_thread = NULL;
 #endif
 
 static NTSTATUS close_file(_In_ PFILE_OBJECT FileObject, _In_ PIRP Irp);
@@ -155,6 +170,69 @@ static NTSTATUS __stdcall dbg_completion(_In_ PDEVICE_OBJECT DeviceObject, _In_ 
 
 #define DEBUG_MESSAGE_LEN 1024
 
+static void queue_log_message(log_message* msg) {
+    KIRQL irql;
+    bool queued;
+
+    KeAcquireSpinLock(&log_messages_lock, &irql);
+
+    queued = num_log_messages < MAX_LOG_MESSAGES;
+
+    if (queued) {
+        InsertTailList(&log_messages, &msg->list_entry);
+        num_log_messages++;
+    } else
+        num_lost_log_messages++;
+
+    KeReleaseSpinLock(&log_messages_lock, irql);
+
+    if (queued)
+        KeReleaseSemaphore(&log_messages_waiting, IO_NO_INCREMENT, 1, false);
+    else
+        ExFreePool(msg);
+}
+
+_Function_class_(KSTART_ROUTINE)
+static void __stdcall log_writer(void* context) {
+    UNUSED(context);
+
+    while (true) {
+        log_message* msg;
+        ULONG lost;
+        KIRQL irql;
+        IO_STATUS_BLOCK iosb;
+        NTSTATUS Status;
+
+        KeWaitForSingleObject(&log_messages_waiting, Executive, KernelMode, false, NULL);
+
+        KeAcquireSpinLock(&log_messages_lock, &irql);
+
+        if (IsListEmpty(&log_messages)) { // DriverUnload
+            KeReleaseSpinLock(&log_messages_lock, irql);
+            break;
+        }
+
+        msg = CONTAINING_RECORD(RemoveHeadList(&log_messages), log_message, list_entry);
+        num_log_messages--;
+        lost = num_lost_log_messages;
+        num_lost_log_messages = 0;
+        KeReleaseSpinLock(&log_messages_lock, irql);
+
+        Status = ZwWriteFile(log_handle, NULL, NULL, NULL, &iosb, msg->text, (ULONG)strlen(msg->text), NULL, NULL);
+        if (!NT_SUCCESS(Status))
+            DbgPrint("failed to write to file - error %08lx\n", Status);
+
+        if (lost > 0) {
+            sprintf(msg->text, "(%lu messages are missing here)\n", lost);
+            ZwWriteFile(log_handle, NULL, NULL, NULL, &iosb, msg->text, (ULONG)strlen(msg->text), NULL, NULL);
+        }
+
+        ExFreePool(msg);
+    }
+
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
 #ifdef DEBUG_LONG_MESSAGES
 void _debug_message(_In_ const char* func, _In_ const char* file, _In_ unsigned int line, _In_ char* s, ...) {
 #else
@@ -165,16 +243,19 @@ void _debug_message(_In_ const char* func, _In_ char* s, ...) {
     NTSTATUS Status;
     PIRP Irp;
     va_list ap;
+    log_message* msg;
     char *buf2, *buf;
     read_context context;
     uint32_t length;
 
-    buf2 = ExAllocatePoolWithTag(NonPagedPool, DEBUG_MESSAGE_LEN, ALLOC_TAG);
+    msg = ExAllocatePoolWithTag(NonPagedPool, offsetof(log_message, text[0]) + DEBUG_MESSAGE_LEN, ALLOC_TAG);
 
-    if (!buf2) {
+    if (!msg) {
         DbgPrint("Couldn't allocate buffer in debug_message\n");
         return;
     }
+
+    buf2 = msg->text;
 
 #ifdef DEBUG_LONG_MESSAGES
     sprintf(buf2, "%p:%s:%s:%u:", (void*)PsGetCurrentThread(), func, file, line);
@@ -260,15 +341,8 @@ void _debug_message(_In_ const char* func, _In_ char* s, ...) {
 exit:
         IoFreeIrp(Irp);
     } else if (log_handle != NULL) {
-        IO_STATUS_BLOCK iosb;
-
-        length = (uint32_t)strlen(buf2);
-
-        Status = ZwWriteFile(log_handle, NULL, NULL, NULL, &iosb, buf2, length, NULL, NULL);
-
-        if (!NT_SUCCESS(Status)) {
-            DbgPrint("failed to write to file - error %08lx\n", Status);
-        }
+        queue_log_message(msg);
+        msg = NULL;
     }
 
 exit2:
@@ -276,8 +350,8 @@ exit2:
 
     va_end(ap);
 
-    if (buf2)
-        ExFreePool(buf2);
+    if (msg)
+        ExFreePool(msg);
 }
 #endif
 
@@ -366,6 +440,12 @@ static void __stdcall DriverUnload(_In_ PDRIVER_OBJECT DriverObject) {
 #ifdef _DEBUG
     if (comfo)
         ObDereferenceObject(comfo);
+
+    if (log_writer_thread) {
+        KeReleaseSemaphore(&log_messages_waiting, IO_NO_INCREMENT, 1, false);
+        KeWaitForSingleObject(log_writer_thread, Executive, KernelMode, false, NULL);
+        ObDereferenceObject(log_writer_thread);
+    }
 
     if (log_handle)
         ZwClose(log_handle);
@@ -6708,6 +6788,7 @@ static void init_logging() {
         char* dateline;
         LARGE_INTEGER time;
         TIME_FIELDS tf;
+        HANDLE writer;
 
         InitializeObjectAttributes(&oa, &log_file, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
 
@@ -6771,6 +6852,18 @@ static void init_logging() {
         if (!NT_SUCCESS(Status)) {
             ERR("ZwWriteFile returned %08lx\n", Status);
             goto end;
+        }
+
+        InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+
+        Status = PsCreateSystemThread(&writer, 0, &oa, NULL, NULL, log_writer, NULL);
+        if (NT_SUCCESS(Status)) {
+            ObReferenceObjectByHandle(writer, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (void**)&log_writer_thread, NULL);
+            ZwClose(writer);
+        } else { // nobody would ever write what is queued
+            DbgPrint("PsCreateSystemThread returned %08lx\n", Status);
+            ZwClose(log_handle);
+            log_handle = NULL;
         }
     }
 
@@ -6974,6 +7067,9 @@ NTSTATUS __stdcall DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_S
 
 #ifdef _DEBUG
     ExInitializeResourceLite(&log_lock);
+    InitializeListHead(&log_messages);
+    KeInitializeSpinLock(&log_messages_lock);
+    KeInitializeSemaphore(&log_messages_waiting, 0, MAXLONG);
 #endif
     ExInitializeResourceLite(&mapping_lock);
 
