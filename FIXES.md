@@ -65,7 +65,7 @@ image after the test.
 | `4a9c7cc5` | A sector that a disk couldn't read was an error for the program, though another disk, or a second copy, had it. A degraded RAID5/6 could return old data for what had just been written. | Only wrong checksums and missing disks were made up for, not read errors. | Code review, B16 |
 | `d4de6a35` | Removing a device from a file system could erase it with data still on it. | Nobody checked that all chunks had been moved off it. | Code review |
 | `abb1c951` | The TRIM after a balance could erase new data on an SSD. | The space of a chunk made since the last commit counted as free. | Code review |
-| `6e41e431` | The free space tree could get entries that didn't fit its counters when a chunk had just been made. | The walk over a new chunk's entries began at the last one of the chunk before. | Code review |
+| `6e41e431` | The free space tree could get entries that didn't fit its counters when a chunk had just been made. | The walk over a new chunk's entries began at the last one of the chunk before. | Code review, B24 |
 | `e5dead1b` | After a device was made bigger, new data could be placed behind its end. | The free space was entered from the new end on, not from the old one. | Code review |
 | `55be4381` | Extended attributes, an ACL or a reparse point that was too long made the volume read-only at the next commit, or was stored cut short. | The length was calculated in 16 bits, and wasn't checked. | Code review, F37 |
 | `9141ca51` | A file that had been overwritten had its old extended attributes again after a remount. | Their removal wasn't marked as a change. | Code review, F37 |
