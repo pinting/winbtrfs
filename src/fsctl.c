@@ -4376,6 +4376,7 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
     }
 
     fcb->Vcb = Vcb;
+    fcb->type = bmn->type; // SeAssignSecurityEx has to know whether it's a directory
 
     fcb->inode_item.generation = Vcb->superblock.generation;
     fcb->inode_item.transid = Vcb->superblock.generation;
@@ -4514,8 +4515,6 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
             fcb->hash = hash;
         }
     }
-
-    fcb->type = bmn->type;
 
     if (fcb->type == BTRFS_FT_DIR) {
         fcb->hash_ptrs = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY*) * 256, ALLOC_TAG);
