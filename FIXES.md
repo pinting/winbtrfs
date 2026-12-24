@@ -103,6 +103,8 @@ image after the test.
 | `c53cf633` | The data of a file with several names could be made a stream; the other names then showed the stream's data, or a deleted file. | The file's fcb became the stream's, but the other names' filerefs went on using it. It's refused now if the file has more than one name. | Code review, B27 |
 | `ecef4492` | A subvolume in a read-only subvolume could be renamed and deleted, which changed the read-only one. | Only the subvolume's own flag was looked at, though its name is in the other one. | Code review, B27 |
 | `6f70c50f` | Extended attributes could be set in a read-only subvolume, through a handle from before it was made read-only. | drv_set_ea didn't look at the flag. | Code review, B27 |
+| `19223f19` | A file was left longer by a write to its end that failed, with zeros or a part of the data there. | The extents were rolled back, the size wasn't. | Code review, B28 |
+| `36b99183` | A reparse point set through a handle to a stream emptied the file and replaced the stream's data. One that couldn't be written left the file empty. | The target was written to the handle's own stream; the emptying was undone without the cache and the size. | Code review, F37 |
 
 ## Crashes and hangs
 
@@ -267,3 +269,4 @@ image after the test.
 | `5814703b` | Changing a file's owner, mode or flags on a read-only volume reported success. | FSCTL_BTRFS_SET_INODE_INFO didn't look whether the volume is read-only. | Code review |
 | `1be48c0e` | The space used on each disk was wrong for RAID0, RAID10, RAID5 and RAID6 once a disk had been added. | get_usage took the number of stripes of the first chunk for all chunks of its type. | Code review |
 | `bb138937` | FSCTL_BTRFS_MKNOD refused names of one or two letters. | The request was compared with the padded size of its structure. | B26 |
+| `6cc0ee05` | The streams of a symlink or another reparse point couldn't be opened by name. | The name led to the link's target, also with FILE_OPEN_REPARSE_POINT. | F37 |
