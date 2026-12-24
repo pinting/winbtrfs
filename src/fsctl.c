@@ -4296,7 +4296,7 @@ static NTSTATUS mknod(device_extension* Vcb, PFILE_OBJECT FileObject, void* data
     if (!parfileref)
         return STATUS_INVALID_PARAMETER;
 
-    if (datalen < sizeof(btrfs_mknod))
+    if (datalen < offsetof(btrfs_mknod, name)) // (sizeof is padded: names of one or two letters were too short for it)
         return STATUS_INVALID_PARAMETER;
 
     bmn = (btrfs_mknod*)data;
