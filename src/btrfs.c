@@ -1696,7 +1696,7 @@ typedef struct {
     file_ref* fileref;
     ULONG filter_match;
     ULONG action;
-    PUNICODE_STRING stream;
+    UNICODE_STRING stream; // a copy, behind this struct: the stream may be gone when the work item runs
     PIO_WORKITEM work_item;
 } notification_fcb;
 
@@ -1708,7 +1708,7 @@ static void __stdcall notification_work_item(PDEVICE_OBJECT DeviceObject, PVOID 
 
     ExAcquireResourceSharedLite(&nf->fileref->fcb->Vcb->tree_lock, TRUE); // protect us from fileref being reaped
 
-    send_notification_fcb(nf->fileref, nf->filter_match, nf->action, nf->stream);
+    send_notification_fcb(nf->fileref, nf->filter_match, nf->action, nf->stream.Buffer ? &nf->stream : NULL);
 
     free_fileref(nf->fileref);
 
@@ -1726,7 +1726,7 @@ void queue_notification_fcb(_In_ file_ref* fileref, _In_ ULONG filter_match, _In
     if (shutting_down)
         return;
 
-    nf = ExAllocatePoolWithTag(PagedPool, sizeof(notification_fcb), ALLOC_TAG);
+    nf = ExAllocatePoolWithTag(PagedPool, sizeof(notification_fcb) + (stream ? stream->Length : 0), ALLOC_TAG);
     if (!nf) {
         ERR("out of memory\n");
         return;
@@ -1744,7 +1744,14 @@ void queue_notification_fcb(_In_ file_ref* fileref, _In_ ULONG filter_match, _In
     nf->fileref = fileref;
     nf->filter_match = filter_match;
     nf->action = action;
-    nf->stream = stream;
+    RtlZeroMemory(&nf->stream, sizeof(nf->stream));
+
+    if (stream) {
+        nf->stream.Buffer = (WCHAR*)&nf[1];
+        nf->stream.Length = nf->stream.MaximumLength = stream->Length;
+        RtlCopyMemory(nf->stream.Buffer, stream->Buffer, stream->Length);
+    }
+
     nf->work_item = work_item;
 
     IoQueueWorkItem(work_item, notification_work_item, DelayedWorkQueue, nf);
