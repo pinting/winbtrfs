@@ -2378,19 +2378,32 @@ static NTSTATUS get_object_id(PFILE_OBJECT FileObject, FILE_OBJECTID_BUFFER* buf
     return STATUS_SUCCESS;
 }
 
-void flush_fcb_caches(device_extension* Vcb) {
+/* Writes out what's cached of all files, and returns the first error. */
+NTSTATUS flush_fcb_caches(device_extension* Vcb) {
+    NTSTATUS Status = STATUS_SUCCESS;
     LIST_ENTRY* le;
 
     le = Vcb->all_fcbs.Flink;
     while (le != &Vcb->all_fcbs) {
         struct _fcb* fcb = CONTAINING_RECORD(le, struct _fcb, list_entry_all);
-        IO_STATUS_BLOCK iosb;
 
-        if (fcb->type != BTRFS_FT_DIR && !fcb->deleted)
+        if (fcb->type != BTRFS_FT_DIR && !fcb->deleted) {
+            IO_STATUS_BLOCK iosb = { .Status = STATUS_SUCCESS };
+
             CcFlushCache(&fcb->nonpaged->segment_object, NULL, 0, &iosb);
+
+            if (!NT_SUCCESS(iosb.Status)) {
+                ERR("inode %I64x: CcFlushCache returned %08lx\n", fcb->inode, iosb.Status);
+
+                if (NT_SUCCESS(Status))
+                    Status = iosb.Status;
+            }
+        }
 
         le = le->Flink;
     }
+
+    return Status;
 }
 
 // Lets go of the files of a volume that's going away. After the last handle to a file is closed, the

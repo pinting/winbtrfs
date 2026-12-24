@@ -554,13 +554,13 @@ end:
 /* Writes out the current transaction, so that what's been flushed is still there after a power
  * cut - the data on its own is of no use if the metadata doesn't refer to it yet. */
 NTSTATUS commit_for_flush(device_extension* Vcb, bool whole_volume, PIRP Irp) {
-    NTSTATUS Status = STATUS_SUCCESS;
+    NTSTATUS Status = STATUS_SUCCESS, flush_status = STATUS_SUCCESS;
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
     if (!Vcb->removing && !Vcb->readonly) {
         if (whole_volume)
-            flush_fcb_caches(Vcb);
+            flush_status = flush_fcb_caches(Vcb);
 
         if (Vcb->need_write) {
             Status = do_write(Vcb, Irp);
@@ -570,11 +570,12 @@ NTSTATUS commit_for_flush(device_extension* Vcb, bool whole_volume, PIRP Irp) {
 
             free_trees(Vcb);
         }
-    }
+    } else if (Vcb->readonly && Vcb->need_write) // a commit has failed: what it was to write is lost
+        Status = STATUS_MEDIA_WRITE_PROTECTED;
 
     ExReleaseResourceLite(&Vcb->tree_lock);
 
-    return Status;
+    return NT_SUCCESS(Status) ? flush_status : Status;
 }
 
 _Dispatch_type_(IRP_MJ_FLUSH_BUFFERS)
