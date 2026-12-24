@@ -2605,7 +2605,7 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
     NTSTATUS Status;
     struct btrfs_key searchkey;
     traverse_ptr tp;
-    bool b;
+    bool end_of_tree;
     uint64_t run_start, run_end, full_stripe_len, stripe;
     uint32_t max_read, num_sectors;
     ULONG errorlen;
@@ -2716,8 +2716,6 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
     }
 
     do {
-        traverse_ptr next_tp;
-
         if (tp.item->key.objectid >= run_end)
             break;
 
@@ -2798,11 +2796,10 @@ static NTSTATUS scrub_chunk_raid56_stripe_run(device_extension* Vcb, chunk* c, u
             }
         }
 
-        b = find_next_item(Vcb, &tp, &next_tp, false, NULL);
-
-        if (b)
-            tp = next_tp;
-    } while (b);
+        Status = advance_item(Vcb, &tp, &end_of_tree, NULL);
+        if (!NT_SUCCESS(Status))
+            goto end;
+    } while (!end_of_tree);
 
     context.stripes = ExAllocatePoolWithTag(PagedPool, sizeof(scrub_context_raid56_stripe) * c->chunk_item->num_stripes, ALLOC_TAG);
     if (!context.stripes) {
@@ -3077,7 +3074,7 @@ static NTSTATUS scrub_chunk_raid56(device_extension* Vcb, chunk* c, uint64_t* of
     NTSTATUS Status;
     struct btrfs_key searchkey;
     traverse_ptr tp;
-    bool b;
+    bool end_of_tree;
     uint64_t full_stripe_len, stripe, stripe_start = 0, stripe_end = 0, total_data = 0;
     ULONG num_extents = 0, num_parity_stripes = c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID6 ? 2 : 1;
 
@@ -3099,8 +3096,6 @@ static NTSTATUS scrub_chunk_raid56(device_extension* Vcb, chunk* c, uint64_t* of
     *changed = false;
 
     do {
-        traverse_ptr next_tp;
-
         if (tp.item->key.objectid >= c->offset + c->chunk_item->length)
             break;
 
@@ -3141,11 +3136,10 @@ static NTSTATUS scrub_chunk_raid56(device_extension* Vcb, chunk* c, uint64_t* of
                 break;
         }
 
-        b = find_next_item(Vcb, &tp, &next_tp, false, NULL);
-
-        if (b)
-            tp = next_tp;
-    } while (b);
+        Status = advance_item(Vcb, &tp, &end_of_tree, NULL);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    } while (!end_of_tree);
 
     if (*changed) {
         Status = scrub_chunk_raid56_stripe_run(Vcb, c, stripe_start, stripe_end);
@@ -3164,7 +3158,7 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
     NTSTATUS Status;
     struct btrfs_key searchkey;
     traverse_ptr tp;
-    bool b = false, tree_run = false;
+    bool end_of_tree, tree_run = false;
     ULONG type, num_extents = 0;
     uint64_t total_data = 0, tree_run_start = 0, tree_run_end = 0;
 
@@ -3204,8 +3198,6 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
     }
 
     do {
-        traverse_ptr next_tp;
-
         if (tp.item->key.objectid >= c->offset + c->chunk_item->length)
             break;
 
@@ -3279,7 +3271,7 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
 
                 if (Status != STATUS_NOT_FOUND) {
                     do {
-                        traverse_ptr next_tp2;
+                        bool end_of_tree;
 
                         if (tp2.item->key.type == BTRFS_EXTENT_CSUM_KEY) {
                             if (tp2.item->key.offset >= tp.item->key.objectid + size)
@@ -3299,9 +3291,14 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
                             }
                         }
 
-                        if (find_next_item(Vcb, &tp2, &next_tp2, false, NULL))
-                            tp2 = next_tp2;
-                        else
+                        Status = advance_item(Vcb, &tp2, &end_of_tree, NULL);
+                        if (!NT_SUCCESS(Status)) {
+                            ExFreePool(csum);
+                            ExFreePool(bmparr);
+                            goto end;
+                        }
+
+                        if (end_of_tree)
                             break;
                     } while (true);
                 }
@@ -3359,11 +3356,10 @@ static NTSTATUS scrub_chunk(device_extension* Vcb, chunk* c, uint64_t* offset, b
                 break;
         }
 
-        b = find_next_item(Vcb, &tp, &next_tp, false, NULL);
-
-        if (b)
-            tp = next_tp;
-    } while (b);
+        Status = advance_item(Vcb, &tp, &end_of_tree, NULL);
+        if (!NT_SUCCESS(Status))
+            goto end;
+    } while (!end_of_tree);
 
     if (tree_run) {
         Status = scrub_extent(Vcb, c, type, tree_run_start, (uint32_t)(tree_run_end - tree_run_start), NULL);

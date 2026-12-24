@@ -316,6 +316,7 @@ static NTSTATUS do_create_snapshot(device_extension* Vcb, PFILE_OBJECT parent, f
     }
 
     r->lastinode = subvol->lastinode;
+    r->lastinode_unknown = subvol->lastinode_unknown;
 
     if (!Vcb->uuid_root) {
         root* uuid_root;

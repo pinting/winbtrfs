@@ -61,9 +61,9 @@ static NTSTATUS remove_free_space_inode(device_extension* Vcb, uint64_t inode,
 
 NTSTATUS clear_free_space_cache(device_extension* Vcb, LIST_ENTRY* batchlist, PIRP Irp) {
     struct btrfs_key searchkey;
-    traverse_ptr tp, next_tp;
+    traverse_ptr tp;
     NTSTATUS Status;
-    bool b;
+    bool end;
 
     searchkey.objectid = BTRFS_FREE_SPACE_OBJECTID;
     searchkey.type = 0;
@@ -116,10 +116,10 @@ NTSTATUS clear_free_space_cache(device_extension* Vcb, LIST_ENTRY* batchlist, PI
                 WARN("(%I64x,%x,%I64x) was %u bytes, expected %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, sizeof(struct btrfs_free_space_header));
         }
 
-        b = find_next_item(Vcb, &tp, &next_tp, false, Irp);
-        if (b)
-            tp = next_tp;
-    } while (b);
+        Status = advance_item(Vcb, &tp, &end, Irp);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    } while (!end);
 
     Status = STATUS_SUCCESS;
 
@@ -141,10 +141,10 @@ NTSTATUS clear_free_space_cache(device_extension* Vcb, LIST_ENTRY* batchlist, PI
                 return Status;
             }
 
-            b = find_next_item(Vcb, &tp, &next_tp, false, Irp);
-            if (b)
-                tp = next_tp;
-        } while (b);
+            Status = advance_item(Vcb, &tp, &end, Irp);
+            if (!NT_SUCCESS(Status))
+                return Status;
+        } while (!end);
     }
 
     // regenerate free space tree
@@ -724,7 +724,7 @@ clearcache:
 static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIRP Irp) {
     struct btrfs_key searchkey;
     struct btrfs_free_space_info* fsi;
-    traverse_ptr tp, next_tp;
+    traverse_ptr tp;
     NTSTATUS Status;
     ULONG* bmparr = NULL;
     ULONG bmplen = 0;
@@ -760,8 +760,17 @@ static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIR
     if (fsi->flags & BTRFS_FREE_SPACE_USING_BITMAPS)
         c->using_fst_bitmaps = true;
 
-    while (find_next_item(Vcb, &tp, &next_tp, false, Irp)) {
-        tp = next_tp;
+    while (true) {
+        bool end;
+
+        Status = advance_item(Vcb, &tp, &end, Irp);
+        if (!NT_SUCCESS(Status)) {
+            if (bmparr) ExFreePool(bmparr);
+            return Status;
+        }
+
+        if (end)
+            break;
 
         if (tp.item->key.objectid >= c->offset + c->chunk_item->length)
             break;
@@ -884,11 +893,19 @@ static NTSTATUS load_stored_free_space_tree(device_extension* Vcb, chunk* c, PIR
     return STATUS_SUCCESS;
 }
 
+static void forget_space(chunk* c) {
+    while (!IsListEmpty(&c->space)) {
+        ExFreePool(CONTAINING_RECORD(RemoveHeadList(&c->space), space, list_entry));
+    }
+
+    InitializeListHead(&c->space_size);
+}
+
 static NTSTATUS load_free_space_cache(device_extension* Vcb, chunk* c, PIRP Irp) {
-    traverse_ptr tp, next_tp;
+    traverse_ptr tp;
     struct btrfs_key searchkey;
     uint64_t lastaddr;
-    bool b;
+    bool end;
     space* s;
     NTSTATUS Status;
 
@@ -911,6 +928,8 @@ static NTSTATUS load_free_space_cache(device_extension* Vcb, chunk* c, PIRP Irp)
 
     if (Status == STATUS_NOT_FOUND) {
         TRACE("generating free space cache for chunk %I64x\n", c->offset);
+
+        forget_space(c); // what was loaded before something turned out to be wrong with it
 
         searchkey.objectid = c->offset;
         searchkey.type = BTRFS_EXTENT_ITEM_KEY;
@@ -960,10 +979,10 @@ static NTSTATUS load_free_space_cache(device_extension* Vcb, chunk* c, PIRP Irp)
                     lastaddr = tp.item->key.objectid + tp.item->key.offset;
             }
 
-            b = find_next_item(Vcb, &tp, &next_tp, false, Irp);
-            if (b)
-                tp = next_tp;
-        } while (b);
+            Status = advance_item(Vcb, &tp, &end, Irp);
+            if (!NT_SUCCESS(Status)) // the extents left out would be taken for free space
+                return Status;
+        } while (!end);
 
         if (lastaddr < c->offset + c->chunk_item->length) {
             s = ExAllocatePoolWithTag(PagedPool, sizeof(space), ALLOC_TAG);
@@ -1003,12 +1022,15 @@ NTSTATUS load_cache_chunk(device_extension* Vcb, chunk* c, PIRP Irp) {
     Status = load_free_space_cache(Vcb, c, Irp);
     if (!NT_SUCCESS(Status)) {
         ERR("load_free_space_cache returned %08lx\n", Status);
+        forget_space(c); // the next try would add everything once more
         return Status;
     }
 
     Status = protect_superblocks(c);
-    if (!NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status)) {
+        forget_space(c);
         return Status;
+    }
 
     c->cache_loaded = true;
 

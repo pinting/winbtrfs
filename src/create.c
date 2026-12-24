@@ -522,9 +522,10 @@ NTSTATUS load_csum(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb
 
 NTSTATUS load_dir_children(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, fcb* fcb, bool ignore_size, PIRP Irp) {
     struct btrfs_key searchkey;
-    traverse_ptr tp, next_tp;
+    traverse_ptr tp;
     NTSTATUS Status;
     uint64_t max_index = 2;
+    bool end;
 
     fcb->hash_ptrs = ExAllocatePoolWithTag(PagedPool, sizeof(LIST_ENTRY*) * 256, ALLOC_TAG);
     if (!fcb->hash_ptrs) {
@@ -556,8 +557,11 @@ NTSTATUS load_dir_children(_Requires_lock_held_(_Curr_->tree_lock) device_extens
     }
 
     if (keycmp(tp.item->key, searchkey) == -1) {
-        if (find_next_item(Vcb, &tp, &next_tp, false, Irp)) {
-            tp = next_tp;
+        Status = advance_item(Vcb, &tp, &end, Irp);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
+        if (!end) {
             TRACE("moving on to %I64x,%x,%I64x\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset);
         }
     }
@@ -642,9 +646,11 @@ NTSTATUS load_dir_children(_Requires_lock_held_(_Curr_->tree_lock) device_extens
         insert_dir_child_into_hash_lists(fcb, dc);
 
 cont:
-        if (find_next_item(Vcb, &tp, &next_tp, false, Irp))
-            tp = next_tp;
-        else
+        Status = advance_item(Vcb, &tp, &end, Irp);
+        if (!NT_SUCCESS(Status)) // names are missing: nobody may take the directory for complete
+            return Status;
+
+        if (end)
             break;
     }
 
@@ -716,7 +722,7 @@ cont:
 NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lock_held_(_Curr_->fcb_lock) device_extension* Vcb,
                   root* subvol, uint64_t inode, uint8_t type, PANSI_STRING utf8, bool always_add_hl, fcb* parent, fcb** pfcb, POOL_TYPE pooltype, PIRP Irp) {
     struct btrfs_key searchkey;
-    traverse_ptr tp, next_tp;
+    traverse_ptr tp;
     NTSTATUS Status;
     fcb *fcb, *deleted_fcb = NULL;
     bool atts_set = false, sd_set = false, no_data;
@@ -831,8 +837,17 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
 
     no_data = fcb->inode_item.size == 0 || (fcb->type != BTRFS_FT_REG_FILE && fcb->type != BTRFS_FT_SYMLINK);
 
-    while (find_next_item(Vcb, &tp, &next_tp, false, Irp)) {
-        tp = next_tp;
+    while (true) {
+        bool end;
+
+        Status = advance_item(Vcb, &tp, &end, Irp);
+        if (!NT_SUCCESS(Status)) { // the extents left out would be read as zeros
+            reap_fcb(fcb);
+            return Status;
+        }
+
+        if (end)
+            break;
 
         if (tp.item->key.objectid > inode)
             break;

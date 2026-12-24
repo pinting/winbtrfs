@@ -450,6 +450,7 @@ typedef struct {
 typedef struct _root {
     uint64_t id;
     LONGLONG lastinode; // signed so we can use InterlockedIncrement64
+    bool lastinode_unknown; // the end of the tree couldn't be read: nothing new can be created
     tree_holder treeholder;
     uint64_t committed_address; // where the last commit has the root's tree (0: it has none), see roll_back
     uint64_t committed_generation;
@@ -783,7 +784,7 @@ typedef struct _device_extension {
     unsigned int csum_size;
     bool readonly;
     bool removing;
-    bool tree_load_failed; // a walk (find_next_item, find_prev_item) stopped early since do_write2 began
+    bool tree_load_failed; // a walk (get_next_item, get_prev_item) stopped early since do_write2 began
     bool locked;
     bool locked_for_removal; // by IRP_MN_QUERY_REMOVE_DEVICE, until the removal or its cancellation
     bool lock_paused_balance;
@@ -1075,7 +1076,7 @@ __inline static uint64_t sector_align(_In_ uint64_t n, _In_ uint64_t a) {
 }
 
 __inline static bool is_subvol_readonly(root* r, PIRP Irp) {
-    if (r->dropped)
+    if (r->dropped || r->lastinode_unknown)
         return true;
 
     if (!(r->root_item.flags & BTRFS_ROOT_SUBVOL_RDONLY))
@@ -1351,8 +1352,12 @@ NTSTATUS find_item_to_level(device_extension* Vcb, root* r, traverse_ptr* tp, co
                             uint8_t level, PIRP Irp) __attribute__((nonnull(1,2,3,4)));
 bool find_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, const traverse_ptr* tp,
                     traverse_ptr* next_tp, bool ignore, PIRP Irp) __attribute__((nonnull(1,2,3)));
-bool find_prev_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, const traverse_ptr* tp,
-                    traverse_ptr* prev_tp, PIRP Irp) __attribute__((nonnull(1,2,3)));
+NTSTATUS get_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, const traverse_ptr* tp,
+                       traverse_ptr* next_tp, bool ignore, PIRP Irp) __attribute__((nonnull(1,2,3)));
+NTSTATUS get_prev_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, const traverse_ptr* tp,
+                       traverse_ptr* prev_tp, PIRP Irp) __attribute__((nonnull(1,2,3)));
+NTSTATUS advance_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, traverse_ptr* tp, bool* end,
+                      PIRP Irp) __attribute__((nonnull(1,2,3)));
 void free_loaded_trees(device_extension* Vcb) __attribute__((nonnull(1)));
 void free_trees(device_extension* Vcb) __attribute__((nonnull(1)));
 NTSTATUS insert_tree_item(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb, _In_ root* r, _In_ uint64_t objectid,

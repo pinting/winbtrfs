@@ -1120,6 +1120,7 @@ static NTSTATUS get_dir_last_child(send_context* context, uint64_t* last_inode) 
     NTSTATUS Status;
     struct btrfs_key searchkey;
     traverse_ptr tp;
+    bool end;
 
     *last_inode = 0;
 
@@ -1134,8 +1135,6 @@ static NTSTATUS get_dir_last_child(send_context* context, uint64_t* last_inode) 
     }
 
     do {
-        traverse_ptr next_tp;
-
         if (tp.item->key.objectid == searchkey.objectid && tp.item->key.type == searchkey.type) {
             struct btrfs_dir_item* di = (struct btrfs_dir_item*)tp.item->data;
 
@@ -1149,11 +1148,10 @@ static NTSTATUS get_dir_last_child(send_context* context, uint64_t* last_inode) 
         } else if (keycmp(tp.item->key, searchkey) == 1) // (find_item may return the item before)
             break;
 
-        if (find_next_item(context->Vcb, &tp, &next_tp, false, NULL))
-            tp = next_tp;
-        else
-            break;
-    } while (true);
+        Status = advance_item(context->Vcb, &tp, &end, NULL);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    } while (!end);
 
     return STATUS_SUCCESS;
 }
@@ -1820,7 +1818,8 @@ end:
 static NTSTATUS load_names(send_context* context, bool tree2) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
-    traverse_ptr tp, next_tp;
+    traverse_ptr tp;
+    bool end;
 
     searchkey.objectid = context->lastinode.inode;
     searchkey.type = BTRFS_INODE_REF_KEY;
@@ -1847,10 +1846,12 @@ static NTSTATUS load_names(send_context* context, bool tree2) {
             }
         }
 
-        if (!find_next_item(context->Vcb, &tp, &next_tp, false, NULL))
-            break;
+        Status = advance_item(context->Vcb, &tp, &end, NULL);
+        if (!NT_SUCCESS(Status))
+            return Status;
 
-        tp = next_tp;
+        if (end)
+            break;
     }
 
     return STATUS_SUCCESS;
@@ -3360,8 +3361,6 @@ static void __stdcall send_thread(void* ctx) {
         }
 
         do {
-            traverse_ptr next_tp;
-
             if (context->datalen > SEND_BUFFER_LENGTH) {
                 Status = wait_for_flush(context);
                 if (!NT_SUCCESS(Status)) {
@@ -3412,24 +3411,28 @@ static void __stdcall send_thread(void* ctx) {
                         uint64_t inode = context->tp.item->key.objectid;
 
                         while (true) {
-                            if (!find_next_item(context->Vcb, &context->tp, &next_tp, false, NULL)) {
-                                context->ended1 = true;
-                                break;
+                            Status = advance_item(context->Vcb, &context->tp, &context->ended1, NULL);
+                            if (!NT_SUCCESS(Status)) {
+                                ExReleaseResourceLite(&context->Vcb->tree_lock);
+                                goto end;
                             }
 
-                            context->tp = next_tp;
+                            if (context->ended1)
+                                break;
 
                             if (context->tp.item->key.objectid != inode)
                                 break;
                         }
 
                         while (true) {
-                            if (!find_next_item(context->Vcb, &context->tp2, &next_tp, false, NULL)) {
-                                context->ended2 = true;
-                                break;
+                            Status = advance_item(context->Vcb, &context->tp2, &context->ended2, NULL);
+                            if (!NT_SUCCESS(Status)) {
+                                ExReleaseResourceLite(&context->Vcb->tree_lock);
+                                goto end;
                             }
 
-                            context->tp2 = next_tp;
+                            if (context->ended2)
+                                break;
 
                             if (context->tp2.item->key.objectid != inode)
                                 break;
@@ -3447,12 +3450,14 @@ static void __stdcall send_thread(void* ctx) {
                         }
 
                         while (true) {
-                            if (!find_next_item(context->Vcb, &context->tp2, &next_tp, false, NULL)) {
-                                context->ended2 = true;
-                                break;
+                            Status = advance_item(context->Vcb, &context->tp2, &context->ended2, NULL);
+                            if (!NT_SUCCESS(Status)) {
+                                ExReleaseResourceLite(&context->Vcb->tree_lock);
+                                goto end;
                             }
 
-                            context->tp2 = next_tp;
+                            if (context->ended2)
+                                break;
 
                             if (context->tp2.item->key.objectid != inode)
                                 break;
@@ -3513,16 +3518,18 @@ static void __stdcall send_thread(void* ctx) {
                 }
 
                 if (!no_next) {
-                    if (find_next_item(context->Vcb, &context->tp, &next_tp, false, NULL))
-                        context->tp = next_tp;
-                    else
-                        context->ended1 = true;
+                    Status = advance_item(context->Vcb, &context->tp, &context->ended1, NULL);
+                    if (!NT_SUCCESS(Status)) {
+                        ExReleaseResourceLite(&context->Vcb->tree_lock);
+                        goto end;
+                    }
 
                     if (!no_next2) {
-                        if (find_next_item(context->Vcb, &context->tp2, &next_tp, false, NULL))
-                            context->tp2 = next_tp;
-                        else
-                            context->ended2 = true;
+                        Status = advance_item(context->Vcb, &context->tp2, &context->ended2, NULL);
+                        if (!NT_SUCCESS(Status)) {
+                            ExReleaseResourceLite(&context->Vcb->tree_lock);
+                            goto end;
+                        }
                     }
                 }
             } else if (context->ended2 || (!context->ended1 && !context->ended2 && keycmp(context->tp.item->key, context->tp2.item->key) == -1)) {
@@ -3575,10 +3582,11 @@ static void __stdcall send_thread(void* ctx) {
                     }
                 }
 
-                if (find_next_item(context->Vcb, &context->tp, &next_tp, false, NULL))
-                    context->tp = next_tp;
-                else
-                    context->ended1 = true;
+                Status = advance_item(context->Vcb, &context->tp, &context->ended1, NULL);
+                if (!NT_SUCCESS(Status)) {
+                    ExReleaseResourceLite(&context->Vcb->tree_lock);
+                    goto end;
+                }
             } else if (context->ended1 || (!context->ended1 && !context->ended2 && keycmp(context->tp.item->key, context->tp2.item->key) == 1)) {
                 TRACE("B %I64x,%x,%I64x\n", context->tp2.item->key.objectid, context->tp2.item->key.type, context->tp2.item->key.offset);
 
@@ -3629,16 +3637,15 @@ static void __stdcall send_thread(void* ctx) {
                     }
                 }
 
-                if (find_next_item(context->Vcb, &context->tp2, &next_tp, false, NULL))
-                    context->tp2 = next_tp;
-                else
-                    context->ended2 = true;
+                Status = advance_item(context->Vcb, &context->tp2, &context->ended2, NULL);
+                if (!NT_SUCCESS(Status)) {
+                    ExReleaseResourceLite(&context->Vcb->tree_lock);
+                    goto end;
+                }
             }
         } while (!context->ended1 || !context->ended2);
     } else {
         do {
-            traverse_ptr next_tp;
-
             if (context->datalen > SEND_BUFFER_LENGTH) {
                 Status = wait_for_flush(context);
                 if (!NT_SUCCESS(Status)) {
@@ -3700,10 +3707,11 @@ static void __stdcall send_thread(void* ctx) {
                 }
             }
 
-            if (find_next_item(context->Vcb, &context->tp, &next_tp, false, NULL))
-                context->tp = next_tp;
-            else
-                context->ended1 = true;
+            Status = advance_item(context->Vcb, &context->tp, &context->ended1, NULL);
+            if (!NT_SUCCESS(Status)) {
+                ExReleaseResourceLite(&context->Vcb->tree_lock);
+                goto end;
+            }
         } while (!context->ended1);
     }
 

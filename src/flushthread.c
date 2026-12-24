@@ -2773,7 +2773,7 @@ end:
 NTSTATUS add_checksum_entry(device_extension* Vcb, uint64_t address, ULONG length,
                             void* csum, PIRP Irp) {
     struct btrfs_key searchkey;
-    traverse_ptr tp, next_tp;
+    traverse_ptr tp;
     NTSTATUS Status;
     uint64_t startaddr, endaddr;
     ULONG len;
@@ -2828,6 +2828,7 @@ NTSTATUS add_checksum_entry(device_extension* Vcb, uint64_t address, ULONG lengt
         return Status;
     } else {
         uint32_t tplen;
+        bool end;
         void* checksums;
 
         // FIXME - check entry is BTRFS_EXTENT_CSUM_KEY?
@@ -2909,9 +2910,14 @@ NTSTATUS add_checksum_entry(device_extension* Vcb, uint64_t address, ULONG lengt
                 }
             }
 
-            if (find_next_item(Vcb, &tp, &next_tp, false, Irp)) {
-                tp = next_tp;
-            } else
+            Status = advance_item(Vcb, &tp, &end, Irp);
+            if (!NT_SUCCESS(Status)) {
+                ExFreePool(checksums);
+                ExFreePool(bmparr);
+                return Status;
+            }
+
+            if (end)
                 break;
         }
 

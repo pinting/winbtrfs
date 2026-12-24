@@ -175,10 +175,16 @@ static NTSTATUS add_metadata_reloc(_Requires_exclusive_lock_held_(_Curr_->tree_l
     }
 
     if (inline_rc < ei->refs) { // look for non-inline entries
-        traverse_ptr tp2 = *tp, next_tp;
+        traverse_ptr tp2 = *tp;
+        bool end;
 
-        while (find_next_item(Vcb, &tp2, &next_tp, false, NULL)) {
-            tp2 = next_tp;
+        while (true) {
+            Status = advance_item(Vcb, &tp2, &end, NULL);
+            if (!NT_SUCCESS(Status))
+                goto fail;
+
+            if (end)
+                break;
 
             if (tp2.item->key.objectid == tp->item->key.objectid) {
                 switch (tp2.item->key.type) {
@@ -1144,7 +1150,7 @@ static NTSTATUS balance_metadata_chunk(device_extension* Vcb, chunk* c, bool* ch
     struct btrfs_key searchkey;
     traverse_ptr tp;
     NTSTATUS Status;
-    bool b;
+    bool end_of_tree;
     LIST_ENTRY items, rollback;
     uint32_t loaded = 0;
 
@@ -1166,8 +1172,6 @@ static NTSTATUS balance_metadata_chunk(device_extension* Vcb, chunk* c, bool* ch
     }
 
     do {
-        traverse_ptr next_tp;
-
         if (tp.item->key.objectid >= c->offset + c->chunk_item->length)
             break;
 
@@ -1200,11 +1204,10 @@ static NTSTATUS balance_metadata_chunk(device_extension* Vcb, chunk* c, bool* ch
             }
         }
 
-        b = find_next_item(Vcb, &tp, &next_tp, false, NULL);
-
-        if (b)
-            tp = next_tp;
-    } while (b);
+        Status = advance_item(Vcb, &tp, &end_of_tree, NULL);
+        if (!NT_SUCCESS(Status))
+            goto end;
+    } while (!end_of_tree);
 
     if (IsListEmpty(&items)) {
         *changed = false;
@@ -1296,11 +1299,13 @@ static NTSTATUS data_reloc_add_tree_edr(_Requires_lock_held_(_Curr_->tree_lock) 
     }
 
     if (tp.item->key.objectid < searchkey.objectid || (tp.item->key.objectid == searchkey.objectid && tp.item->key.type < searchkey.type)) {
-        traverse_ptr tp2;
+        bool end;
 
-        if (find_next_item(Vcb, &tp, &tp2, false, NULL))
-            tp = tp2;
-        else {
+        Status = advance_item(Vcb, &tp, &end, NULL);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
+        if (end) {
             ERR("could not find EXTENT_DATA for inode %I64x in root %I64x\n", searchkey.objectid, r->id);
             return STATUS_INTERNAL_ERROR;
         }
@@ -1309,7 +1314,7 @@ static NTSTATUS data_reloc_add_tree_edr(_Requires_lock_held_(_Curr_->tree_lock) 
     ref = NULL;
 
     while (tp.item->key.objectid == searchkey.objectid && tp.item->key.type == searchkey.type) {
-        traverse_ptr tp2;
+        bool end;
 
         if (tp.item->size >= offsetof(struct btrfs_file_extent_item, disk_bytenr)) {
             struct btrfs_file_extent_item* ed = (struct btrfs_file_extent_item*)tp.item->data;
@@ -1345,9 +1350,11 @@ static NTSTATUS data_reloc_add_tree_edr(_Requires_lock_held_(_Curr_->tree_lock) 
             }
         }
 
-        if (find_next_item(Vcb, &tp, &tp2, false, NULL))
-            tp = tp2;
-        else
+        Status = advance_item(Vcb, &tp, &end, NULL);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
+        if (end)
             break;
     }
 
@@ -1494,10 +1501,16 @@ static NTSTATUS add_data_reloc(_Requires_exclusive_lock_held_(_Curr_->tree_lock)
     }
 
     if (inline_rc < ei->refs) { // look for non-inline entries
-        traverse_ptr tp2 = *tp, next_tp;
+        traverse_ptr tp2 = *tp;
+        bool end;
 
-        while (find_next_item(Vcb, &tp2, &next_tp, false, NULL)) {
-            tp2 = next_tp;
+        while (true) {
+            Status = advance_item(Vcb, &tp2, &end, NULL);
+            if (!NT_SUCCESS(Status))
+                goto fail;
+
+            if (end)
+                break;
 
             if (tp2.item->key.objectid == tp->item->key.objectid) {
                 if (tp2.item->key.type == BTRFS_EXTENT_DATA_REF_KEY && tp2.item->size >= sizeof(struct btrfs_extent_data_ref)) {
@@ -1835,7 +1848,7 @@ static NTSTATUS balance_data_chunk(device_extension* Vcb, chunk* c, bool* change
     struct btrfs_key searchkey;
     traverse_ptr tp;
     NTSTATUS Status;
-    bool b;
+    bool end_of_tree;
     LIST_ENTRY items, metadata_items, rollback, *le;
     uint64_t loaded = 0, num_loaded = 0;
     chunk* newchunk = NULL;
@@ -1860,8 +1873,6 @@ static NTSTATUS balance_data_chunk(device_extension* Vcb, chunk* c, bool* change
     }
 
     do {
-        traverse_ptr next_tp;
-
         if (tp.item->key.objectid >= c->offset + c->chunk_item->length)
             break;
 
@@ -1891,11 +1902,10 @@ static NTSTATUS balance_data_chunk(device_extension* Vcb, chunk* c, bool* change
             }
         }
 
-        b = find_next_item(Vcb, &tp, &next_tp, false, NULL);
-
-        if (b)
-            tp = next_tp;
-    } while (b);
+        Status = advance_item(Vcb, &tp, &end_of_tree, NULL);
+        if (!NT_SUCCESS(Status))
+            goto end;
+    } while (!end_of_tree);
 
     if (IsListEmpty(&items)) {
         *changed = false;
@@ -2049,8 +2059,6 @@ static NTSTATUS balance_data_chunk(device_extension* Vcb, chunk* c, bool* change
 
         if (Status != STATUS_NOT_FOUND) {
             do {
-                traverse_ptr next_tp;
-
                 if (tp.item->key.type == BTRFS_EXTENT_CSUM_KEY) {
                     if (tp.item->key.offset >= dr->address + dr->size)
                         break;
@@ -2069,9 +2077,14 @@ static NTSTATUS balance_data_chunk(device_extension* Vcb, chunk* c, bool* change
                     }
                 }
 
-                if (find_next_item(Vcb, &tp, &next_tp, false, NULL))
-                    tp = next_tp;
-                else
+                Status = advance_item(Vcb, &tp, &end_of_tree, NULL);
+                if (!NT_SUCCESS(Status)) { // the data would lose its checksums
+                    ExFreePool(csum);
+                    ExFreePool(bmparr);
+                    goto end;
+                }
+
+                if (end_of_tree)
                     break;
             } while (true);
         }
@@ -3039,7 +3052,7 @@ static void trim_unalloc_space(_Requires_lock_held_(_Curr_->tree_lock) device_ex
     struct btrfs_key searchkey;
     traverse_ptr tp;
     NTSTATUS Status;
-    bool b;
+    bool end_of_tree;
     uint64_t lastoff = 0x100000; // don't TRIM the first megabyte, in case someone has been daft enough to install GRUB there
     LIST_ENTRY* le;
 
@@ -3056,8 +3069,6 @@ static void trim_unalloc_space(_Requires_lock_held_(_Curr_->tree_lock) device_ex
     }
 
     do {
-        traverse_ptr next_tp;
-
         if (tp.item->key.objectid == dev->devitem.devid && tp.item->key.type == BTRFS_DEV_EXTENT_KEY) {
             if (tp.item->size >= sizeof(struct btrfs_dev_extent)) {
                 struct btrfs_dev_extent* de = (struct btrfs_dev_extent*)tp.item->data;
@@ -3072,14 +3083,13 @@ static void trim_unalloc_space(_Requires_lock_held_(_Curr_->tree_lock) device_ex
             }
         }
 
-        b = find_next_item(Vcb, &tp, &next_tp, false, NULL);
+        Status = advance_item(Vcb, &tp, &end_of_tree, NULL);
+        if (!NT_SUCCESS(Status)) // the extents left out would be taken for free space, and trimmed
+            goto end;
 
-        if (b) {
-            tp = next_tp;
-            if (tp.item->key.objectid > searchkey.objectid || (tp.item->key.objectid == searchkey.objectid && tp.item->key.type > searchkey.type))
-                break;
-        }
-    } while (b);
+        if (!end_of_tree && (tp.item->key.objectid > searchkey.objectid || (tp.item->key.objectid == searchkey.objectid && tp.item->key.type > searchkey.type)))
+            break;
+    } while (!end_of_tree);
 
     if (lastoff < dev->devitem.total_bytes)
         add_trim_entry_avoid_sb(Vcb, dev, lastoff, dev->devitem.total_bytes - lastoff);

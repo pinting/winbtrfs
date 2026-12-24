@@ -604,30 +604,34 @@ static NTSTATUS find_item_in_tree(device_extension* Vcb, tree* t, traverse_ptr* 
     if (t->header.level == 0) {
         if (td->ignore && !ignore) {
             traverse_ptr oldtp;
+            NTSTATUS Status;
 
             oldtp.tree = t;
             oldtp.item = td;
 
-            while (find_prev_item(Vcb, &oldtp, tp, Irp)) {
+            while (NT_SUCCESS(Status = get_prev_item(Vcb, &oldtp, tp, Irp))) {
                 if (!tp->item->ignore)
                     return STATUS_SUCCESS;
 
                 oldtp = *tp;
             }
+
+            if (Status != STATUS_NO_MORE_ENTRIES)
+                return Status;
 
             // if no valid entries before where item should be, look afterwards instead
 
             oldtp.tree = t;
             oldtp.item = td;
 
-            while (find_next_item(Vcb, &oldtp, tp, true, Irp)) {
+            while (NT_SUCCESS(Status = get_next_item(Vcb, &oldtp, tp, true, Irp))) {
                 if (!tp->item->ignore)
                     return STATUS_SUCCESS;
 
                 oldtp = *tp;
             }
 
-            return STATUS_NOT_FOUND;
+            return Status == STATUS_NO_MORE_ENTRIES ? STATUS_NOT_FOUND : Status;
         } else {
             tp->tree = t;
             tp->item = td;
@@ -710,8 +714,10 @@ NTSTATUS find_item_to_level(device_extension* Vcb, root* r, traverse_ptr* tp, co
     return Status;
 }
 
+/* Moves on to the next item. Returns STATUS_NO_MORE_ENTRIES after the last one, and another error if a node of the
+ * tree couldn't be read: what comes after it isn't known then, and mustn't be taken for not being there. */
 __attribute__((nonnull(1,2,3)))
-bool find_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, const traverse_ptr* tp, traverse_ptr* next_tp, bool ignore, PIRP Irp) {
+NTSTATUS get_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, const traverse_ptr* tp, traverse_ptr* next_tp, bool ignore, PIRP Irp) {
     tree* t;
     tree_data *td = NULL, *next;
     NTSTATUS Status;
@@ -734,11 +740,11 @@ bool find_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vc
         }
 #endif
 
-        return true;
+        return STATUS_SUCCESS;
     }
 
     if (!tp->tree->parent)
-        return false;
+        return STATUS_NO_MORE_ENTRIES;
 
     t = tp->tree;
     do {
@@ -752,14 +758,14 @@ bool find_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vc
     } while (t);
 
     if (!t)
-        return false;
+        return STATUS_NO_MORE_ENTRIES;
 
     if (!td->treeholder.tree) {
         Status = do_load_tree(Vcb, &td->treeholder, t->parent->root, t->parent, td, Irp);
         if (!NT_SUCCESS(Status)) {
             ERR("do_load_tree returned %08lx\n", Status);
-            Vcb->tree_load_failed = true; // the caller takes it for the end of the tree
-            return false;
+            Vcb->tree_load_failed = true;
+            return Status;
         }
     }
 
@@ -771,14 +777,14 @@ bool find_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vc
         fi = first_item(t);
 
         if (!fi)
-            return false;
+            return STATUS_NO_MORE_ENTRIES;
 
         if (!fi->treeholder.tree) {
             Status = do_load_tree(Vcb, &fi->treeholder, t->parent->root, t, fi, Irp);
             if (!NT_SUCCESS(Status)) {
                 ERR("do_load_tree returned %08lx\n", Status);
                 Vcb->tree_load_failed = true;
-                return false;
+                return Status;
             }
         }
 
@@ -789,21 +795,20 @@ bool find_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vc
     next_tp->item = first_item(t);
 
     if (!next_tp->item)
-        return false;
+        return STATUS_NO_MORE_ENTRIES;
 
     if (!ignore && next_tp->item->ignore) {
         traverse_ptr ntp2;
-        bool b;
 
-        while ((b = find_next_item(Vcb, next_tp, &ntp2, true, Irp))) {
+        while (NT_SUCCESS(Status = get_next_item(Vcb, next_tp, &ntp2, true, Irp))) {
             *next_tp = ntp2;
 
             if (!next_tp->item->ignore)
                 break;
         }
 
-        if (!b)
-            return false;
+        if (!NT_SUCCESS(Status))
+            return Status;
     }
 
 #ifdef DEBUG_PARANOID
@@ -813,7 +818,35 @@ bool find_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vc
     }
 #endif
 
-    return true;
+    return STATUS_SUCCESS;
+}
+
+/* For those that can do with fewer items than there are, or that are part of a commit, which looks at
+ * tree_load_failed: a tree node that couldn't be read is taken for the end of the tree. */
+__attribute__((nonnull(1,2,3)))
+bool find_next_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, const traverse_ptr* tp, traverse_ptr* next_tp, bool ignore, PIRP Irp) {
+    return NT_SUCCESS(get_next_item(Vcb, tp, next_tp, ignore, Irp));
+}
+
+/* Moves tp on to the next item, or sets *end and leaves it where it is, if there is none. */
+__attribute__((nonnull(1,2,3)))
+NTSTATUS advance_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, traverse_ptr* tp, bool* end, PIRP Irp) {
+    traverse_ptr next_tp;
+    NTSTATUS Status;
+
+    *end = false;
+
+    Status = get_next_item(Vcb, tp, &next_tp, false, Irp);
+
+    if (NT_SUCCESS(Status))
+        *tp = next_tp;
+    else if (Status == STATUS_NO_MORE_ENTRIES) {
+        *end = true;
+        Status = STATUS_SUCCESS;
+    } else
+        ERR("could not read the next item: %08lx\n", Status);
+
+    return Status;
 }
 
 __attribute__((nonnull(1)))
@@ -827,7 +860,7 @@ static __inline tree_data* last_item(tree* t) {
 }
 
 __attribute__((nonnull(1,2,3)))
-bool find_prev_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, const traverse_ptr* tp, traverse_ptr* prev_tp, PIRP Irp) {
+NTSTATUS get_prev_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, const traverse_ptr* tp, traverse_ptr* prev_tp, PIRP Irp) {
     tree* t;
     tree_data* td;
     NTSTATUS Status;
@@ -837,11 +870,11 @@ bool find_prev_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vc
         prev_tp->tree = tp->tree;
         prev_tp->item = prev_item(tp->tree, tp->item);
 
-        return true;
+        return STATUS_SUCCESS;
     }
 
     if (!tp->tree->parent)
-        return false;
+        return STATUS_NO_MORE_ENTRIES;
 
     t = tp->tree;
     while (t && (!t->parent || !prev_item(t->parent, t->paritem))) {
@@ -849,7 +882,7 @@ bool find_prev_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vc
     }
 
     if (!t)
-        return false;
+        return STATUS_NO_MORE_ENTRIES;
 
     td = prev_item(t->parent, t->paritem);
 
@@ -857,8 +890,8 @@ bool find_prev_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vc
         Status = do_load_tree(Vcb, &td->treeholder, t->parent->root, t->parent, td, Irp);
         if (!NT_SUCCESS(Status)) {
             ERR("do_load_tree returned %08lx\n", Status);
-            Vcb->tree_load_failed = true; // the caller takes it for the end of the tree
-            return false;
+            Vcb->tree_load_failed = true;
+            return Status;
         }
     }
 
@@ -874,7 +907,7 @@ bool find_prev_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vc
             if (!NT_SUCCESS(Status)) {
                 ERR("do_load_tree returned %08lx\n", Status);
                 Vcb->tree_load_failed = true;
-                return false;
+                return Status;
             }
         }
 
@@ -884,7 +917,7 @@ bool find_prev_item(_Requires_lock_held_(_Curr_->tree_lock) device_extension* Vc
     prev_tp->tree = t;
     prev_tp->item = last_item(t);
 
-    return true;
+    return STATUS_SUCCESS;
 }
 
 __attribute__((nonnull(1,2)))
@@ -2160,14 +2193,16 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                 }
 
                 while (!ended) {
-                    traverse_ptr next_tp;
+                    bool end;
 
                     tp.item = td;
 
-                    if (!find_next_item(Vcb, &tp, &next_tp, false, Irp))
-                        break;
+                    Status = advance_item(Vcb, &tp, &end, Irp);
+                    if (!NT_SUCCESS(Status))
+                        return Status;
 
-                    tp = next_tp;
+                    if (end)
+                        break;
 
                     le2 = &tp.item->list_entry;
                     while (le2 != &tp.tree->itemlist) {
@@ -2193,7 +2228,13 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
             if (tp.item->key.objectid < bi->key.objectid || (tp.item->key.objectid == bi->key.objectid && tp.item->key.type < bi->key.type)) {
                 traverse_ptr tp2;
 
-                if (find_next_item(Vcb, &tp, &tp2, false, Irp)) {
+                Status = get_next_item(Vcb, &tp, &tp2, false, Irp);
+                if (!NT_SUCCESS(Status) && Status != STATUS_NO_MORE_ENTRIES) {
+                    ERR("get_next_item returned %08lx\n", Status);
+                    return Status;
+                }
+
+                if (NT_SUCCESS(Status)) {
                     if (tp2.item->key.objectid == bi->key.objectid && tp2.item->key.type == bi->key.type) {
                         tp = tp2;
                         Status = find_tree_end(tp.tree, &tree_end, &no_end);
@@ -2237,14 +2278,16 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                 }
 
                 while (!ended) {
-                    traverse_ptr next_tp;
+                    bool end;
 
                     tp.item = td;
 
-                    if (!find_next_item(Vcb, &tp, &next_tp, false, Irp))
-                        break;
+                    Status = advance_item(Vcb, &tp, &end, Irp);
+                    if (!NT_SUCCESS(Status))
+                        return Status;
 
-                    tp = next_tp;
+                    if (end)
+                        break;
 
                     le2 = &tp.item->list_entry;
                     while (le2 != &tp.tree->itemlist) {
@@ -2299,14 +2342,16 @@ static NTSTATUS commit_batch_list_root(_Requires_exclusive_lock_held_(_Curr_->tr
                 }
 
                 while (!ended) {
-                    traverse_ptr next_tp;
+                    bool end;
 
                     tp.item = td;
 
-                    if (!find_next_item(Vcb, &tp, &next_tp, false, Irp))
-                        break;
+                    Status = advance_item(Vcb, &tp, &end, Irp);
+                    if (!NT_SUCCESS(Status))
+                        return Status;
 
-                    tp = next_tp;
+                    if (end)
+                        break;
 
                     le2 = &tp.item->list_entry;
                     while (le2 != &tp.tree->itemlist) {

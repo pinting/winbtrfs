@@ -386,7 +386,7 @@ static void __stdcall DriverUnload(_In_ PDRIVER_OBJECT DriverObject) {
     ExDeleteResourceLite(&mapping_lock);
 }
 
-static bool get_last_inode(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb, _In_ root* r, _In_opt_ PIRP Irp) {
+static NTSTATUS get_last_inode(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb, _In_ root* r, _In_opt_ PIRP Irp) {
     struct btrfs_key searchkey;
     traverse_ptr tp, prev_tp;
     NTSTATUS Status;
@@ -397,18 +397,23 @@ static bool get_last_inode(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock
     searchkey.offset = 0xffffffffffffffff;
 
     Status = find_item(Vcb, r, &tp, &searchkey, false, Irp);
+    if (Status == STATUS_NOT_FOUND) { // the tree is empty
+        r->lastinode = BTRFS_FIRST_FREE_OBJECTID;
+        return STATUS_SUCCESS;
+    }
+
     if (!NT_SUCCESS(Status)) {
         ERR("error - find_item returned %08lx\n", Status);
-        return false;
+        return Status;
     }
 
     if ((tp.item->key.type == BTRFS_INODE_ITEM_KEY || tp.item->key.type == BTRFS_ROOT_ITEM_KEY) && tp.item->key.objectid <= BTRFS_LAST_FREE_OBJECTID) {
         r->lastinode = tp.item->key.objectid;
         TRACE("last inode for tree %I64x is %I64x\n", r->id, r->lastinode);
-        return true;
+        return STATUS_SUCCESS;
     }
 
-    while (find_prev_item(Vcb, &tp, &prev_tp, Irp)) {
+    while (NT_SUCCESS(Status = get_prev_item(Vcb, &tp, &prev_tp, Irp))) {
         tp = prev_tp;
 
         TRACE("moving on to %I64x,%x,%I64x\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset);
@@ -416,15 +421,20 @@ static bool get_last_inode(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock
         if ((tp.item->key.type == BTRFS_INODE_ITEM_KEY || tp.item->key.type == BTRFS_ROOT_ITEM_KEY) && tp.item->key.objectid <= BTRFS_LAST_FREE_OBJECTID) {
             r->lastinode = tp.item->key.objectid;
             TRACE("last inode for tree %I64x is %I64x\n", r->id, r->lastinode);
-            return true;
+            return STATUS_SUCCESS;
         }
+    }
+
+    if (Status != STATUS_NO_MORE_ENTRIES) {
+        ERR("get_prev_item returned %08lx\n", Status);
+        return Status;
     }
 
     r->lastinode = BTRFS_FIRST_FREE_OBJECTID;
 
     WARN("no INODE_ITEMs in tree %I64x\n", r->id);
 
-    return true;
+    return STATUS_SUCCESS;
 }
 
 _Success_(return)
@@ -1339,6 +1349,7 @@ NTSTATUS create_root(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) devi
     r->committed_address = 0;
     r->committed_generation = 0;
     r->lastinode = 0;
+    r->lastinode_unknown = false;
     r->dirty = false;
     r->received = false;
     r->reserved = NULL;
@@ -3412,6 +3423,7 @@ static NTSTATUS add_root(_Inout_ device_extension* Vcb, _In_ uint64_t id, _In_ u
     ExInitializeResourceLite(&r->nonpaged->load_tree_lock);
 
     r->lastinode = 0;
+    r->lastinode_unknown = false;
 
     if (tp) {
         RtlCopyMemory(&r->root_item, tp->item->data, min(sizeof(struct btrfs_root_item), tp->item->size));
@@ -3422,7 +3434,16 @@ static NTSTATUS add_root(_Inout_ device_extension* Vcb, _In_ uint64_t id, _In_ u
 
     if (!Vcb->readonly && (r->id == BTRFS_ROOT_TREE_OBJECTID || r->id == BTRFS_FS_TREE_OBJECTID || (r->id >= 0x100 && !(r->id & 0xf000000000000000)))) { // FS tree root
         // FIXME - don't call this if subvol is readonly (though we will have to if we ever toggle this flag)
-        get_last_inode(Vcb, r, NULL);
+        if (!NT_SUCCESS(get_last_inode(Vcb, r, NULL))) {
+            // Something new could be given a number that's in use.
+            if (r->id == BTRFS_ROOT_TREE_OBJECTID) {
+                WARN("setting volume to readonly as the end of the root tree can't be read\n");
+                Vcb->readonly = true;
+            } else {
+                WARN("setting subvolume %I64x to readonly as the end of its tree can't be read\n", r->id);
+                r->lastinode_unknown = true;
+            }
+        }
 
         if (r->id == BTRFS_ROOT_TREE_OBJECTID && r->lastinode < 0x100)
             r->lastinode = 0x100;
@@ -3473,9 +3494,9 @@ static NTSTATUS add_root(_Inout_ device_extension* Vcb, _In_ uint64_t id, _In_ u
 }
 
 static NTSTATUS look_for_roots(_Requires_exclusive_lock_held_(_Curr_->tree_lock) _In_ device_extension* Vcb, _In_opt_ PIRP Irp) {
-    traverse_ptr tp, next_tp;
+    traverse_ptr tp;
     struct btrfs_key searchkey;
-    bool b;
+    bool end;
     NTSTATUS Status;
 
     searchkey.objectid = 0;
@@ -3512,11 +3533,10 @@ static NTSTATUS look_for_roots(_Requires_exclusive_lock_held_(_Curr_->tree_lock)
                 lastroot->parent = tp.item->key.offset;
         }
 
-        b = find_next_item(Vcb, &tp, &next_tp, false, Irp);
-
-        if (b)
-            tp = next_tp;
-    } while (b);
+        Status = advance_item(Vcb, &tp, &end, Irp);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    } while (!end);
 
     if (!Vcb->readonly && !Vcb->data_reloc_root) {
         root* reloc_root;
@@ -3597,8 +3617,8 @@ static NTSTATUS look_for_roots(_Requires_exclusive_lock_held_(_Curr_->tree_lock)
 
 static NTSTATUS find_disk_holes(_In_ _Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, _In_ device* dev, _In_opt_ PIRP Irp) {
     struct btrfs_key searchkey;
-    traverse_ptr tp, next_tp;
-    bool b;
+    traverse_ptr tp;
+    bool end;
     uint64_t lastaddr;
     NTSTATUS Status;
 
@@ -3643,14 +3663,13 @@ static NTSTATUS find_disk_holes(_In_ _Requires_lock_held_(_Curr_->tree_lock) dev
             }
         }
 
-        b = find_next_item(Vcb, &tp, &next_tp, false, Irp);
+        Status = advance_item(Vcb, &tp, &end, Irp);
+        if (!NT_SUCCESS(Status)) // the extents left out would be taken for free space
+            return Status;
 
-        if (b) {
-            tp = next_tp;
-            if (tp.item->key.objectid > searchkey.objectid || tp.item->key.type > searchkey.type)
-                break;
-        }
-    } while (b);
+        if (!end && (tp.item->key.objectid > searchkey.objectid || tp.item->key.type > searchkey.type))
+            break;
+    } while (!end);
 
     if (lastaddr < dev->devitem.total_bytes) {
         Status = add_space_entry(&dev->space, NULL, lastaddr, dev->devitem.total_bytes - lastaddr);
@@ -3893,9 +3912,9 @@ void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_
 }
 
 static NTSTATUS load_chunk_root(_In_ _Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, _In_opt_ PIRP Irp) {
-    traverse_ptr tp, next_tp;
+    traverse_ptr tp;
     struct btrfs_key searchkey;
-    bool b;
+    bool end;
     chunk* c;
     NTSTATUS Status;
 
@@ -4133,11 +4152,10 @@ static NTSTATUS load_chunk_root(_In_ _Requires_lock_held_(_Curr_->tree_lock) dev
             }
         }
 
-        b = find_next_item(Vcb, &tp, &next_tp, false, Irp);
-
-        if (b)
-            tp = next_tp;
-    } while (b);
+        Status = advance_item(Vcb, &tp, &end, Irp);
+        if (!NT_SUCCESS(Status))
+            return Status;
+    } while (!end);
 
     Vcb->log_to_phys_loaded = true;
 
