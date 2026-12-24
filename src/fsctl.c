@@ -860,6 +860,13 @@ static NTSTATUS create_subvol(device_extension* Vcb, PFILE_OBJECT FileObject, vo
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
+    // it was there above, but nothing kept it from being deleted until now
+    if (fileref->deleted || fcb->deleted || fcb->subvol->dropped) {
+        ExReleaseResourceLite(&Vcb->tree_lock);
+        Status = STATUS_FILE_DELETED;
+        goto end2;
+    }
+
     KeQuerySystemTime(&time);
     win_time_to_unix(time, &now);
 
