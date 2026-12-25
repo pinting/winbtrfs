@@ -4104,7 +4104,7 @@ static NTSTATUS reserve_oplock(PIRP Irp, file_ref* fileref) {
 
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
-    Status = FsRtlOplockFsctrl(fcb_oplock(fcb), Irp, fileref->open_count);
+    Status = FsRtlOplockFsctrl(fcb_oplock(fcb), Irp, fcb->open_count);
     fcb->Header.IsFastIoPossible = fast_io_possible(fcb);
 
     ExReleaseResourceLite(fcb->Header.Resource);
