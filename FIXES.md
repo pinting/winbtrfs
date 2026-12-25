@@ -121,6 +121,7 @@ image after the test.
 | `b92482d5` | A file created in a folder just as that was being deleted was left without a folder. | Whether the folder is empty was looked at before the lock was taken that creating a file needs. | F45 |
 | `5710646c` | Space stayed allocated after the file it belonged to had gone (`btrfs check`: "extent item 1, found 0"). | What a request under way added after the deletion was never freed. The commit does it now. | F45 |
 | `08506198` | A request to create a file's stream could fail and leave an empty file, or one with the stream's allocation size. | The file made for a stream was treated as if it were what had been asked for. | F45 |
+| `875796f0` | A program that reserved more space for a stream than it then wrote got a stream with zeros at its end. | Setting a stream's allocation size, or giving one when it's overwritten, set the stream's size. | Code review, F37 |
 
 ## Crashes and hangs
 
