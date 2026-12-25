@@ -4890,12 +4890,10 @@ NTSTATUS fileref_get_filename(file_ref* fileref, PUNICODE_STRING fn, USHORT* nam
     return Status;
 }
 
-static NTSTATUS fill_in_file_name_information(FILE_NAME_INFORMATION* fni, fcb* fcb, file_ref* fileref, LONG* length) {
+static NTSTATUS fill_in_file_name_information(FILE_NAME_INFORMATION* fni, file_ref* fileref, LONG* length) {
     ULONG reqlen;
     UNICODE_STRING fn;
     NTSTATUS Status;
-    static const WCHAR datasuf[] = {':','$','D','A','T','A',0};
-    uint16_t datasuflen = sizeof(datasuf) - sizeof(WCHAR);
 
     if (!fileref) {
         ERR("called without fileref\n");
@@ -4913,25 +4911,11 @@ static NTSTATUS fill_in_file_name_information(FILE_NAME_INFORMATION* fni, fcb* f
     fn.Length = 0;
     fn.MaximumLength = (uint16_t)min(*length, 0xfffe);
 
+    // (a stream's name is without its type, ":$DATA", as on NTFS)
     Status = fileref_get_filename(fileref, &fn, NULL, &reqlen);
     if (!NT_SUCCESS(Status) && Status != STATUS_BUFFER_OVERFLOW) {
         ERR("fileref_get_filename returned %08lx\n", Status);
         return Status;
-    }
-
-    if (fcb->ads) {
-        if (Status == STATUS_BUFFER_OVERFLOW)
-            reqlen += datasuflen;
-        else {
-            if (fn.Length + datasuflen > fn.MaximumLength) {
-                RtlCopyMemory(&fn.Buffer[fn.Length / sizeof(WCHAR)], datasuf, fn.MaximumLength - fn.Length);
-                reqlen = fn.Length + datasuflen; // (only set by fileref_get_filename if the name didn't fit)
-                Status = STATUS_BUFFER_OVERFLOW;
-            } else {
-                RtlCopyMemory(&fn.Buffer[fn.Length / sizeof(WCHAR)], datasuf, datasuflen);
-                fn.Length += datasuflen;
-            }
-        }
     }
 
     if (Status == STATUS_BUFFER_OVERFLOW) {
@@ -5677,7 +5661,7 @@ static NTSTATUS query_info(device_extension* Vcb, PFILE_OBJECT FileObject, PIRP 
             length -= sizeof(FILE_ALIGNMENT_INFORMATION);
 
             if (length > 0)
-                fill_in_file_name_information(&fai->NameInformation, fcb, fileref, &length);
+                fill_in_file_name_information(&fai->NameInformation, fileref, &length);
 
             Status = STATUS_SUCCESS;
 
@@ -5775,7 +5759,7 @@ static NTSTATUS query_info(device_extension* Vcb, PFILE_OBJECT FileObject, PIRP 
 
             TRACE("FileNameInformation\n");
 
-            Status = fill_in_file_name_information(fni, fcb, fileref, &length);
+            Status = fill_in_file_name_information(fni, fileref, &length);
 
             break;
         }
@@ -5855,7 +5839,7 @@ static NTSTATUS query_info(device_extension* Vcb, PFILE_OBJECT FileObject, PIRP 
 
             TRACE("FileNormalizedNameInformation\n");
 
-            Status = fill_in_file_name_information(fni, fcb, fileref, &length);
+            Status = fill_in_file_name_information(fni, fileref, &length);
 
             break;
         }
