@@ -379,6 +379,7 @@ typedef struct _ccb {
     bool has_wildcard;
     bool specific_file;
     bool manage_volume_privilege;
+    bool may_access_device; // (a volume's handle) its device lets the user read or write it
     bool allow_extended_dasd_io;
     bool reserving;
     ACCESS_MASK access;

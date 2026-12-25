@@ -5128,6 +5128,32 @@ end:
     return Status;
 }
 
+// Whether the volume's device lets this user read or write it, also if the handle is opened with fewer rights: administrators
+// lock and dismount volumes by such handles (fsutil), and their privileges are off unless a program turns them on.
+static bool may_access_device(PDEVICE_OBJECT device, ACCESS_STATE* access_state, KPROCESSOR_MODE processor_mode) {
+    NTSTATUS Status;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    BOOLEAN allocated = false;
+    ACCESS_MASK granted = 0;
+    bool allowed = false;
+
+    Status = ObGetObjectSecurity(device, &sd, &allocated);
+    if (!NT_SUCCESS(Status)) {
+        ERR("ObGetObjectSecurity returned %08lx\n", Status);
+        return false;
+    }
+
+    if (sd) {
+        allowed = SeAccessCheck(sd, &access_state->SubjectSecurityContext, false, MAXIMUM_ALLOWED, 0, NULL,
+                                IoGetFileObjectGenericMapping(), processor_mode, &granted, &Status) &&
+                  granted & (FILE_READ_DATA | FILE_WRITE_DATA);
+    }
+
+    ObReleaseObjectSecurity(sd, allocated);
+
+    return allowed;
+}
+
 static bool has_manage_volume_privilege(ACCESS_STATE* access_state, KPROCESSOR_MODE processor_mode) {
     PRIVILEGE_SET privset;
 
@@ -5320,6 +5346,8 @@ again:
         ccb->access = IrpSp->Parameters.Create.SecurityContext->AccessState->PreviouslyGrantedAccess;
         ccb->manage_volume_privilege = has_manage_volume_privilege(IrpSp->Parameters.Create.SecurityContext->AccessState,
                                                                    IrpSp->Flags & SL_FORCE_ACCESS_CHECK ? UserMode : Irp->RequestorMode);
+        ccb->may_access_device = may_access_device(IrpSp->FileObject->DeviceObject, IrpSp->Parameters.Create.SecurityContext->AccessState,
+                                                   IrpSp->Flags & SL_FORCE_ACCESS_CHECK ? UserMode : Irp->RequestorMode);
         ccb->reserving = false;
         ccb->lxss = called_from_lxss();
 

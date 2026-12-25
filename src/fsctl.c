@@ -5997,7 +5997,7 @@ static bool may_dismount(PFILE_OBJECT FileObject) {
     ccb* ccb = FileObject ? FileObject->FsContext2 : NULL;
 
     return fcb && ccb && fcb == fcb->Vcb->volume_fcb &&
-           (ccb->access & (FILE_READ_DATA | FILE_WRITE_DATA) || ccb->manage_volume_privilege);
+           (ccb->access & (FILE_READ_DATA | FILE_WRITE_DATA) || ccb->may_access_device || ccb->manage_volume_privilege);
 }
 
 NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type) {
