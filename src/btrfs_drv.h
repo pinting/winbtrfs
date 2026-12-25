@@ -1032,6 +1032,36 @@ static __inline void* map_user_buffer(PIRP Irp, ULONG priority) {
     }
 }
 
+/* The file, folder or stream that a handle is for; NULL if it's the volume's (which every user may open, without any
+ * access rights) or the control device's: they have no inode, no subvolume and no name, and whoever takes them for a
+ * file's gets a bugcheck. The dispatch routines ask this, so that what they call needn't. */
+static __inline fcb* file_of_handle(PFILE_OBJECT FileObject) {
+    fcb* f = FileObject ? FileObject->FsContext : NULL;
+    ccb* c = FileObject ? FileObject->FsContext2 : NULL;
+
+    return f && c && c->fileref && f != f->Vcb->volume_fcb ? f : NULL;
+}
+
+/* Whether it's something with data and a size that programs may change. A folder's size is that of its names: the right to
+ * write to a file is the one to add files to a folder, so somebody who has it mustn't get to set that. */
+static __inline bool has_data(fcb* fcb) {
+    return fcb->ads || fcb->type == BTRFS_FT_REG_FILE || fcb->type == BTRFS_FT_SYMLINK;
+}
+
+// Whether the output buffer of a control code with a direct method is there: map_user_buffer gives no NULL afterwards,
+// unless the caller has no room for output anyway.
+static __inline NTSTATUS check_output_buffer(PIRP Irp, ULONG code, ULONG length) {
+    ULONG method = METHOD_FROM_CTL_CODE(code);
+
+    if (length == 0 || (method != METHOD_IN_DIRECT && method != METHOD_OUT_DIRECT))
+        return STATUS_SUCCESS;
+
+    if (!Irp->MdlAddress)
+        return STATUS_INVALID_USER_BUFFER;
+
+    return MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+}
+
 static __inline uint64_t unix_time_to_win(struct btrfs_timespec* t) {
     return (t->sec * 10000000) + (t->nsec / 100) + 116444736000000000;
 }

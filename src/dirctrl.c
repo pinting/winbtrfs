@@ -1183,6 +1183,11 @@ NTSTATUS __stdcall drv_directory_control(IN PDEVICE_OBJECT DeviceObject, IN PIRP
 
     Irp->IoStatus.Information = 0;
 
+    if (!file_of_handle(IrpSp->FileObject)) {
+        Status = STATUS_INVALID_PARAMETER;
+        goto end;
+    }
+
     func = IrpSp->MinorFunction;
 
     switch (func) {

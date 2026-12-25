@@ -5951,6 +5951,57 @@ static NTSTATUS fsctl_get_retrieval_pointers(device_extension* Vcb, PFILE_OBJECT
     return Status;
 }
 
+// the control codes whose functions take the handle for a file's, a folder's or a stream's
+static bool is_for_files(uint32_t type) {
+    switch (type) {
+        case FSCTL_REQUEST_OPLOCK_LEVEL_1:
+        case FSCTL_REQUEST_OPLOCK_LEVEL_2:
+        case FSCTL_REQUEST_BATCH_OPLOCK:
+        case FSCTL_OPLOCK_BREAK_ACKNOWLEDGE:
+        case FSCTL_OPBATCH_ACK_CLOSE_PENDING:
+        case FSCTL_OPLOCK_BREAK_NOTIFY:
+        case FSCTL_OPLOCK_BREAK_ACK_NO_2:
+        case FSCTL_REQUEST_FILTER_OPLOCK:
+        case FSCTL_REQUEST_OPLOCK:
+        case FSCTL_GET_RETRIEVAL_POINTERS:
+        case FSCTL_GET_OBJECT_ID:
+        case FSCTL_CREATE_OR_GET_OBJECT_ID:
+        case FSCTL_SET_REPARSE_POINT:
+        case FSCTL_GET_REPARSE_POINT:
+        case FSCTL_DELETE_REPARSE_POINT:
+        case FSCTL_SET_SPARSE:
+        case FSCTL_SET_ZERO_DATA:
+        case FSCTL_QUERY_ALLOCATED_RANGES:
+        case FSCTL_DUPLICATE_EXTENTS_TO_FILE:
+        case FSCTL_BTRFS_GET_FILE_IDS:
+        case FSCTL_BTRFS_CREATE_SUBVOL:
+        case FSCTL_BTRFS_CREATE_SNAPSHOT:
+        case FSCTL_BTRFS_GET_INODE_INFO:
+        case FSCTL_BTRFS_SET_INODE_INFO:
+        case FSCTL_BTRFS_MKNOD:
+        case FSCTL_BTRFS_RECEIVED_SUBVOL:
+        case FSCTL_BTRFS_GET_XATTRS:
+        case FSCTL_BTRFS_SET_XATTR:
+        case FSCTL_BTRFS_SEND_SUBVOL:
+        case FSCTL_BTRFS_READ_SEND_BUFFER:
+        case FSCTL_BTRFS_GET_CSUM_INFO:
+            return true;
+
+        default:
+            return false;
+    }
+}
+
+/* Whether a handle is one to lock and dismount the volume by: the volume's own, of somebody whom its device allows to read
+ * or write it, or who may manage volumes. Every user gets a handle to a volume, by FILE_EXECUTE, and to some file. */
+static bool may_dismount(PFILE_OBJECT FileObject) {
+    fcb* fcb = FileObject ? FileObject->FsContext : NULL;
+    ccb* ccb = FileObject ? FileObject->FsContext2 : NULL;
+
+    return fcb && ccb && fcb == fcb->Vcb->volume_fcb &&
+           (ccb->access & (FILE_READ_DATA | FILE_WRITE_DATA) || ccb->manage_volume_privilege);
+}
+
 NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type) {
     PIRP Irp = *Pirp;
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
@@ -5961,6 +6012,17 @@ NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type) {
 
         if (Vcb->type == VCB_TYPE_FS)
             FsRtlCheckOplock(fcb_oplock(IrpSp->FileObject->FsContext), Irp, NULL, NULL, NULL);
+    }
+
+    Status = check_output_buffer(Irp, type, IrpSp->Parameters.FileSystemControl.OutputBufferLength);
+    if (!NT_SUCCESS(Status)) {
+        WARN("there is no output buffer for fsctl %x (%08lx)\n", type, Status);
+        return Status;
+    }
+
+    if (is_for_files(type) && !file_of_handle(IrpSp->FileObject)) {
+        WARN("fsctl %x isn't for the volume\n", type);
+        return STATUS_INVALID_PARAMETER;
     }
 
     switch (type) {
@@ -6407,8 +6469,11 @@ NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type) {
             break;
 
         case FSCTL_GET_INTEGRITY_INFORMATION:
-            Status = get_integrity_information(DeviceObject->DeviceExtension, IrpSp->FileObject, map_user_buffer(Irp, NormalPagePriority),
+            Status = get_integrity_information(DeviceObject->DeviceExtension, IrpSp->FileObject, Irp->AssociatedIrp.SystemBuffer,
                                                IrpSp->Parameters.FileSystemControl.OutputBufferLength);
+
+            if (NT_SUCCESS(Status))
+                Irp->IoStatus.Information = sizeof(FSCTL_GET_INTEGRITY_INFORMATION_BUFFER);
             break;
 
         case FSCTL_SET_INTEGRITY_INFORMATION:

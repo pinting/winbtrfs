@@ -230,7 +230,10 @@ static NTSTATUS ioctl_unload(PIRP Irp) {
 
 static NTSTATUS control_ioctl(PIRP Irp) {
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
-    NTSTATUS Status;
+    NTSTATUS Status = check_output_buffer(Irp, IrpSp->Parameters.DeviceIoControl.IoControlCode, IrpSp->Parameters.DeviceIoControl.OutputBufferLength);
+
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     switch (IrpSp->Parameters.DeviceIoControl.IoControlCode) {
         case IOCTL_BTRFS_QUERY_FILESYSTEMS:

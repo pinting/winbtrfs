@@ -717,8 +717,8 @@ NTSTATUS __stdcall drv_query_security(IN PDEVICE_OBJECT DeviceObject, IN PIRP Ir
         goto end;
     }
 
-    if (!ccb) {
-        ERR("no ccb\n");
+    if (!file_of_handle(FileObject)) {
+        WARN("not a file\n");
         Status = STATUS_INVALID_PARAMETER;
         goto end;
     }
@@ -888,8 +888,8 @@ NTSTATUS __stdcall drv_set_security(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
         goto end;
     }
 
-    if (!ccb) {
-        ERR("no ccb\n");
+    if (!file_of_handle(FileObject)) {
+        WARN("not a file\n");
         Status = STATUS_INVALID_PARAMETER;
         goto end;
     }

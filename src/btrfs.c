@@ -5995,9 +5995,16 @@ static NTSTATUS __stdcall drv_file_system_control(_In_ PDEVICE_OBJECT DeviceObje
         goto end;
     }
 
-    Status = STATUS_NOT_IMPLEMENTED;
-
     IrpSp = IoGetCurrentIrpStackLocation( Irp );
+
+    // The control device, which every user may open, stands for no volume: what follows would take its extension for one.
+    if (Vcb->type == VCB_TYPE_CONTROL && IrpSp->MinorFunction != IRP_MN_MOUNT_VOLUME &&
+        (IrpSp->MinorFunction == IRP_MN_VERIFY_VOLUME || IrpSp->Parameters.FileSystemControl.FsControlCode != FSCTL_INVALIDATE_VOLUMES)) {
+        Status = STATUS_INVALID_DEVICE_REQUEST;
+        goto end;
+    }
+
+    Status = STATUS_NOT_IMPLEMENTED;
 
     Irp->IoStatus.Information = 0;
 
@@ -6052,16 +6059,19 @@ _Function_class_(DRIVER_DISPATCH)
 static NTSTATUS __stdcall drv_lock_control(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     NTSTATUS Status;
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
-    fcb* fcb = IrpSp->FileObject ? IrpSp->FileObject->FsContext : NULL;
     device_extension* Vcb = DeviceObject->DeviceExtension;
+    fcb* fcb;
     bool top_level;
 
     FsRtlEnterFileSystem();
 
     top_level = is_top_level(Irp);
 
-    if (Vcb && Vcb->type == VCB_TYPE_VOLUME) {
-        Status = STATUS_INVALID_DEVICE_REQUEST;
+    TRACE("lock control\n");
+
+    // (whoever ends here without FsRtlProcessFileLock completes the request itself)
+    if (!Vcb || Vcb->type != VCB_TYPE_FS || !file_of_handle(IrpSp->FileObject)) {
+        Status = Vcb && Vcb->type == VCB_TYPE_VOLUME ? STATUS_INVALID_DEVICE_REQUEST : STATUS_INVALID_PARAMETER;
 
         Irp->IoStatus.Status = Status;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -6069,13 +6079,7 @@ static NTSTATUS __stdcall drv_lock_control(_In_ PDEVICE_OBJECT DeviceObject, _In
         goto exit;
     }
 
-    TRACE("lock control\n");
-
-    if (!fcb) {
-        ERR("fcb was NULL\n");
-        Status = STATUS_INVALID_PARAMETER;
-        goto exit;
-    }
+    fcb = IrpSp->FileObject->FsContext;
 
     FsRtlCheckOplock(fcb_oplock(fcb), Irp, NULL, NULL, NULL);
 

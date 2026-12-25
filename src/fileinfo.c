@@ -4460,14 +4460,8 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
         goto end;
     }
 
-    if (!fcb) {
-        ERR("no fcb\n");
-        Status = STATUS_INVALID_PARAMETER;
-        goto end;
-    }
-
-    if (!ccb) {
-        ERR("no ccb\n");
+    if (!file_of_handle(IrpSp->FileObject)) {
+        WARN("not a file\n");
         Status = STATUS_INVALID_PARAMETER;
         goto end;
     }
