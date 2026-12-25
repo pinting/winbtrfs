@@ -210,6 +210,7 @@ image after the test.
 | `f20b03e5` | Windows could crash if a volume was dismounted or pulled out while the list of volumes was being looked through, or its last file closed. | Several places took volumes off the list and freed them, each with its own idea of when. One count and one function decide that now. | F45 |
 | `8e631aff` | On a disk whose driver does buffered I/O, nothing could be read. With little memory, reading or writing could crash Windows. | Such a driver got no system buffer, and an address that may be missing was used unchecked. | Code review |
 | `a2ac644c` | FSCTL_BTRFS_CREATE_SUBVOL on a handle of a folder's stream crashed Windows, for any user that may write there. Such a stream could also be listed like a folder. | A stream had the type of the file or folder it belongs to, so every check for a folder let a folder's stream through. Now a stream is always plain data. | F45, F37 |
+| `b4f4781d` | When memory ran out while btrfs receive set a file's ACL, the next access to that file crashed Windows. | The old security descriptor was freed before the new one was made. | Code review |
 
 ## Wrong results
 
