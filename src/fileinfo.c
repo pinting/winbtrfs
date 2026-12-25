@@ -4389,7 +4389,7 @@ static NTSTATUS set_case_sensitive_information(PIRP Irp) {
     FILE_CASE_SENSITIVE_INFORMATION* fcsi = (FILE_CASE_SENSITIVE_INFORMATION*)Irp->AssociatedIrp.SystemBuffer;
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
 
-    if (IrpSp->Parameters.FileSystemControl.InputBufferLength < sizeof(FILE_CASE_SENSITIVE_INFORMATION))
+    if (IrpSp->Parameters.SetFile.Length < sizeof(FILE_CASE_SENSITIVE_INFORMATION))
         return STATUS_INFO_LENGTH_MISMATCH;
 
     PFILE_OBJECT FileObject = IrpSp->FileObject;
