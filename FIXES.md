@@ -22,6 +22,7 @@ image after the test.
 | `3c3db7b5` | Who was only allowed to read a file could empty it (CREATE_ALWAYS with GENERIC_READ). | Only the access that the program had asked for was checked. | Code review, F37 |
 | `90f9f9e1` | Who could only read a file could change the type of its compression. | FSCTL_BTRFS_SET_INODE_INFO checked the right for the file's flags only. | Code review |
 | `70f80951` | A disk that somebody had made for it, with right checksums and wrong metadata, could make the kernel read or write outside its buffers. | Sizes and offsets were checked in some of the places that use them. Each item is checked now when its block is read, before anything uses it. | Code review, fuzzing, B30 |
+| `c01445af` | A disk that somebody had made for it, without the extent tree, the device tree or the tree of checksums, crashed Windows when it was plugged in. A damaged one could do the same. | Nobody looked whether these trees are there. A volume without them isn't mounted now. | Code review, B30 |
 
 ## Data loss and corruption
 
