@@ -3781,6 +3781,12 @@ static NTSTATUS look_for_roots(_Requires_exclusive_lock_held_(_Curr_->tree_lock)
             return Status;
     } while (!end);
 
+    // every volume has these, and nobody who uses them looks whether they are there
+    if (!Vcb->extent_root || !Vcb->dev_root || !Vcb->checksum_root) {
+        ERR("no %s tree found\n", !Vcb->extent_root ? "extent" : (!Vcb->dev_root ? "device" : "checksum"));
+        return STATUS_FILE_CORRUPT_ERROR;
+    }
+
     if (!Vcb->readonly && !Vcb->data_reloc_root) {
         root* reloc_root;
         struct btrfs_inode_item* ii;
