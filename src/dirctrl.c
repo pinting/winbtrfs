@@ -772,6 +772,11 @@ static NTSTATUS query_directory(PIRP Irp) {
         return STATUS_INVALID_PARAMETER;
     }
 
+    if (fcb->type != BTRFS_FT_DIR) { // the right to list a folder is the one to read a file or a stream
+        WARN("not a directory\n");
+        return STATUS_INVALID_PARAMETER;
+    }
+
     if (Irp->RequestorMode == UserMode && !(ccb->access & FILE_LIST_DIRECTORY)) {
         WARN("insufficient privileges\n");
         return STATUS_ACCESS_DENIED;

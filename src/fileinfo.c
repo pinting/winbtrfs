@@ -1586,7 +1586,7 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
     dir_child* dc;
     fcb* dummyfcb;
 
-    if (fileref->fcb->type != BTRFS_FT_REG_FILE)
+    if (fileref->parent->fcb->type != BTRFS_FT_REG_FILE)
         return STATUS_INVALID_PARAMETER;
 
     if (!(flags & FILE_RENAME_IGNORE_READONLY_ATTRIBUTE) && fileref->parent->fcb->atts & FILE_ATTRIBUTE_READONLY) {
@@ -4979,7 +4979,7 @@ static NTSTATUS fill_in_file_attribute_information(FILE_ATTRIBUTE_TAG_INFORMATIO
     if (!(ati->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
         ati->ReparseTag = 0;
     else
-        ati->ReparseTag = get_reparse_tag_fcb(fcb);
+        ati->ReparseTag = get_reparse_tag_fcb(fcb->ads ? ccb->fileref->parent->fcb : fcb);
 
     return STATUS_SUCCESS;
 }
@@ -5501,6 +5501,9 @@ static NTSTATUS fill_in_file_stat_information(FILE_STAT_INFORMATION* fsi, fcb* f
         fsi->FileAttributes = fcb->atts == 0 ? FILE_ATTRIBUTE_NORMAL : fcb->atts;
     }
 
+    if (fcb->ads) // the rest is the file's
+        fcb = ccb->fileref->parent->fcb;
+
     if (fcb->type == BTRFS_FT_SOCK)
         fsi->ReparseTag = IO_REPARSE_TAG_AF_UNIX;
     else if (fcb->type == BTRFS_FT_FIFO)
@@ -5517,10 +5520,7 @@ static NTSTATUS fill_in_file_stat_information(FILE_STAT_INFORMATION* fsi, fcb* f
     if (fcb->type == BTRFS_FT_SOCK || fcb->type == BTRFS_FT_FIFO || fcb->type == BTRFS_FT_CHRDEV || fcb->type == BTRFS_FT_BLKDEV)
         fsi->FileAttributes |= FILE_ATTRIBUTE_REPARSE_POINT;
 
-    if (fcb->ads)
-        fsi->NumberOfLinks = ccb->fileref->parent->fcb->inode_item.nlink;
-    else
-        fsi->NumberOfLinks = fcb->inode_item.nlink;
+    fsi->NumberOfLinks = fcb->inode_item.nlink;
 
     fsi->EffectiveAccess = ccb->access;
 
@@ -5560,6 +5560,9 @@ static NTSTATUS fill_in_file_stat_lx_information(FILE_STAT_LX_INFORMATION* fsli,
         fsli->FileAttributes = fcb->atts == 0 ? FILE_ATTRIBUTE_NORMAL : fcb->atts;
     }
 
+    if (fcb->ads) // the rest is the file's
+        fcb = ccb->fileref->parent->fcb;
+
     if (fcb->type == BTRFS_FT_SOCK)
         fsli->ReparseTag = IO_REPARSE_TAG_AF_UNIX;
     else if (fcb->type == BTRFS_FT_FIFO)
@@ -5576,10 +5579,7 @@ static NTSTATUS fill_in_file_stat_lx_information(FILE_STAT_LX_INFORMATION* fsli,
     if (fcb->type == BTRFS_FT_SOCK || fcb->type == BTRFS_FT_FIFO || fcb->type == BTRFS_FT_CHRDEV || fcb->type == BTRFS_FT_BLKDEV)
         fsli->FileAttributes |= FILE_ATTRIBUTE_REPARSE_POINT;
 
-    if (fcb->ads)
-        fsli->NumberOfLinks = ccb->fileref->parent->fcb->inode_item.nlink;
-    else
-        fsli->NumberOfLinks = fcb->inode_item.nlink;
+    fsli->NumberOfLinks = fcb->inode_item.nlink;
 
     fsli->EffectiveAccess = ccb->access;
     fsli->LxFlags = LX_FILE_METADATA_HAS_UID | LX_FILE_METADATA_HAS_GID | LX_FILE_METADATA_HAS_MODE | LX_FILE_METADATA_HAS_DEVICE_ID;

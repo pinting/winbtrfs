@@ -1413,7 +1413,7 @@ static NTSTATUS open_fcb_stream(_Requires_lock_held_(_Curr_->tree_lock) _Require
 
     fcb->subvol = parent->subvol;
     fcb->inode = parent->inode;
-    fcb->type = parent->type;
+    fcb->type = BTRFS_FT_REG_FILE; // it's data, whatever it belongs to: who asks whether something is a folder needn't know of streams
     fcb->ads = true;
     fcb->adshash = crc32;
     fcb->adsxattr = xattr;
@@ -2892,7 +2892,7 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
     fcb->subvol = parfileref->fcb->subvol;
     fcb->inode = parfileref->fcb->inode;
     fcb->hash = parfileref->fcb->hash;
-    fcb->type = parfileref->fcb->type;
+    fcb->type = BTRFS_FT_REG_FILE; // (see open_fcb_stream)
 
     fcb->ads = true;
 
