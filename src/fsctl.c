@@ -6039,6 +6039,11 @@ NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type) {
             break;
 
         case FSCTL_LOCK_VOLUME:
+            if (!may_dismount(IrpSp->FileObject)) {
+                Status = STATUS_ACCESS_DENIED;
+                break;
+            }
+
             Status = lock_volume(DeviceObject->DeviceExtension, Irp);
             break;
 
@@ -6047,6 +6052,11 @@ NTSTATUS fsctl_request(PDEVICE_OBJECT DeviceObject, PIRP* Pirp, uint32_t type) {
             break;
 
         case FSCTL_DISMOUNT_VOLUME:
+            if (!may_dismount(IrpSp->FileObject)) {
+                Status = STATUS_ACCESS_DENIED;
+                break;
+            }
+
             Status = dismount_volume(DeviceObject->DeviceExtension, false, Irp);
             break;
 
