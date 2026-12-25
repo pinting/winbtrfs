@@ -1486,6 +1486,8 @@ void drop_tree_marks(tree* t) __attribute__((nonnull(1)));
 uint64_t data_space_to_use(device_extension* Vcb) __attribute__((nonnull(1)));
 void note_unreserved_write(device_extension* Vcb, bool failed) __attribute__((nonnull(1)));
 void release_data_space(fcb* fcb, uint64_t start, uint64_t end) __attribute__((nonnull(1)));
+bool may_be_inline(fcb* fcb, uint64_t size) __attribute__((nonnull(1)));
+NTSTATUS give_proper_extents(fcb* fcb, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,3)));
 NTSTATUS extend_file(fcb* fcb, file_ref* fileref, uint64_t end, bool prealloc, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,6)));
 NTSTATUS excise_extents(device_extension* Vcb, fcb* fcb, uint64_t start_data, uint64_t end_data, PIRP Irp, LIST_ENTRY* rollback) __attribute__((nonnull(1,2)));
 chunk* get_chunk_from_address(device_extension* Vcb, uint64_t address) __attribute__((nonnull(1)));

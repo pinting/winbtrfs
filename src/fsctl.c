@@ -1863,7 +1863,7 @@ static NTSTATUS zero_data(device_extension* Vcb, fcb* fcb, uint64_t start, uint6
     ULONG buf_head;
     uint8_t* data;
 
-    make_inline = fcb->inode_item.size <= Vcb->options.max_inline || fcb_is_inline(fcb);
+    make_inline = may_be_inline(fcb, fcb->inode_item.size);
 
     if (!make_inline)
         compress = write_fcb_compressed(fcb);
@@ -2157,7 +2157,15 @@ static NTSTATUS set_zero_data(device_extension* Vcb, PFILE_OBJECT FileObject, vo
         goto end;
     }
 
-    if (ext->extent_data.type == BTRFS_FILE_EXTENT_INLINE) {
+    if (ext->extent_data.type == BTRFS_FILE_EXTENT_INLINE && !may_be_inline(fcb, fcb->inode_item.size)) {
+        Status = give_proper_extents(fcb, Irp, &rollback);
+        if (!NT_SUCCESS(Status)) {
+            ERR("give_proper_extents returned %08lx\n", Status);
+            goto end;
+        }
+    }
+
+    if (fcb_is_inline(fcb)) {
         Status = zero_data(Vcb, fcb, fzdi->FileOffset.QuadPart, beyond - fzdi->FileOffset.QuadPart, Irp, &rollback);
         if (!NT_SUCCESS(Status)) {
             ERR("zero_data returned %08lx\n", Status);
@@ -3663,6 +3671,8 @@ bool fcb_is_inline(fcb* fcb) {
     return false;
 }
 
+#define MAX_COPIED_CLONE 0x20000 // more than a stream or an inline extent can have, rounded up to a sector
+
 static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject, void* data, ULONG datalen, PIRP Irp) {
     DUPLICATE_EXTENTS_DATA* ded = (DUPLICATE_EXTENTS_DATA*)data;
     fcb *fcb = FileObject ? FileObject->FsContext : NULL, *sourcefcb;
@@ -3827,11 +3837,26 @@ static NTSTATUS duplicate_extents(device_extension* Vcb, PFILE_OBJECT FileObject
         goto end;
     }
 
-    make_inline = fcb->ads ? false : (fcb->inode_item.size <= Vcb->options.max_inline || fcb_is_inline(fcb));
+    make_inline = fcb->ads ? false : may_be_inline(fcb, fcb->inode_item.size);
+
+    if (!fcb->ads && !make_inline) {
+        Status = give_proper_extents(fcb, Irp, &rollback);
+        if (!NT_SUCCESS(Status)) {
+            ERR("give_proper_extents returned %08lx\n", Status);
+            goto end;
+        }
+    }
 
     if (fcb->ads || sourcefcb->ads || make_inline || fcb_is_inline(sourcefcb)) {
         uint8_t* data2;
         ULONG bytes_read, dataoff, datalen2, to_read;
+
+        // Read into memory, as only small files are. (A bigger one with an inline extent is one that earlier versions
+        // have written: whoever wants to clone it copies it instead.)
+        if (ded->ByteCount.QuadPart > MAX_COPIED_CLONE) {
+            Status = STATUS_NOT_SUPPORTED;
+            goto end;
+        }
 
         if (make_inline) {
             if ((uint64_t)ded->TargetFileOffset.QuadPart > (uint64_t)fcb->inode_item.size) {

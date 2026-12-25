@@ -4278,6 +4278,83 @@ static NTSTATUS zero_end_of_sector(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY*
     return Status;
 }
 
+// The file's first extent, NULL if it has none.
+static extent* first_live_extent(fcb* fcb) {
+    for (LIST_ENTRY* le = fcb->extents.Flink; le != &fcb->extents; le = le->Flink) {
+        extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+
+        if (!ext->ignore)
+            return ext;
+    }
+
+    return NULL;
+}
+
+/* Whether the data of a file of that size is to be in an inline extent. That has to be the file's only one: with space
+ * preallocated behind it, the file could grow to any size, and all of it was taken for the small file that an inline
+ * extent stands for, and read into one buffer. */
+bool may_be_inline(fcb* fcb, uint64_t size) {
+    if (size > fcb->Vcb->options.max_inline)
+        return false;
+
+    for (LIST_ENTRY* le = fcb->extents.Blink; le != &fcb->extents; le = le->Blink) {
+        extent* ext = CONTAINING_RECORD(le, extent, list_entry);
+
+        if (!ext->ignore) {
+            return ext->extent_data.type == BTRFS_FILE_EXTENT_INLINE ||
+                   ext->offset + ext->extent_data.num_bytes <= sector_align(size, fcb->Vcb->superblock.sectorsize);
+        }
+    }
+
+    return true;
+}
+
+/* Moves what a file has in an inline extent to one of its own. To be called before a file is changed whose data is
+ * inline, and may not be (see may_be_inline): it's to grow, or it's one that earlier versions have written. */
+NTSTATUS give_proper_extents(fcb* fcb, PIRP Irp, LIST_ENTRY* rollback) {
+    extent* ext = first_live_extent(fcb);
+    uint64_t origlength, length;
+    uint8_t* data;
+    NTSTATUS Status;
+
+    if (!ext || ext->extent_data.type != BTRFS_FILE_EXTENT_INLINE)
+        return STATUS_SUCCESS;
+
+    TRACE("giving inline file proper extents\n");
+
+    origlength = ext->extent_data.ram_bytes;
+    length = sector_align(origlength, fcb->Vcb->superblock.sectorsize);
+
+    data = alloc_patiently(PagedPool, (ULONG)length);
+    if (!data) {
+        ERR("could not allocate %I64x bytes for data\n", length);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    Status = read_file(fcb, data, 0, origlength, NULL, Irp);
+    if (!NT_SUCCESS(Status)) {
+        ERR("read_file returned %08lx\n", Status);
+        goto end;
+    }
+
+    RtlZeroMemory(data + origlength, (ULONG)(length - origlength));
+
+    Status = excise_extents(fcb->Vcb, fcb, 0, length, Irp, rollback);
+    if (!NT_SUCCESS(Status)) {
+        ERR("excise_extents returned %08lx\n", Status);
+        goto end;
+    }
+
+    Status = do_write_file(fcb, 0, length, data, Irp, false, 0, rollback);
+    if (!NT_SUCCESS(Status))
+        ERR("do_write_file returned %08lx\n", Status);
+
+end:
+    ExFreePool(data);
+
+    return Status;
+}
+
 __attribute__((nonnull(1,4)))
 NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
     NTSTATUS Status;
@@ -4287,7 +4364,9 @@ NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
 
     // FIXME - convert into inline extent if short enough
 
-    if (end > 0 && fcb_is_inline(fcb)) {
+    // (it's the only extent, or the others are cut off with the rest: see may_be_inline)
+    if (end > 0 && fcb_is_inline(fcb) &&
+        end <= sector_align(first_live_extent(fcb)->extent_data.ram_bytes, fcb->Vcb->superblock.sectorsize)) {
         uint8_t* buf;
         bool make_inline = end <= fcb->Vcb->options.max_inline;
 
@@ -4304,7 +4383,7 @@ NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
             return Status;
         }
 
-        Status = excise_extents(fcb->Vcb, fcb, 0, fcb->inode_item.size, Irp, rollback);
+        Status = excise_extents(fcb->Vcb, fcb, 0, fcb_extents_end(fcb), Irp, rollback);
         if (!NT_SUCCESS(Status)) {
             ERR("excise_extents returned %08lx\n", Status);
             ExFreePool(buf);
@@ -4376,8 +4455,9 @@ NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
         }
     }
 
+    // also what's allocated beyond the file's size
     Status = excise_extents(fcb->Vcb, fcb, sector_align(end, fcb->Vcb->superblock.sectorsize),
-                            sector_align(fcb->inode_item.size, fcb->Vcb->superblock.sectorsize), Irp, rollback);
+                            fcb_extents_end(fcb), Irp, rollback);
     if (!NT_SUCCESS(Status)) {
         ERR("excise_extents returned %08lx\n", Status);
         return Status;
@@ -4436,50 +4516,17 @@ NTSTATUS extend_file(fcb* fcb, file_ref* fileref, uint64_t end, bool prealloc, P
             oldalloc = ext->offset + (ed->type == BTRFS_FILE_EXTENT_INLINE ? ed->ram_bytes : ed->num_bytes);
             cur_inline = ed->type == BTRFS_FILE_EXTENT_INLINE;
 
+            // so little needs no space of its own (and the file's size stays what it is)
+            if (cur_inline && prealloc && end <= fcb->Vcb->options.max_inline)
+                return STATUS_SUCCESS;
+
             if (cur_inline && end > fcb->Vcb->options.max_inline) {
-                uint64_t origlength, length;
-                uint8_t* data;
-
-                TRACE("giving inline file proper extents\n");
-
-                origlength = ed->ram_bytes;
+                Status = give_proper_extents(fcb, Irp, rollback);
+                if (!NT_SUCCESS(Status))
+                    return Status;
 
                 cur_inline = false;
-
-                length = sector_align(origlength, fcb->Vcb->superblock.sectorsize);
-
-                data = alloc_patiently(PagedPool, (ULONG)length);
-                if (!data) {
-                    ERR("could not allocate %I64x bytes for data\n", length);
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                }
-
-                Status = read_file(fcb, data, 0, origlength, NULL, Irp);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("read_file returned %08lx\n", Status);
-                    ExFreePool(data);
-                    return Status;
-                }
-
-                RtlZeroMemory(data + origlength, (ULONG)(length - origlength));
-
-                Status = excise_extents(fcb->Vcb, fcb, 0, fcb->inode_item.size, Irp, rollback);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("excise_extents returned %08lx\n", Status);
-                    ExFreePool(data);
-                    return Status;
-                }
-
-                Status = do_write_file(fcb, 0, length, data, Irp, false, 0, rollback);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("do_write_file returned %08lx\n", Status);
-                    ExFreePool(data);
-                    return Status;
-                }
-
-                oldalloc = ext->offset + length;
-
-                ExFreePool(data);
+                oldalloc = sector_align(oldalloc, fcb->Vcb->superblock.sectorsize);
             }
 
             if (cur_inline) {
@@ -4614,7 +4661,7 @@ NTSTATUS extend_file(fcb* fcb, file_ref* fileref, uint64_t end, bool prealloc, P
                 }
 
                 fcb->Header.AllocationSize.QuadPart = newalloc;
-            } else {
+            } else if (!prealloc) { // (as above)
                 uint8_t compress_type;
                 unsigned int inline_len;
                 struct btrfs_file_extent_item* ed;
@@ -5724,7 +5771,7 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
     if (fcb->ads)
         make_inline = false;
     else
-        make_inline = newlength <= fcb->Vcb->options.max_inline;
+        make_inline = may_be_inline(fcb, newlength);
 
     if (changed_length) {
         if (newlength > (uint64_t)fcb->Header.AllocationSize.QuadPart) {
@@ -5893,8 +5940,15 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
             bufhead = 0;
         }
 
-        if (fcb_is_inline(fcb))
-            end_data = max(end_data, sector_align(fcb->inode_item.size, Vcb->superblock.sectorsize));
+        // an inline extent can only be replaced as a whole
+        if (!make_inline && fcb_is_inline(fcb)) {
+            uint64_t inline_end = sector_align(first_live_extent(fcb)->extent_data.ram_bytes, Vcb->superblock.sectorsize);
+
+            if (start_data < inline_end) {
+                start_data = 0;
+                end_data = max(end_data, inline_end);
+            }
+        }
 
         fcb->Header.ValidDataLength.QuadPart = newlength;
         TRACE("fcb %p FileSize = %I64x\n", fcb, fcb->Header.FileSize.QuadPart);
