@@ -124,6 +124,7 @@ image after the test.
 | `875796f0` | A program that reserved more space for a stream than it then wrote got a stream with zeros at its end. | Setting a stream's allocation size, or giving one when it's overwritten, set the stream's size. | Code review, F37 |
 | `90039321` | A symlink that was opened by file ID turned into a character device, a socket or block device into a folder. Renaming it then wrote the wrong type to the disk. | The type in the mode is a number, but it was compared bit by bit, and the types' bits overlap. A wrong type in a folder's entry was believed as well. Now the inode decides. | Code review, B26, B30 |
 | `197620ef` | A small file that a program made longer and then cut to 2049 to 4096 bytes could keep its old length, with the data that had been cut off. | Setting the size succeeded without storing it if the file's data had been in the metadata and didn't fit there with the new size. | F34, F2 with small files, F37 |
+| `b16f5790` | A program, or a client in the network, could be allowed to cache writes to a file that another program had open by another hard link. Each saw old contents, and the later write won. | For an oplock only the opens of the same name were counted. | Code review, F34 |
 
 ## Crashes and hangs
 
