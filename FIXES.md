@@ -191,6 +191,7 @@ image after the test.
 | `f25af523` | Scrub crashed Windows (0x7E) on a RAID5 or RAID6 if a sector couldn't be read in the free space beside a tree block, and that block had to be repaired, too. | The bitmap of the sectors with checksums was only set up for data. For metadata, whatever was on the stack was used. | B29 |
 | `af563d98` | Each try to mount a damaged volume lost kernel memory (200 KB), and Windows tries again at every access. | A failed mount and an unmount each had their own list of what to free, neither complete. Both use one now. | Code review, B30 |
 | `6d83bb91` | After a failed mount of a damaged volume the disk's driver (WinLUKS) couldn't unload until a restart. | The reference that IoCreateStreamFileObject takes on the VPB was only given back by an unmount. | B5, B30 |
+| `bb1ffc61` | Opening a file with several hard links crashed Windows if there was no memory for their names. | Two allocations weren't checked. The code was there twice, for the two ways of storing links. | Code review |
 
 ## Wrong results
 
