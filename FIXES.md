@@ -23,6 +23,7 @@ image after the test.
 | `90f9f9e1` | Who could only read a file could change the type of its compression. | FSCTL_BTRFS_SET_INODE_INFO checked the right for the file's flags only. | Code review |
 | `70f80951` | A disk that somebody had made for it, with right checksums and wrong metadata, could make the kernel read or write outside its buffers. | Sizes and offsets were checked in some of the places that use them. Each item is checked now when its block is read, before anything uses it. | Code review, fuzzing, B30 |
 | `c01445af` | A disk that somebody had made for it, without the extent tree, the device tree or the tree of checksums, crashed Windows when it was plugged in. A damaged one could do the same. | Nobody looked whether these trees are there. A volume without them isn't mounted now. | Code review, B30 |
+| `7c90629d` | A program could read a megabyte or more of the kernel's memory from a file on a disk that somebody had made for it. Other files there made the driver hang, or write behind its buffers. | What an extent said of its lengths was believed. A file's extents are checked now when it is opened or sent, and a wrong one is an error of this file only. | Code review, B30 |
 
 ## Data loss and corruption
 
