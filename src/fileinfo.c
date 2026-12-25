@@ -3568,6 +3568,11 @@ static NTSTATUS set_end_of_file_information(device_extension* Vcb, PIRP Irp, PFI
     TRACE("FileObject: AllocationSize = %I64x, FileSize = %I64x, ValidDataLength = %I64x\n",
         fcb->Header.AllocationSize.QuadPart, fcb->Header.FileSize.QuadPart, fcb->Header.ValidDataLength.QuadPart);
 
+    if (feofi->EndOfFile.QuadPart < 0) {
+        Status = STATUS_INVALID_PARAMETER;
+        goto end;
+    }
+
     new_end_of_file = feofi->EndOfFile.QuadPart;
 
     /* The lazy writer sometimes tries to round files to the next page size through CcSetValidData -
@@ -3745,6 +3750,11 @@ static NTSTATUS set_allocation_information(device_extension* Vcb, PIRP Irp, PFIL
     TRACE("paging IO: %s\n", Irp->Flags & IRP_PAGING_IO ? "true" : "false");
     TRACE("FileObject: AllocationSize = %I64x, FileSize = %I64x, ValidDataLength = %I64x\n",
         fcb->Header.AllocationSize.QuadPart, fcb->Header.FileSize.QuadPart, fcb->Header.ValidDataLength.QuadPart);
+
+    if (fai->AllocationSize.QuadPart < 0 || fai->AllocationSize.QuadPart > MAXLONGLONG - fcb->Vcb->superblock.sectorsize) {
+        Status = fai->AllocationSize.QuadPart < 0 ? STATUS_INVALID_PARAMETER : STATUS_DISK_FULL;
+        goto end;
+    }
 
     new_allocation_size = sector_align(fai->AllocationSize.QuadPart, fcb->Vcb->superblock.sectorsize);
     old_allocation_size = sector_align(fcb->inode_item.size, fcb->Vcb->superblock.sectorsize);

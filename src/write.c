@@ -4414,6 +4414,9 @@ NTSTATUS extend_file(fcb* fcb, file_ref* fileref, uint64_t end, bool prealloc, P
         extent* ext = NULL;
         LIST_ENTRY* le;
 
+        if (end > MAX_FILE_SIZE && end > fcb->inode_item.size)
+            return STATUS_DISK_FULL; // (as NTFS says)
+
         le = fcb->extents.Blink;
         while (le != &fcb->extents) {
             extent* ext2 = CONTAINING_RECORD(le, extent, list_entry);
@@ -5577,6 +5580,12 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
         offset = fcb->Header.FileSize; // for now: see below, where the file is locked
 
     off64 = offset.QuadPart;
+
+    // before the cache or the reservation reckon with it (extend_file refuses it, too)
+    if (offset.QuadPart < 0)
+        return STATUS_INVALID_PARAMETER;
+    else if (!paging_io && off64 + *length > MAX_FILE_SIZE && off64 + *length > (uint64_t)fcb->Header.FileSize.QuadPart)
+        return STATUS_DISK_FULL;
 
     TRACE("fcb->Header.Flags = %x\n", fcb->Header.Flags);
 

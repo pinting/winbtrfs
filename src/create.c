@@ -909,10 +909,10 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
     // (an empty file can have extents: space that has been allocated beyond its end)
     no_data = fcb->type != BTRFS_FT_REG_FILE && fcb->type != BTRFS_FT_SYMLINK;
 
-    if (!no_data && fcb->inode_item.size > MAXLONGLONG - Vcb->superblock.sectorsize) { // (Windows' sizes have a sign)
-        ERR("inode %I64x in subvol %I64x has an invalid size, %I64x\n", inode, subvol->id, fcb->inode_item.size);
+    if (!no_data && fcb->inode_item.size > MAX_FILE_SIZE) {
+        ERR("inode %I64x in subvol %I64x is too large, %I64x bytes\n", inode, subvol->id, fcb->inode_item.size);
         reap_fcb(fcb);
-        return STATUS_FILE_CORRUPT_ERROR;
+        return STATUS_FILE_TOO_LARGE;
     }
 
     while (true) {

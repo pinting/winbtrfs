@@ -1621,6 +1621,11 @@ bool keep_while_mapped(fcb* fcb);
 #define MAX_CACHED_ORPHANS 16 // at a time
 #define MAX_FCBS_FOR_CACHE 50000 // see worth_keeping
 #define SMALL_FILE_SIZE 0x100000
+
+/* 64 TiB. Btrfs goes to 2^63, but Windows doesn't: the cache manager walks through a file in steps of 256 KiB when it lets
+ * go of it, with our locks held, which took 40 s for one of 2^53 bytes, and near 2^63 its sums overflow (bugcheck 0x34).
+ * It counts what a file claims to have: a sparse one is as bad. */
+#define MAX_FILE_SIZE (1ull << 46)
 unsigned int free_mapped_orphans(device_extension* Vcb, fcb** cached);
 void purge_mapped_orphans(fcb** cached, unsigned int num_cached);
 void __stdcall flush_thread(void* context);
