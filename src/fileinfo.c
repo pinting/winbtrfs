@@ -4472,6 +4472,21 @@ NTSTATUS __stdcall drv_set_information(IN PDEVICE_OBJECT DeviceObject, IN PIRP I
         goto end;
     }
 
+    switch (IrpSp->Parameters.SetFile.FileInformationClass) {
+        case FileAllocationInformation:
+        case FileEndOfFileInformation:
+        case FileValidDataLengthInformation:
+            if (!has_data(fcb)) {
+                WARN("tried to set the size of something other than a file or symlink (inode %I64x, type %u)\n", fcb->inode, fcb->type);
+                Status = STATUS_INVALID_PARAMETER;
+                goto end;
+            }
+            break;
+
+        default:
+            break;
+    }
+
     Status = STATUS_NOT_IMPLEMENTED;
 
     TRACE("set information\n");
