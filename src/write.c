@@ -4486,8 +4486,11 @@ NTSTATUS extend_file(fcb* fcb, file_ref* fileref, uint64_t end, bool prealloc, P
     TRACE("(%p, %p, %I64x, %u)\n", fcb, fileref, end, prealloc);
 
     if (fcb->ads) {
-        if (end > 0xffff)
+        if (end > 0xffff || end > fcb->adsmaxlen)
             return STATUS_DISK_FULL;
+
+        if (prealloc) // space can't be kept for an xattr, and it's no longer for having some
+            return STATUS_SUCCESS;
 
         return stream_set_end_of_file_information(fcb->Vcb, (uint16_t)end, fcb, fileref);
     } else {

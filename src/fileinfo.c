@@ -3724,13 +3724,18 @@ static NTSTATUS set_allocation_information(device_extension* Vcb, PIRP Irp, PFIL
     }
 
     if (fcb->ads) {
-        if (fai->AllocationSize.QuadPart > 0xffff) {
+        if (fai->AllocationSize.QuadPart < 0) {
+            Status = STATUS_INVALID_PARAMETER;
+            goto end;
+        }
+
+        if (fai->AllocationSize.QuadPart > fcb->adsmaxlen) {
             Status = STATUS_DISK_FULL;
             goto end;
         }
 
-        if (fai->AllocationSize.QuadPart < 0) {
-            Status = STATUS_INVALID_PARAMETER;
+        if (fai->AllocationSize.QuadPart >= fcb->adsdata.Length) { // space can't be kept for an xattr, and it's no longer for having some
+            Status = STATUS_SUCCESS;
             goto end;
         }
 
