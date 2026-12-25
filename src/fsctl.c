@@ -4745,6 +4745,9 @@ static NTSTATUS fsctl_get_xattrs(device_extension* Vcb, PFILE_OBJECT FileObject,
     fcb = FileObject->FsContext;
     ccb = FileObject->FsContext2;
 
+    if (fcb->ads) // they're the file's
+        fcb = ccb->fileref->parent->fcb;
+
     if (!(ccb->access & (FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)) && processor_mode == UserMode) {
         WARN("insufficient privileges\n");
         return STATUS_ACCESS_DENIED;
@@ -4802,6 +4805,7 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
     xattr* xa;
     fcb* fcb;
     ccb* ccb;
+    file_ref* fileref;
     LIST_ENTRY* le;
     bool is_ntacl;
 
@@ -4828,6 +4832,12 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
 
     fcb = FileObject->FsContext;
     ccb = FileObject->FsContext2;
+    fileref = ccb->fileref;
+
+    if (fcb->ads) { // they're the file's
+        fileref = fileref->parent;
+        fcb = fileref->fcb;
+    }
 
     if (is_subvol_readonly(fcb->subvol, Irp))
         return STATUS_ACCESS_DENIED;
@@ -4842,8 +4852,8 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
 
     ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
-    if (is_ntacl && ccb->fileref->parent)
-        ExAcquireResourceSharedLite(ccb->fileref->parent->fcb->Header.Resource, true); // for SD
+    if (is_ntacl && fileref->parent)
+        ExAcquireResourceSharedLite(fileref->parent->fcb->Header.Resource, true); // for SD
 
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
@@ -4878,7 +4888,7 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
         fcb->sd_dirty = true;
 
         if (!fcb->sd) {
-            Status = fcb_get_sd(fcb, ccb->fileref->parent ? ccb->fileref->parent->fcb : NULL,
+            Status = fcb_get_sd(fcb, fileref->parent ? fileref->parent->fcb : NULL,
                                 false, Irp);
 
             fcb->sd_deleted = true;
@@ -4911,7 +4921,7 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
 
             fcb->atts_deleted = false;
         } else {
-            bool hidden = ccb->fileref && ccb->fileref->dc && ccb->fileref->dc->utf8.Buffer && ccb->fileref->dc->utf8.Buffer[0] == '.';
+            bool hidden = fileref && fileref->dc && fileref->dc->utf8.Buffer && fileref->dc->utf8.Buffer[0] == '.';
 
             fcb->atts = get_file_attributes(Vcb, fcb->subvol, fcb->inode, fcb->type, hidden, true, Irp);
             fcb->atts_deleted = true;
@@ -5073,8 +5083,8 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
 end:
     ExReleaseResourceLite(fcb->Header.Resource);
 
-    if (is_ntacl && ccb->fileref->parent)
-        ExReleaseResourceLite(ccb->fileref->parent->fcb->Header.Resource);
+    if (is_ntacl && fileref->parent)
+        ExReleaseResourceLite(fileref->parent->fcb->Header.Resource);
 
     ExReleaseResourceLite(&Vcb->tree_lock);
 

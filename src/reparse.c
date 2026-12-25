@@ -40,6 +40,9 @@ NTSTATUS get_reparse_point(PFILE_OBJECT FileObject, void* buffer, DWORD buflen, 
     if (!ccb)
         return STATUS_INVALID_PARAMETER;
 
+    if (fcb->ads) // it's the file's, as in set_reparse_point
+        fcb = ccb->fileref->parent->fcb;
+
     ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, true);
     ExAcquireResourceSharedLite(fcb->Header.Resource, true);
 
