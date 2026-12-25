@@ -721,6 +721,73 @@ cont:
     return STATUS_SUCCESS;
 }
 
+static void free_hardlink(hardlink* hl) {
+    if (hl->utf8.Buffer)
+        ExFreePool(hl->utf8.Buffer);
+
+    if (hl->name.Buffer)
+        ExFreePool(hl->name.Buffer);
+
+    ExFreePool(hl);
+}
+
+// adds one of the names of a file, as it is on the disk, to its list
+static NTSTATUS load_hardlink(fcb* fcb, POOL_TYPE pooltype, uint64_t parent, uint64_t index, char* name, uint16_t len) {
+    NTSTATUS Status;
+    ULONG stringlen;
+    hardlink* hl = ExAllocatePoolWithTag(pooltype, sizeof(hardlink), ALLOC_TAG);
+
+    if (!hl) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlZeroMemory(hl, sizeof(hardlink));
+    hl->parent = parent;
+    hl->index = index;
+
+    if (len > 0) {
+        hl->utf8.Buffer = ExAllocatePoolWithTag(pooltype, len, ALLOC_TAG);
+        if (!hl->utf8.Buffer) {
+            ERR("out of memory\n");
+            free_hardlink(hl);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        hl->utf8.Length = hl->utf8.MaximumLength = len;
+        RtlCopyMemory(hl->utf8.Buffer, name, len);
+    }
+
+    Status = utf8_to_utf16(NULL, 0, &stringlen, name, len);
+    if (!NT_SUCCESS(Status)) {
+        ERR("utf8_to_utf16 1 returned %08lx\n", Status);
+        free_hardlink(hl);
+        return Status;
+    }
+
+    if (stringlen > 0) {
+        hl->name.Buffer = ExAllocatePoolWithTag(pooltype, stringlen, ALLOC_TAG);
+        if (!hl->name.Buffer) {
+            ERR("out of memory\n");
+            free_hardlink(hl);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        hl->name.Length = hl->name.MaximumLength = (uint16_t)stringlen;
+
+        Status = utf8_to_utf16(hl->name.Buffer, stringlen, &stringlen, name, len);
+        if (!NT_SUCCESS(Status)) {
+            ERR("utf8_to_utf16 2 returned %08lx\n", Status);
+            free_hardlink(hl);
+            return Status;
+        }
+    }
+
+    InsertTailList(&fcb->hardlinks, &hl->list_entry);
+
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lock_held_(_Curr_->fcb_lock) device_extension* Vcb,
                   root* subvol, uint64_t inode, uint8_t type, PANSI_STRING utf8, bool always_add_hl, fcb* parent, fcb** pfcb, POOL_TYPE pooltype, PIRP Irp) {
     struct btrfs_key searchkey;
@@ -859,131 +926,29 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
             break;
 
         if ((always_add_hl || fcb->inode_item.nlink > 1) && tp.item->key.type == BTRFS_INODE_REF_KEY) {
-            ULONG len;
-            struct btrfs_inode_ref* ir;
-
-            len = tp.item->size;
-            ir = (struct btrfs_inode_ref*)tp.item->data;
+            ULONG len = tp.item->size;
+            struct btrfs_inode_ref* ir = (struct btrfs_inode_ref*)tp.item->data;
 
             while (len >= sizeof(struct btrfs_inode_ref)) {
-                hardlink* hl;
-                ULONG stringlen;
-
-                hl = ExAllocatePoolWithTag(pooltype, sizeof(hardlink), ALLOC_TAG);
-                if (!hl) {
-                    ERR("out of memory\n");
-                    reap_fcb(fcb);
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                }
-
-                hl->parent = tp.item->key.offset;
-                hl->index = ir->index;
-
-                hl->utf8.Length = hl->utf8.MaximumLength = ir->name_len;
-
-                if (hl->utf8.Length > 0) {
-                    hl->utf8.Buffer = ExAllocatePoolWithTag(pooltype, hl->utf8.MaximumLength, ALLOC_TAG);
-                    RtlCopyMemory(hl->utf8.Buffer, &ir[1], ir->name_len);
-                }
-
-                Status = utf8_to_utf16(NULL, 0, &stringlen, (char*)&ir[1], ir->name_len);
+                Status = load_hardlink(fcb, pooltype, tp.item->key.offset, ir->index, (char*)&ir[1], ir->name_len);
                 if (!NT_SUCCESS(Status)) {
-                    ERR("utf8_to_utf16 1 returned %08lx\n", Status);
-                    ExFreePool(hl);
                     reap_fcb(fcb);
                     return Status;
                 }
-
-                hl->name.Length = hl->name.MaximumLength = (uint16_t)stringlen;
-
-                if (stringlen == 0)
-                    hl->name.Buffer = NULL;
-                else {
-                    hl->name.Buffer = ExAllocatePoolWithTag(pooltype, hl->name.MaximumLength, ALLOC_TAG);
-
-                    if (!hl->name.Buffer) {
-                        ERR("out of memory\n");
-                        ExFreePool(hl);
-                        reap_fcb(fcb);
-                        return STATUS_INSUFFICIENT_RESOURCES;
-                    }
-
-                    Status = utf8_to_utf16(hl->name.Buffer, stringlen, &stringlen, (char*)&ir[1], ir->name_len);
-                    if (!NT_SUCCESS(Status)) {
-                        ERR("utf8_to_utf16 2 returned %08lx\n", Status);
-                        ExFreePool(hl->name.Buffer);
-                        ExFreePool(hl);
-                        reap_fcb(fcb);
-                        return Status;
-                    }
-                }
-
-                InsertTailList(&fcb->hardlinks, &hl->list_entry);
 
                 len -= sizeof(struct btrfs_inode_ref) + ir->name_len;
                 ir = (struct btrfs_inode_ref*)((uint8_t*)&ir[1] + ir->name_len);
             }
         } else if ((always_add_hl || fcb->inode_item.nlink > 1) && tp.item->key.type == BTRFS_INODE_EXTREF_KEY) {
-            ULONG len;
-            struct btrfs_inode_extref* ier;
-
-            len = tp.item->size;
-            ier = (struct btrfs_inode_extref*)tp.item->data;
+            ULONG len = tp.item->size;
+            struct btrfs_inode_extref* ier = (struct btrfs_inode_extref*)tp.item->data;
 
             while (len >= offsetof(struct btrfs_inode_extref, name)) {
-                hardlink* hl;
-                ULONG stringlen;
-
-                hl = ExAllocatePoolWithTag(pooltype, sizeof(hardlink), ALLOC_TAG);
-                if (!hl) {
-                    ERR("out of memory\n");
-                    reap_fcb(fcb);
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                }
-
-                hl->parent = ier->parent_objectid;
-                hl->index = ier->index;
-
-                hl->utf8.Length = hl->utf8.MaximumLength = ier->name_len;
-
-                if (hl->utf8.Length > 0) {
-                    hl->utf8.Buffer = ExAllocatePoolWithTag(pooltype, hl->utf8.MaximumLength, ALLOC_TAG);
-                    RtlCopyMemory(hl->utf8.Buffer, ier->name, ier->name_len);
-                }
-
-                Status = utf8_to_utf16(NULL, 0, &stringlen, (char*)ier->name, ier->name_len);
+                Status = load_hardlink(fcb, pooltype, ier->parent_objectid, ier->index, ier->name, ier->name_len);
                 if (!NT_SUCCESS(Status)) {
-                    ERR("utf8_to_utf16 1 returned %08lx\n", Status);
-                    ExFreePool(hl);
                     reap_fcb(fcb);
                     return Status;
                 }
-
-                hl->name.Length = hl->name.MaximumLength = (uint16_t)stringlen;
-
-                if (stringlen == 0)
-                    hl->name.Buffer = NULL;
-                else {
-                    hl->name.Buffer = ExAllocatePoolWithTag(pooltype, hl->name.MaximumLength, ALLOC_TAG);
-
-                    if (!hl->name.Buffer) {
-                        ERR("out of memory\n");
-                        ExFreePool(hl);
-                        reap_fcb(fcb);
-                        return STATUS_INSUFFICIENT_RESOURCES;
-                    }
-
-                    Status = utf8_to_utf16(hl->name.Buffer, stringlen, &stringlen, (char*)ier->name, ier->name_len);
-                    if (!NT_SUCCESS(Status)) {
-                        ERR("utf8_to_utf16 2 returned %08lx\n", Status);
-                        ExFreePool(hl->name.Buffer);
-                        ExFreePool(hl);
-                        reap_fcb(fcb);
-                        return Status;
-                    }
-                }
-
-                InsertTailList(&fcb->hardlinks, &hl->list_entry);
 
                 len -= offsetof(struct btrfs_inode_extref, name) + ier->name_len;
                 ier = (struct btrfs_inode_extref*)&ier->name[ier->name_len];
