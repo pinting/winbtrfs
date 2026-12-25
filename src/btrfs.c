@@ -5771,6 +5771,15 @@ exit:
             if (root_ccb && !Vcb->root_file)
                 ExFreePool(root_ccb);
 
+            if (Vcb->root_file) {
+                /* IoCreateStreamFileObject counted it as a reference to the VPB. uninit gives that back, for a volume
+                 * that was mounted. Without this, the VPB would keep the device we were to be mounted on, and its
+                 * driver, until the next restart. */
+                IoAcquireVpbSpinLock(&irql);
+                IrpSp->Parameters.MountVolume.Vpb->ReferenceCount--;
+                IoReleaseVpbSpinLock(irql);
+            }
+
             free_volume(Vcb);
         }
 
