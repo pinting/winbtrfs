@@ -5269,6 +5269,16 @@ NTSTATUS flush_fcb(fcb* fcb, bool cache, LIST_ENTRY* batchlist, PIRP Irp) {
     }
 
     if (fcb->deleted) {
+        /* Whoever deletes a file frees its extents, but a request that was under way may have added more since. With the inode
+         * gone, nothing would ever free them. */
+        if (fcb->type != BTRFS_FT_DIR && fcb_extents_end(fcb) > 0) {
+            Status = excise_extents(fcb->Vcb, fcb, 0, fcb_extents_end(fcb), Irp, NULL);
+            if (!NT_SUCCESS(Status)) {
+                ERR("excise_extents returned %08lx\n", Status);
+                goto end;
+            }
+        }
+
         Status = insert_tree_item_batch(batchlist, fcb->Vcb, fcb->subvol, fcb->inode, BTRFS_INODE_ITEM_KEY, 0xffffffffffffffff, NULL, 0, Batch_DeleteInode);
         if (!NT_SUCCESS(Status)) {
             ERR("insert_tree_item_batch returned %08lx\n", Status);

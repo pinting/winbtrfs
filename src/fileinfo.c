@@ -1622,6 +1622,15 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
         return STATUS_INVALID_PARAMETER;
     }
 
+    // it's empty, but may have space allocated
+    if (fcb_extents_end(ofr->fcb) > 0) {
+        Status = excise_extents(Vcb, ofr->fcb, 0, fcb_extents_end(ofr->fcb), Irp, rollback);
+        if (!NT_SUCCESS(Status)) {
+            ERR("excise_extents returned %08lx\n", Status);
+            return Status;
+        }
+    }
+
     dummyfcb = create_fcb(Vcb, PagedPool);
     if (!dummyfcb) {
         ERR("out of memory\n");
