@@ -2673,6 +2673,10 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
 
     if (existing_fileref) {
         ExReleaseResourceLite(&parfileref->fcb->nonpaged->dir_children_lock);
+
+        /* Not left to our caller, who goes on with the other file, and forgets what we have done: the space allocated above
+         * stayed allocated for good. */
+        do_rollback(Vcb, rollback);
         reap_fileref(Vcb, fileref);
 
         ExAcquireResourceExclusiveLite(parfileref->fcb->Header.Resource, true);
@@ -3358,12 +3362,6 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
         fileref->deleted = true;
         fileref->fcb->deleted = true;
 
-        if (stream.Length == 0) {
-            ExAcquireResourceExclusiveLite(parfileref->fcb->Header.Resource, true);
-            parfileref->fcb->inode_item.size -= fileref->dc->utf8.Length * 2;
-            ExReleaseResourceLite(parfileref->fcb->Header.Resource);
-        }
-
         FileObject->FsContext = NULL;
         unshare_file(FileObject, fileref, ctx);
         goto end;
@@ -3409,12 +3407,6 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
                 ERR("set_reparse_point2 returned %08lx\n", Status);
                 fileref->deleted = true;
                 fileref->fcb->deleted = true;
-
-                if (stream.Length == 0) {
-                    ExAcquireResourceExclusiveLite(parfileref->fcb->Header.Resource, true);
-                    parfileref->fcb->inode_item.size -= fileref->dc->utf8.Length * 2;
-                    ExReleaseResourceLite(parfileref->fcb->Header.Resource);
-                }
 
                 undo_open(Vcb, FileObject, ctx); // (frees fileref, the ccb's)
                 return Status;
@@ -3906,18 +3898,24 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
                 LIST_ENTRY* le2 = le->Flink;
 
                 if (dc->index == 0) {
-                    if (!dc->fileref) {
-                        file_ref* fr2;
+                    file_ref* fr2 = NULL;
 
+                    if (!dc->fileref) {
                         Status = open_fileref_child(Vcb, fileref, &dc->name, true, true, true, PagedPool, &fr2, NULL);
-                        if (!NT_SUCCESS(Status))
+                        if (!NT_SUCCESS(Status)) {
                             WARN("open_fileref_child returned %08lx\n", Status);
+                            fr2 = NULL;
+                        }
                     }
 
                     if (dc->fileref) {
                         queue_notification_fcb(fileref, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_REMOVED_STREAM, &dc->name);
 
                         Status = delete_fileref(dc->fileref, NULL, false, NULL, rollback);
+
+                        if (fr2)
+                            free_fileref(fr2); // (it's reaped later)
+
                         if (!NT_SUCCESS(Status)) {
                             ERR("delete_fileref returned %08lx\n", Status);
                             return Status;
@@ -4933,8 +4931,11 @@ loaded:
         }
     }
 
-    if (NT_SUCCESS(Status) && fileref->deleted)
+    if (NT_SUCCESS(Status) && fileref->deleted) {
+        free_fileref(fileref);
+        fileref = NULL;
         Status = STATUS_OBJECT_NAME_NOT_FOUND;
+    }
 
     if (NT_SUCCESS(Status)) {
         if (RequestedDisposition == FILE_CREATE) {

@@ -6334,6 +6334,13 @@ NTSTATUS __stdcall drv_write(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
         goto end;
     }
 
+    // It's gone, and nothing written would be freed any more. (A file deleted while others have it open is an orphan until
+    // they have closed it: this is one whose creation has failed after somebody had opened it, or a stream.)
+    if (fcb->deleted && !(Irp->Flags & IRP_PAGING_IO)) {
+        Status = STATUS_FILE_DELETED;
+        goto end;
+    }
+
     // cached or mapped pages of a file whose subvolume has been deleted: they go with it
     if (fcb->subvol->dropped && Irp->Flags & IRP_PAGING_IO) {
         Irp->IoStatus.Information = IrpSp->Parameters.Write.Length;

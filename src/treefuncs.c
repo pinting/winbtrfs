@@ -1378,13 +1378,19 @@ void do_rollback(device_extension* Vcb, LIST_ENTRY* rollback) {
                 remove_dir_child_from_hash_lists(ri->dir_child.parent, dc);
                 ExReleaseResourceLite(&ri->dir_child.parent->nonpaged->dir_children_lock);
 
-                /* A fileref made for it - a create that failed after file_create2 - stays in its parent's children
-                 * until it's reaped, deleted: it mustn't point to the dir_child freed here (reap_fileref writes
-                 * to fr->dc). */
+                /* The new file that this name is of - a create that failed after file_create2 - doesn't exist, then: its
+                 * fcb and fileref stay until they're reaped, and are dirty, so that the next commit would write them
+                 * if they weren't deleted. (For a hard link, set_link_information has taken care of its fileref.) */
                 if (dc->fileref) {
-                    ExAcquireResourceExclusiveLite(&Vcb->name_lock, true);
-                    dc->fileref->dc = NULL;
-                    ExReleaseResourceLite(&Vcb->name_lock);
+                    dc->fileref->deleted = true;
+                    set_inode_deleted(dc->fileref->fcb);
+
+                    ExAcquireResourceExclusiveLite(ri->dir_child.parent->Header.Resource, true);
+                    ri->dir_child.parent->inode_item.size -= dc->utf8.Length * 2; // (see file_create2)
+                    ExReleaseResourceLite(ri->dir_child.parent->Header.Resource);
+
+                    retire_dir_child(dc->fileref);
+                    break;
                 }
 
                 ExFreePool(dc->utf8.Buffer);

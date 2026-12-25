@@ -1765,6 +1765,7 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
 
     fileref->dc = ofr->dc;
     fileref->dc->fileref = fileref;
+    ofr->dc = NULL; // (or it'd be taken from the other one when this is reaped)
 
     ExReleaseResourceLite(&Vcb->name_lock);
 
