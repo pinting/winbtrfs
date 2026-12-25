@@ -2082,8 +2082,7 @@ unsigned int free_mapped_orphans(device_extension* Vcb, fcb** cached) {
         fcb->Header.AllocationSize.QuadPart = 0;
         fcb->Header.FileSize.QuadPart = 0;
         fcb->Header.ValidDataLength.QuadPart = 0;
-        fcb->deleted = true;
-        mark_fcb_dirty(fcb);
+        set_inode_deleted(fcb);
 
         ExReleaseResourceLite(fcb->Header.Resource);
     }
@@ -2167,6 +2166,16 @@ void reap_fileref(device_extension* Vcb, file_ref* fr) {
             fr->dc->size = fr->fcb->adsdata.Length;
 
         fr->dc->fileref = NULL;
+
+    }
+
+    if (fr->dead_dc) {
+        ExFreePool(fr->dead_dc->name.Buffer);
+        ExFreePool(fr->dead_dc->name_uc.Buffer);
+        ExFreePool(fr->dead_dc);
+
+        if (fr->dead_utf8)
+            ExFreePool(fr->dead_utf8);
     }
 
     if (fr->list_entry.Flink)
@@ -2690,9 +2699,41 @@ uint64_t fcb_extents_end(fcb* fcb) {
     return end;
 }
 
+/* The inode is gone, or the stream: the next commit deletes it. Its extents have to be gone already. An inode takes all its
+ * streams with it, whichever of its names they were opened by: one left out would be written after the inode has gone. */
+void set_inode_deleted(_In_ fcb* fcb) {
+    device_extension* Vcb = fcb->Vcb;
+
+    fcb->deleted = true;
+    mark_fcb_dirty(fcb);
+
+    if (fcb->ads)
+        return;
+
+    acquire_fcb_lock_shared(Vcb);
+
+    // The list is sorted by the inode's hash: they come after it, or before, if a rename has made the file's fcb anew.
+    for (unsigned int back = 0; back < 2 && fcb->list_entry.Flink; back++) {
+        LIST_ENTRY* le = &fcb->list_entry;
+
+        while ((le = back ? le->Blink : le->Flink) != &fcb->subvol->fcbs) {
+            struct _fcb* fcb2 = CONTAINING_RECORD(le, struct _fcb, list_entry);
+
+            if (fcb2->hash != fcb->hash)
+                break;
+
+            if (fcb2->ads && fcb2->inode == fcb->inode && !fcb2->deleted) {
+                fcb2->deleted = true;
+                mark_fcb_dirty(fcb2);
+            }
+        }
+    }
+
+    release_fcb_lock(Vcb);
+}
+
 static NTSTATUS delete_fileref_fcb(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject, _In_opt_ PIRP Irp, _In_ LIST_ENTRY* rollback) {
     NTSTATUS Status;
-    LIST_ENTRY* le;
     uint64_t end;
 
     // excise extents
@@ -2734,21 +2775,28 @@ static NTSTATUS delete_fileref_fcb(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT
         ExReleaseResourceLite(fileref->fcb->Header.PagingIoResource);
     }
 
-    fileref->fcb->deleted = true;
-
-    le = fileref->children.Flink;
-    while (le != &fileref->children) {
-        file_ref* fr2 = CONTAINING_RECORD(le, file_ref, list_entry);
-
-        if (fr2->fcb->ads) {
-            fr2->fcb->deleted = true;
-            mark_fcb_dirty(fr2->fcb);
-        }
-
-        le = le->Flink;
-    }
+    set_inode_deleted(fileref->fcb);
 
     return STATUS_SUCCESS;
+}
+
+/* A deleted file's name has left its folder's lists. It's freed with the fileref, that is with tree_lock held exclusively:
+ * fileref_lock may only be held shared here, and then somebody may just have found the name, and be about to open the file.
+ * They get the fileref, which is marked as deleted. Its oldutf8 takes over the name if nothing is there yet. */
+void retire_dir_child(_In_ file_ref* fileref) {
+    dir_child* dc = fileref->dc;
+
+    if (!fileref->oldutf8.Buffer)
+        fileref->oldutf8 = dc->utf8;
+    else
+        fileref->dead_utf8 = dc->utf8.Buffer;
+
+    fileref->oldindex = dc->index;
+    fileref->dead_dc = dc;
+
+    ExAcquireResourceExclusiveLite(&fileref->fcb->Vcb->name_lock, true);
+    fileref->dc = NULL;
+    ExReleaseResourceLite(&fileref->fcb->Vcb->name_lock);
 }
 
 NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject, _In_ bool make_orphan, _In_opt_ PIRP Irp, _In_ LIST_ENTRY* rollback) {
@@ -2846,10 +2894,8 @@ NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject
                 }
             }
         }
-    } else {
-        fileref->fcb->deleted = true;
-        mark_fcb_dirty(fileref->fcb);
-    }
+    } else
+        set_inode_deleted(fileref->fcb);
 
     fileref->deleted = true;
     mark_fileref_dirty(fileref);
@@ -2857,8 +2903,6 @@ NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject
     // remove dir_child from parent
 
     if (fileref->dc) {
-        dir_child* dc = fileref->dc;
-
         TRACE("delete file %.*S\n", (int)(fileref->dc->name.Length / sizeof(WCHAR)), fileref->dc->name.Buffer);
 
         ExAcquireResourceExclusiveLite(&fileref->parent->fcb->nonpaged->dir_children_lock, true);
@@ -2869,22 +2913,8 @@ NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject
 
         ExReleaseResourceLite(&fileref->parent->fcb->nonpaged->dir_children_lock);
 
-        if (!fileref->oldutf8.Buffer)
-            fileref->oldutf8 = fileref->dc->utf8;
-        else
-            ExFreePool(fileref->dc->utf8.Buffer);
-
         utf8len = fileref->dc->utf8.Length;
-
-        fileref->oldindex = fileref->dc->index;
-
-        ExAcquireResourceExclusiveLite(&fileref->fcb->Vcb->name_lock, true);
-        fileref->dc = NULL;
-        ExReleaseResourceLite(&fileref->fcb->Vcb->name_lock);
-
-        ExFreePool(dc->name.Buffer);
-        ExFreePool(dc->name_uc.Buffer);
-        ExFreePool(dc);
+        retire_dir_child(fileref);
     }
 
     // update INODE_ITEM of parent

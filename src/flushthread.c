@@ -5243,6 +5243,11 @@ NTSTATUS flush_fcb(fcb* fcb, bool cache, LIST_ENTRY* batchlist, PIRP Irp) {
         goto end;
     }
 
+    if (fcb->replaced) { // the inode is another fcb's now
+        Status = STATUS_SUCCESS;
+        goto end;
+    }
+
     if (fcb->ads) {
         if (fcb->deleted) {
             Status = delete_xattr(fcb->Vcb, batchlist, fcb->subvol, fcb->inode, fcb->adsxattr.Buffer, fcb->adsxattr.Length, fcb->adshash);

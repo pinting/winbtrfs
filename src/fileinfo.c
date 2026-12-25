@@ -1723,11 +1723,11 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
 
     mark_fcb_dirty(fileref->fcb);
 
-    // mark old parent fcb so it gets ignored by flush_fcb
+    // The old parent fcb isn't written any more. (As a deleted one, it took the inode with it: the file's names, its
+    // attributes and its other streams.)
     ofr->fcb->created = true;
     ofr->fcb->deleted = true;
-
-    mark_fcb_dirty(ofr->fcb);
+    ofr->fcb->replaced = true;
 
     // copy parent fileref onto this one
 
@@ -2487,15 +2487,18 @@ static NTSTATUS rename_file_to_stream(device_extension* Vcb, file_ref* fileref, 
         InsertTailList(&dummyfcb->dir_children_hash_uc, RemoveHeadList(&fileref->fcb->dir_children_hash_uc));
     }
 
+    acquire_fcb_lock_exclusive(Vcb);
     InsertTailList(&Vcb->all_fcbs, &dummyfcb->list_entry_all);
 
+    // The new fcb is the file's, and goes right before the old one, which is the stream's from now on. (It was taken off
+    // the list, and nobody found it: opened by another name, the stream had a second fcb, and deleting the file left it.)
     InsertHeadList(fileref->fcb->list_entry.Blink, &dummyfcb->list_entry);
 
     if (fileref->fcb->subvol->fcbs_ptrs[dummyfcb->hash >> 24] == &fileref->fcb->list_entry)
         fileref->fcb->subvol->fcbs_ptrs[dummyfcb->hash >> 24] = &dummyfcb->list_entry;
 
-    RemoveEntryList(&fileref->fcb->list_entry);
-    fileref->fcb->list_entry.Flink = fileref->fcb->list_entry.Blink = NULL;
+    fileref->fcb->subvol->fcbs_version++;
+    release_fcb_lock(Vcb);
 
     mark_fcb_dirty(dummyfcb);
 

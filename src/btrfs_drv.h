@@ -304,6 +304,8 @@ typedef struct _fcb {
     LIST_ENTRY xattrs;
     bool marked_as_orphan;
     bool mapped_orphan; // see keep_while_mapped
+    LONG open_count; // handles, by all of the file's names (a file_ref counts those by its own)
+    bool replaced; // another fcb is the inode's now: nothing of this one is written
     bool case_sensitive;
     bool case_sensitive_set;
     OPLOCK oplock;
@@ -348,6 +350,8 @@ typedef struct _file_ref {
     LONG open_count;
     struct _file_ref* parent;
     dir_child* dc;
+    dir_child* dead_dc; // what dc was, see retire_dir_child
+    char* dead_utf8;
 
     bool dirty;
 
