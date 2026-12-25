@@ -5515,11 +5515,11 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
 
     Vcb->log_to_phys_loaded = false;
 
-    add_root(Vcb, BTRFS_CHUNK_TREE_OBJECTID, Vcb->superblock.chunk_root, Vcb->superblock.chunk_root_generation, NULL);
+    Status = add_root(Vcb, BTRFS_CHUNK_TREE_OBJECTID, Vcb->superblock.chunk_root, Vcb->superblock.chunk_root_generation, NULL);
 
     if (!Vcb->chunk_root) {
-        ERR("Could not load chunk root.\n");
-        Status = STATUS_INTERNAL_ERROR;
+        ERR("Could not load chunk root (%08lx).\n", Status);
+        Status = NT_SUCCESS(Status) ? STATUS_INTERNAL_ERROR : Status;
         goto exit;
     }
 
@@ -5583,11 +5583,11 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
         }
     }
 
-    add_root(Vcb, BTRFS_ROOT_TREE_OBJECTID, Vcb->superblock.root, Vcb->superblock.generation - 1, NULL);
+    Status = add_root(Vcb, BTRFS_ROOT_TREE_OBJECTID, Vcb->superblock.root, Vcb->superblock.generation - 1, NULL);
 
     if (!Vcb->root_root) {
-        ERR("Could not load root of roots.\n");
-        Status = STATUS_INTERNAL_ERROR;
+        ERR("Could not load root of roots (%08lx).\n", Status);
+        Status = NT_SUCCESS(Status) ? STATUS_INTERNAL_ERROR : Status;
         goto exit;
     }
 
