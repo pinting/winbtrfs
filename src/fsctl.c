@@ -4807,6 +4807,7 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
     ccb* ccb;
     file_ref* fileref;
     LIST_ENTRY* le;
+    PSECURITY_DESCRIPTOR old_sd;
     bool is_ntacl;
 
     static const char stream_pref[] = "user.";
@@ -4869,34 +4870,39 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
             goto end;
         }
 
-        if (fcb->sd)
-            ExFreePool(fcb->sd);
+        old_sd = fcb->sd;
+        fcb->sd = NULL;
 
         if (bsxa->valuelen > 0 && RtlValidRelativeSecurityDescriptor(bsxa->data + bsxa->namelen, bsxa->valuelen, 0)) {
             fcb->sd = ExAllocatePoolWithTag(PagedPool, bsxa->valuelen, ALLOC_TAG);
-            if (!fcb->sd) {
-                ERR("out of memory\n");
+
+            if (fcb->sd) {
+                RtlCopyMemory(fcb->sd, bsxa->data + bsxa->namelen, bsxa->valuelen);
+                fcb->sd_deleted = false; // it may have been deleted since the last commit
+                Status = STATUS_SUCCESS;
+            } else
                 Status = STATUS_INSUFFICIENT_RESOURCES;
-                goto end;
-            }
+        } else {
+            Status = fcb_get_sd(fcb, fileref->parent ? fileref->parent->fcb : NULL, false, Irp);
 
-            RtlCopyMemory(fcb->sd, bsxa->data + bsxa->namelen, bsxa->valuelen);
-            fcb->sd_deleted = false; // it may have been deleted since the last commit
-        } else if (fcb->sd)
-            fcb->sd = NULL;
-
-        fcb->sd_dirty = true;
-
-        if (!fcb->sd) {
-            Status = fcb_get_sd(fcb, fileref->parent ? fileref->parent->fcb : NULL,
-                                false, Irp);
-
-            fcb->sd_deleted = true;
-
-            if (!NT_SUCCESS(Status))
-                goto end;
+            if (NT_SUCCESS(Status))
+                fcb->sd_deleted = true;
         }
 
+        if (!NT_SUCCESS(Status)) { // no file is ever without one: who opens it next is checked against it
+            ERR("couldn't replace the security descriptor: %08lx\n", Status);
+
+            if (fcb->sd)
+                ExFreePool(fcb->sd);
+
+            fcb->sd = old_sd;
+            goto end;
+        }
+
+        if (old_sd)
+            ExFreePool(old_sd);
+
+        fcb->sd_dirty = true;
         mark_fcb_dirty(fcb);
 
         Status = STATUS_SUCCESS;
