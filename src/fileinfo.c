@@ -3188,6 +3188,13 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
             free_fileref(oldfileref);
             oldfileref = NULL;
         }
+    } else if (Status == STATUS_REPARSE) { // (there's a link on the way: the parent won't be found, either)
+        free_fileref(oldfileref);
+        oldfileref = NULL;
+    } else if (Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_OBJECT_PATH_NOT_FOUND) {
+        // nobody knows whether the name is taken: a second file could get it
+        ERR("open_fileref returned %08lx\n", Status);
+        goto end;
     }
 
     if (!related) {
@@ -3940,6 +3947,13 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
             free_fileref(oldfileref);
             oldfileref = NULL;
         }
+    } else if (Status == STATUS_REPARSE) { // (there's a link on the way: the parent won't be found, either)
+        free_fileref(oldfileref);
+        oldfileref = NULL;
+    } else if (Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_OBJECT_PATH_NOT_FOUND) {
+        // nobody knows whether the name is taken: a second file could get it
+        ERR("open_fileref returned %08lx\n", Status);
+        goto end;
     }
 
     if (!related) {
