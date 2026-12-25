@@ -23,8 +23,10 @@ if errorlevel 1 (
 
 set "INSTALL_DIR=%SystemDrive%\opt\bin"
 call :uninstall
+set "RESULT=%errorlevel%"
 rem the window that UAC opened closes at the end
 if defined ELEVATED pause
+if not "%RESULT%"=="0" exit /b 1
 if /I not "%~f0"=="%INSTALL_DIR%\uninstall-winbtrfs.bat" (
     if exist "%INSTALL_DIR%\uninstall-winbtrfs.bat" del /F /Q "%INSTALL_DIR%\uninstall-winbtrfs.bat" >nul 2>&1
     exit /b 0
@@ -37,12 +39,17 @@ echo Uninstalling WinBtrfs driver...
 for %%K in (0 1 2 3) do reg delete "HKCR\CLSID\{2690B74F-F353-422D-BB12-401581EEF8F%%K}" /f >nul 2>&1
 reg delete "HKCR\*\ShellEx\PropertySheetHandlers\WinBtrfs" /f >nul 2>&1
 for %%K in ("Directory\Background\ShellEx\ContextMenuHandlers" "Drive\ShellEx\PropertySheetHandlers" "Folder\ShellEx\ContextMenuHandlers" "Folder\ShellEx\PropertySheetHandlers") do reg delete "HKCR\%%~K\WinBtrfs" /f >nul 2>&1
+rem Windows installs the files as TrustedInstaller's, which administrators may not delete: they are taken over first
 powershell -NoProfile -Command ^
     "Get-ChildItem $env:SystemRoot\INF\oem*.inf | Where-Object { Select-String -Quiet -SimpleMatch -Path $_.FullName 'ROOT\btrfs' } | ForEach-Object { pnputil /delete-driver $_.Name /force | Out-Null };" ^
     "foreach ($s in 'Root', 'TrustedPublisher') { Get-ChildItem ('Cert:\LocalMachine\' + $s) | Where-Object { $_.Subject -eq ('CN=WinBtrfs on ' + $env:COMPUTERNAME) } | Remove-Item };" ^
     "$m = Add-Type -PassThru -Namespace WinBtrfs -Name File -MemberDefinition '[DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode)] public static extern bool MoveFileEx(string from, IntPtr to, int flags);';" ^
+    "$left = 0;" ^
     "foreach ($f in 'drivers\btrfs.sys', 'shellbtrfs.dll', 'ubtrfs.dll', 'mkbtrfs.exe') { $p = Join-Path $env:SystemRoot ('System32\' + $f);" ^
-    "  if (Test-Path $p) { Remove-Item -Force $p -ErrorAction SilentlyContinue; if (Test-Path $p) { [void]$m::MoveFileEx($p, [IntPtr]::Zero, 4) } } }"
+    "  if (Test-Path $p) { takeown /A /F $p | Out-Null; icacls $p /grant '*S-1-5-32-544:F' | Out-Null; Remove-Item -Force $p -ErrorAction SilentlyContinue;" ^
+    "    if ((Test-Path $p) -and -not $m::MoveFileEx($p, [IntPtr]::Zero, 4)) { Write-Host ('Error: ' + $p + ' cannot be deleted.'); $left = 1 } } };" ^
+    "exit $left"
+set "FILES_LEFT=%errorlevel%"
 sc delete btrfs >nul 2>&1
 rem its device goes when the driver doesn't run any more: removing it from under mounted volumes can hang Windows
 reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v WinBtrfs /d "pnputil /remove-device ROOT\BTRFS\0000" /f >nul
@@ -61,5 +68,6 @@ powershell -NoProfile -Command ^
     "    if ($kept.Count -ne $parts.Count) { [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'Machine'); Write-Host ('Removed ' + $dir + ' from system PATH.') } }" ^
     "} else { Write-Host ('Kept ' + $dir + ' in PATH (other tools still installed).') }"
 
+if not "%FILES_LEFT%"=="0" exit /b 1
 echo WinBtrfs uninstallation complete. Restart Windows to unload btrfs.sys.
 exit /b 0
