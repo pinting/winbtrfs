@@ -3289,9 +3289,7 @@ NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT File
             goto exit;
         }
 
-        Irp->Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION;
-
-        Irp->UserBuffer = Buffer;
+        Irp->Flags |= IRP_BUFFERED_IO | IRP_INPUT_OPERATION;
     } else if (DeviceObject->Flags & DO_DIRECT_IO) {
         Irp->MdlAddress = alloc_mdl_patiently(Buffer, Length);
         if (!Irp->MdlAddress) {
@@ -3332,7 +3330,12 @@ NTSTATUS sync_read_phys(_In_ PDEVICE_OBJECT DeviceObject, _In_ PFILE_OBJECT File
         Status = context.iosb.Status;
     }
 
-    if (DeviceObject->Flags & DO_DIRECT_IO) {
+    if (DeviceObject->Flags & DO_BUFFERED_IO) { // (read_completion keeps the I/O manager from doing it)
+        if (NT_SUCCESS(Status))
+            RtlCopyMemory(Buffer, Irp->AssociatedIrp.SystemBuffer, min(context.iosb.Information, Length));
+
+        ExFreePool(Irp->AssociatedIrp.SystemBuffer);
+    } else if (DeviceObject->Flags & DO_DIRECT_IO) {
         MmUnlockPages(Irp->MdlAddress);
         IoFreeMdl(Irp->MdlAddress);
     }

@@ -2007,6 +2007,12 @@ static NTSTATUS prepare_raid5_write(device_extension* Vcb, chunk* c, uint64_t ad
     for (i = 0; i < num_data_stripes; i++) {
         uint8_t* ss = MmGetSystemAddressForMdlSafe(log_stripes[i].mdl, priority);
 
+        if (!ss) {
+            ERR("MmGetSystemAddressForMdlSafe failed\n");
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto exit;
+        }
+
         if (i == 0)
             RtlCopyMemory(wtc->parity1, ss, (uint32_t)(parity_end - parity_start));
         else
@@ -2441,6 +2447,12 @@ static NTSTATUS prepare_raid6_write(device_extension* Vcb, chunk* c, uint64_t ad
     for (i = 0; i < num_data_stripes; i++) {
         uint8_t* ss = MmGetSystemAddressForMdlSafe(log_stripes[c->chunk_item->num_stripes - 3 - i].mdl, priority);
 
+        if (!ss) {
+            ERR("MmGetSystemAddressForMdlSafe failed\n");
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto exit;
+        }
+
         if (i == 0) {
             RtlCopyMemory(wtc->parity1, ss, (ULONG)(parity_end - parity_start));
             RtlCopyMemory(wtc->parity2, ss, (ULONG)(parity_end - parity_start));
@@ -2647,14 +2659,25 @@ NTSTATUS write_data(_In_ device_extension* Vcb, _In_ uint64_t address, _In_reads
             IrpSp->MajorFunction = IRP_MJ_WRITE;
             IrpSp->FileObject = stripe->device->fileobj;
 
-            if (stripe->device->devobj->Flags & DO_BUFFERED_IO) {
-                stripe->Irp->AssociatedIrp.SystemBuffer = MmGetSystemAddressForMdlSafe(stripes[i].mdl, priority);
-
-                stripe->Irp->Flags = IRP_BUFFERED_IO;
-            } else if (stripe->device->devobj->Flags & DO_DIRECT_IO)
+            if (stripe->device->devobj->Flags & DO_DIRECT_IO && !(stripe->device->devobj->Flags & DO_BUFFERED_IO))
                 stripe->Irp->MdlAddress = stripe->mdl;
-            else
-                stripe->Irp->UserBuffer = MmGetSystemAddressForMdlSafe(stripes[i].mdl, priority);
+            else {
+                void* mapped = MmGetSystemAddressForMdlSafe(stripes[i].mdl, priority);
+
+                if (!mapped) {
+                    ERR("MmGetSystemAddressForMdlSafe failed\n");
+                    IoFreeIrp(stripe->Irp);
+                    ExFreePool(stripe);
+                    Status = STATUS_INSUFFICIENT_RESOURCES;
+                    goto end;
+                }
+
+                if (stripe->device->devobj->Flags & DO_BUFFERED_IO) {
+                    stripe->Irp->AssociatedIrp.SystemBuffer = mapped;
+                    stripe->Irp->Flags = IRP_BUFFERED_IO;
+                } else
+                    stripe->Irp->UserBuffer = mapped;
+            }
 
 #ifdef DEBUG_PARANOID
             if (stripes[i].end < stripes[i].start) {

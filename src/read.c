@@ -2619,21 +2619,22 @@ NTSTATUS read_data(_In_ device_extension* Vcb, _In_ uint64_t addr, _In_ uint32_t
             IrpSp->MinorFunction = IRP_MN_NORMAL;
             IrpSp->FileObject = devices[i]->fileobj;
 
-            if (devices[i]->devobj->Flags & DO_BUFFERED_IO) {
-                context.stripes[i].Irp->AssociatedIrp.SystemBuffer = alloc_patiently(NonPagedPool, (ULONG)(context.stripes[i].stripeend - context.stripes[i].stripestart));
-                if (!context.stripes[i].Irp->AssociatedIrp.SystemBuffer) {
-                    ERR("out of memory\n");
+            if (!(devices[i]->devobj->Flags & DO_DIRECT_IO)) {
+                context.stripes[i].Irp->UserBuffer = MmGetSystemAddressForMdlSafe(context.stripes[i].mdl, priority);
+
+                if (!context.stripes[i].Irp->UserBuffer) {
+                    ERR("MmGetSystemAddressForMdlSafe failed\n");
                     Status = STATUS_INSUFFICIENT_RESOURCES;
                     goto exit;
                 }
+            }
 
-                context.stripes[i].Irp->Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION;
-
-                context.stripes[i].Irp->UserBuffer = MmGetSystemAddressForMdlSafe(context.stripes[i].mdl, priority);
+            if (devices[i]->devobj->Flags & DO_BUFFERED_IO) {
+                // the device writes straight to the pages: read_data_completion keeps the I/O manager from copying anything
+                context.stripes[i].Irp->AssociatedIrp.SystemBuffer = context.stripes[i].Irp->UserBuffer;
+                context.stripes[i].Irp->Flags |= IRP_BUFFERED_IO | IRP_INPUT_OPERATION;
             } else if (devices[i]->devobj->Flags & DO_DIRECT_IO)
                 context.stripes[i].Irp->MdlAddress = context.stripes[i].mdl;
-            else
-                context.stripes[i].Irp->UserBuffer = MmGetSystemAddressForMdlSafe(context.stripes[i].mdl, priority);
 
             IrpSp->Parameters.Read.Length = (ULONG)(context.stripes[i].stripeend - context.stripes[i].stripestart);
             IrpSp->Parameters.Read.ByteOffset.QuadPart = context.stripes[i].stripestart + ci->stripe[i].offset;
