@@ -125,6 +125,9 @@ image after the test.
 | `90039321` | A symlink that was opened by file ID turned into a character device, a socket or block device into a folder. Renaming it then wrote the wrong type to the disk. | The type in the mode is a number, but it was compared bit by bit, and the types' bits overlap. A wrong type in a folder's entry was believed as well. Now the inode decides. | Code review, B26, B30 |
 | `197620ef` | A small file that a program made longer and then cut to 2049 to 4096 bytes could keep its old length, with the data that had been cut off. | Setting the size succeeded without storing it if the file's data had been in the metadata and didn't fit there with the new size. | F34, F2 with small files, F37 |
 | `b16f5790` | A program, or a client in the network, could be allowed to cache writes to a file that another program had open by another hard link. Each saw old contents, and the later write won. | For an oplock only the opens of the same name were counted. | Code review, F34 |
+| `a97d42cf` | A rename that ran out of memory halfway could leave a folder with a wrong size (btrfs check: "dir isize wrong") or a file in no folder. The file that was to be replaced could be gone. | The folders were changed first, what the rename needed was allocated on the way. It's all allocated beforehand now. | F25 (Driver Verifier's low resources simulation) |
+| `6efd3079` | A stream renamed to be its file's data could leave the file with a size but no data when writing it failed. | The change was half done by then and stayed. The volume is read-only after that now and the disk keeps what it had. | Code review |
+| `5950c44a` | A folder could get two files of the same name (btrfs check: "dup filename") by a rename or a new hard link. | Any error of the lookup, such as want of memory, was taken for "the name is free". | F25, code review |
 
 ## Crashes and hangs
 
@@ -213,6 +216,7 @@ image after the test.
 | `8e631aff` | On a disk whose driver does buffered I/O, nothing could be read. With little memory, reading or writing could crash Windows. | Such a driver got no system buffer, and an address that may be missing was used unchecked. | Code review |
 | `a2ac644c` | FSCTL_BTRFS_CREATE_SUBVOL on a handle of a folder's stream crashed Windows, for any user that may write there. Such a stream could also be listed like a folder. | A stream had the type of the file or folder it belongs to, so every check for a folder let a folder's stream through. Now a stream is always plain data. | F45, F37 |
 | `b4f4781d` | When memory ran out while btrfs receive set a file's ACL, the next access to that file crashed Windows. | The old security descriptor was freed before the new one was made. | Code review |
+| `5555cb6e` | A few failed mounts of a Btrfs volume on a plain disk crashed Windows (bugcheck 0x18). | Since `6d83bb91` a failed mount always gave back a reference to the VPB. IoCreateStreamFileObject takes one only if the device it's given has a VPB. | F24 (Driver Verifier's low resources simulation) |
 
 ## Wrong results
 
@@ -307,3 +311,6 @@ image after the test.
 | `4fd18703` | Setting a folder's case sensitivity with a buffer that is too short was accepted. | The check read the length from the wrong member of a union, where the number of the information class is. | Code review |
 | `23c685f0` | Two streams of a file whose names have the same CRC-32C were one stream to the driver. A deleted stream that was still open could be taken for a new one of the same name. | The list of what's open was searched for the hash alone. | Code review |
 | `a99de62d` | A file with several names seemed to have lost its streams, or they couldn't be opened ("access denied"), after one of its names had been deleted. The data on the disk were untouched. | The driver has one structure for each stream, below the name by which it was opened first, and looked at whether that name was deleted. | B17, B27 |
+| `45fbe6da` | A folder in which a file had been renamed stayed in memory until the dismount. | The rename never released its reference to the folder. | Code review |
+| `8aef2f9a` | Windows could mount RAW on a Btrfs volume whose first trees couldn't be loaded for want of memory. | The mount said "internal error" whatever the reason was. | Code review |
+| `0f299a57` | With little memory, who opened a symlink or junction could get the link itself instead of what it leads to. | A link that couldn't be read was opened as if it had been asked for. | Code review |
