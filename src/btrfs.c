@@ -3083,23 +3083,31 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
 
                         InitializeListHead(&rollback);
 
-                        if (!fileref->fcb->ads || fileref->dc) {
-                            if (fileref->fcb->ads) {
-                                send_notification_fileref(fileref->parent, fcb->type == BTRFS_FT_DIR ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME,
-                                                        FILE_ACTION_REMOVED, &fileref->dc->name);
-                            } else
-                                send_notification_fileref(fileref, fcb->type == BTRFS_FT_DIR ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED, NULL);
-                        }
-
                         ExReleaseResourceLite(fcb->Header.Resource);
                         locked = false;
 
                         // fileref_lock needs to be acquired before fcb->Header.Resource
                         ExAcquireResourceExclusiveLite(&fcb->Vcb->fileref_lock, true);
 
-                        Status = delete_fileref(fileref, FileObject, (oc > 0 && fileref->posix_delete) ||
-                                                (fileref->fcb->inode_item.nlink <= 1 && keep_while_mapped(fileref->fcb)),
-                                                Irp, &rollback);
+                        /* Who creates a file has this lock, too: only now is it certain that the folder is empty. One created
+                         * since the check above had no folder any more. */
+                        if (fcb->type == BTRFS_FT_DIR && !fcb->ads && fcb->inode_item.size > 0 && fcb != fcb->Vcb->dummy_fcb) {
+                            fileref->delete_on_close = false;
+                            Status = STATUS_SUCCESS;
+                        } else {
+                            if (!fileref->fcb->ads || fileref->dc) {
+                                if (fileref->fcb->ads) {
+                                    send_notification_fileref(fileref->parent, fcb->type == BTRFS_FT_DIR ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME,
+                                                            FILE_ACTION_REMOVED, &fileref->dc->name);
+                                } else
+                                    send_notification_fileref(fileref, fcb->type == BTRFS_FT_DIR ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED, NULL);
+                            }
+
+                            Status = delete_fileref(fileref, FileObject, (oc > 0 && fileref->posix_delete) ||
+                                                    (fileref->fcb->inode_item.nlink <= 1 && keep_while_mapped(fileref->fcb)),
+                                                    Irp, &rollback);
+                        }
+
                         if (!NT_SUCCESS(Status)) {
                             ERR("delete_fileref returned %08lx\n", Status);
                             do_rollback(fcb->Vcb, &rollback);

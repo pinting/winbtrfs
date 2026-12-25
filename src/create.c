@@ -3227,6 +3227,12 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
     } else
         parfileref = related;
 
+    // (by a handle to a folder or file that is deleted already)
+    if (parfileref->deleted || parfileref->fcb->deleted) {
+        Status = STATUS_FILE_DELETED;
+        goto end;
+    }
+
     if (parfileref->fcb->type != BTRFS_FT_DIR && (fnus->Length < sizeof(WCHAR) || fnus->Buffer[0] != ':')) {
         Status = STATUS_OBJECT_PATH_NOT_FOUND;
         goto end;
