@@ -2832,7 +2832,8 @@ NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject
 
             fileref->fcb->inode_item_changed = true;
 
-            if (fileref->fcb->inode_item.nlink > 1 || make_orphan) {
+            // (somebody may still have the file open by another name, also by one that has been deleted)
+            if (fileref->fcb->inode_item.nlink > 1 || make_orphan || fileref->fcb->open_count > 0) {
                 fileref->fcb->inode_item.nlink--;
                 fileref->fcb->inode_item.transid = fileref->fcb->Vcb->superblock.generation;
                 fileref->fcb->inode_item.sequence++;
@@ -3051,16 +3052,18 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
 
         if (fileref) {
             LONG oc = InterlockedDecrement(&fileref->open_count);
+            bool last = InterlockedDecrement(&fcb->open_count) == 0; // not only by this name
+
 #ifdef DEBUG_FCB_REFCOUNTS
             ERR("fileref %p: open_count now %i\n", fileref, oc);
 #endif
 
             if (oc == 0 || (fileref->delete_on_close && fileref->posix_delete)) {
                 if (!fcb->Vcb->removing) {
-                    if (oc == 0 && fileref->fcb->inode_item.nlink == 0 && fileref != fcb->Vcb->root_fileref &&
+                    if (last && fileref->fcb->inode_item.nlink == 0 && fileref != fcb->Vcb->root_fileref &&
                         fcb != fcb->Vcb->volume_fcb && !fcb->ads && keep_while_mapped(fcb)) {
                         // still mapped: see free_mapped_orphans
-                    } else if (oc == 0 && fileref->fcb->inode_item.nlink == 0 && fileref != fcb->Vcb->root_fileref &&
+                    } else if (last && fileref->fcb->inode_item.nlink == 0 && fileref != fcb->Vcb->root_fileref &&
                                fcb != fcb->Vcb->volume_fcb && !fcb->ads) { // last handle closed on POSIX-deleted file
                         LIST_ENTRY rollback;
 

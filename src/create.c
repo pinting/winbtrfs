@@ -2276,6 +2276,7 @@ static void share_new_file(PIRP Irp, file_ref* fileref) {
     IoSetShareAccess(new_file_access(IrpSp->Parameters.Create.SecurityContext->DesiredAccess), IrpSp->Parameters.Create.ShareAccess,
                      IrpSp->FileObject, &fileref->fcb->share_access);
     InterlockedIncrement(&fileref->open_count);
+    InterlockedIncrement(&fileref->fcb->open_count);
 }
 
 static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr_->fcb_lock) _In_ device_extension* Vcb, _In_ PUNICODE_STRING fpus,
@@ -3129,6 +3130,7 @@ static void unshare_file(PFILE_OBJECT FileObject, file_ref* fileref, open_contex
 
     ExAcquireResourceExclusiveLite(fileref->fcb->Header.Resource, true);
     IoRemoveShareAccess(FileObject, &fileref->fcb->share_access);
+    InterlockedDecrement(&fileref->fcb->open_count);
     last = InterlockedDecrement(&fileref->open_count) == 0 && fileref->delete_on_close && !fileref->deleted;
     ExReleaseResourceLite(fileref->fcb->Header.Resource);
 
@@ -4334,9 +4336,10 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
 
     Status = IoCheckShareAccess(*granted_access, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access, true);
 
-    if (NT_SUCCESS(Status))
+    if (NT_SUCCESS(Status)) {
         InterlockedIncrement(&fileref->open_count);
-    else {
+        InterlockedIncrement(&fileref->fcb->open_count);
+    } else {
         TRACE("IoCheckShareAccess failed, returning %08lx\n", Status);
 
         if (underway)
