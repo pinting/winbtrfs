@@ -2590,498 +2590,375 @@ end:
     return Status;
 }
 
-static NTSTATUS rename_in_same_directory(file_ref* fileref, ccb* ccb,
-                                         file_ref* related, ANSI_STRING* utf8,
-                                         UNICODE_STRING* fnus, PIRP Irp) {
-    NTSTATUS Status;
-    UNICODE_STRING oldfn, newfn, name, name_uc;
-    ANSI_STRING new_utf8;
+/* What a rename needs, but for one that moves a file to another subvolume. All of it is allocated beforehand: a rename that
+ * fails halfway leaves a folder with a wrong size, or a file without a name, and the file it was to replace is gone. */
+typedef struct {
+    ANSI_STRING utf8; // the new name
+    UNICODE_STRING name;
+    UNICODE_STRING name_uc;
+    ANSI_STRING oldutf8; // the name on the disk, if the fileref doesn't have it yet
+    UNICODE_STRING oldfn; // the paths, for the notifications of a rename in the same folder
+    UNICODE_STRING newfn;
     USHORT name_offset;
-    ULONG reqlen, oldutf8len;
-    LARGE_INTEGER time;
-    struct btrfs_timespec now;
-    fcb* fcb = fileref->fcb;
+    file_ref* dummy; // takes the file's place in the folder it leaves
+    hardlink* hl; // the name in the new folder, of a file with several
+} rename_parts;
 
-    oldfn.Length = oldfn.MaximumLength = 0;
+static void free_hardlink(hardlink* hl) {
+    if (hl->name.Buffer)
+        ExFreePool(hl->name.Buffer);
 
-    Status = fileref_get_filename(fileref, &oldfn, &name_offset, &reqlen);
+    if (hl->utf8.Buffer)
+        ExFreePool(hl->utf8.Buffer);
+
+    ExFreePool(hl);
+}
+
+// Frees what the rename hasn't taken.
+static void free_rename_parts(device_extension* Vcb, rename_parts* parts) {
+    if (parts->utf8.Buffer)
+        ExFreePool(parts->utf8.Buffer);
+
+    if (parts->name.Buffer)
+        ExFreePool(parts->name.Buffer);
+
+    if (parts->name_uc.Buffer)
+        ExFreePool(parts->name_uc.Buffer);
+
+    if (parts->oldutf8.Buffer)
+        ExFreePool(parts->oldutf8.Buffer);
+
+    if (parts->oldfn.Buffer)
+        ExFreePool(parts->oldfn.Buffer);
+
+    if (parts->newfn.Buffer)
+        ExFreePool(parts->newfn.Buffer);
+
+    if (parts->dummy) // (nothing refers to it, nor it to anything)
+        ExFreeToPagedLookasideList(&Vcb->fileref_lookaside, parts->dummy);
+
+    if (parts->hl)
+        free_hardlink(parts->hl);
+}
+
+static bool copy_utf8(ANSI_STRING* dest, const ANSI_STRING* src) {
+    dest->Buffer = ExAllocatePoolWithTag(PagedPool, src->Length, ALLOC_TAG);
+
+    if (!dest->Buffer)
+        return false;
+
+    dest->Length = dest->MaximumLength = src->Length;
+    RtlCopyMemory(dest->Buffer, src->Buffer, src->Length);
+
+    return true;
+}
+
+static bool copy_utf16(UNICODE_STRING* dest, const UNICODE_STRING* src) {
+    dest->Buffer = ExAllocatePoolWithTag(PagedPool, src->Length, ALLOC_TAG);
+
+    if (!dest->Buffer)
+        return false;
+
+    dest->Length = dest->MaximumLength = src->Length;
+    RtlCopyMemory(dest->Buffer, src->Buffer, src->Length);
+
+    return true;
+}
+
+static NTSTATUS prepare_rename_paths(file_ref* fileref, const UNICODE_STRING* fnus, rename_parts* parts) {
+    NTSTATUS Status;
+    ULONG reqlen, newlen;
+
+    Status = fileref_get_filename(fileref, &parts->oldfn, &parts->name_offset, &reqlen);
     if (Status != STATUS_BUFFER_OVERFLOW) {
         ERR("fileref_get_filename returned %08lx\n", Status);
-        return Status;
+        return NT_SUCCESS(Status) ? STATUS_INTERNAL_ERROR : Status;
     }
 
-    oldfn.Buffer = ExAllocatePoolWithTag(PagedPool, reqlen, ALLOC_TAG);
-    if (!oldfn.Buffer) {
-        ERR("out of memory\n");
+    if (reqlen > 0xffff)
+        return STATUS_NAME_TOO_LONG;
+
+    parts->oldfn.Buffer = ExAllocatePoolWithTag(PagedPool, reqlen, ALLOC_TAG);
+    if (!parts->oldfn.Buffer)
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
 
-    oldfn.MaximumLength = (uint16_t)reqlen;
+    parts->oldfn.MaximumLength = (uint16_t)reqlen;
 
-    Status = fileref_get_filename(fileref, &oldfn, &name_offset, &reqlen);
+    Status = fileref_get_filename(fileref, &parts->oldfn, &parts->name_offset, &reqlen);
     if (!NT_SUCCESS(Status)) {
         ERR("fileref_get_filename returned %08lx\n", Status);
-        ExFreePool(oldfn.Buffer);
         return Status;
     }
 
-    oldutf8len = fileref->dc->utf8.Length;
+    newlen = (ULONG)parts->name_offset + fnus->Length;
 
-    if (!fileref->created && !fileref->oldutf8.Buffer) {
-        fileref->oldutf8.Buffer = ExAllocatePoolWithTag(PagedPool, fileref->dc->utf8.Length,
-                                                        ALLOC_TAG);
-        if (!fileref->oldutf8.Buffer) {
-            ERR("out of memory\n");
-            ExFreePool(oldfn.Buffer);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
+    if (newlen > 0xffff)
+        return STATUS_NAME_TOO_LONG;
 
-        fileref->oldutf8.Length = fileref->oldutf8.MaximumLength = fileref->dc->utf8.Length;
-        RtlCopyMemory(fileref->oldutf8.Buffer, fileref->dc->utf8.Buffer,
-                      fileref->dc->utf8.Length);
-    }
-
-    TRACE("renaming %.*S to %.*S\n", (int)(fileref->dc->name.Length / sizeof(WCHAR)),
-          fileref->dc->name.Buffer, (int)(fnus->Length / sizeof(WCHAR)), fnus->Buffer);
-
-    mark_fileref_dirty(fileref);
-
-    // update fileref->dc
-
-    ExAcquireResourceExclusiveLite(&fileref->parent->fcb->nonpaged->dir_children_lock,
-                                    true);
-
-    new_utf8.Buffer = ExAllocatePoolWithTag(PagedPool, utf8->Length, ALLOC_TAG);
-    if (!new_utf8.Buffer) {
-        ERR("out of memory\n");
-        ExReleaseResourceLite(&fileref->parent->fcb->nonpaged->dir_children_lock);
-        ExFreePool(oldfn.Buffer);
+    parts->newfn.Buffer = ExAllocatePoolWithTag(PagedPool, newlen, ALLOC_TAG);
+    if (!parts->newfn.Buffer)
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
 
-    new_utf8.Length = new_utf8.MaximumLength = utf8->Length;
-    RtlCopyMemory(new_utf8.Buffer, utf8->Buffer, utf8->Length);
-
-    name.Buffer = ExAllocatePoolWithTag(PagedPool, fnus->Length, ALLOC_TAG);
-    if (!name.Buffer) {
-        ERR("out of memory\n");
-        ExReleaseResourceLite(&fileref->parent->fcb->nonpaged->dir_children_lock);
-        ExFreePool(oldfn.Buffer);
-        ExFreePool(new_utf8.Buffer);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    name.Length = name.MaximumLength = fnus->Length;
-    RtlCopyMemory(name.Buffer, fnus->Buffer, fnus->Length);
-
-    Status = RtlUpcaseUnicodeString(&name_uc, &name, true);
-    if (!NT_SUCCESS(Status)) {
-        ERR("RtlUpcaseUnicodeString returned %08lx\n", Status);
-        ExReleaseResourceLite(&fileref->parent->fcb->nonpaged->dir_children_lock);
-        ExFreePool(oldfn.Buffer);
-        ExFreePool(name.Buffer);
-        ExFreePool(new_utf8.Buffer);
-        return Status;
-    }
-
-    ExFreePool(fileref->dc->utf8.Buffer);
-    fileref->dc->utf8 = new_utf8;
-
-    ExAcquireResourceExclusiveLite(&fileref->fcb->Vcb->name_lock, true);
-    ExFreePool(fileref->dc->name.Buffer);
-    fileref->dc->name = name;
-    ExReleaseResourceLite(&fileref->fcb->Vcb->name_lock);
-
-    ExFreePool(fileref->dc->name_uc.Buffer);
-    fileref->dc->name_uc = name_uc;
-
-    remove_dir_child_from_hash_lists(fileref->parent->fcb, fileref->dc);
-
-    fileref->dc->hash = calc_crc32c(0xffffffff, (uint8_t*)fileref->dc->name.Buffer,
-                                    fileref->dc->name.Length);
-    fileref->dc->hash_uc = calc_crc32c(0xffffffff, (uint8_t*)fileref->dc->name_uc.Buffer,
-                                        fileref->dc->name_uc.Length);
-
-    insert_dir_child_into_hash_lists(fileref->parent->fcb, fileref->dc);
-
-    ExReleaseResourceLite(&fileref->parent->fcb->nonpaged->dir_children_lock);
-
-    // get new filename, for notification
-
-    newfn.Length = newfn.MaximumLength = 0;
-
-    Status = fileref_get_filename(fileref, &newfn, &name_offset, &reqlen);
-    if (Status != STATUS_BUFFER_OVERFLOW) {
-        ERR("fileref_get_filename returned %08lx\n", Status);
-        ExFreePool(oldfn.Buffer);
-        return Status;
-    }
-
-    newfn.Buffer = ExAllocatePoolWithTag(PagedPool, reqlen, ALLOC_TAG);
-    if (!newfn.Buffer) {
-        ERR("out of memory\n");
-        ExFreePool(oldfn.Buffer);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    newfn.MaximumLength = (uint16_t)reqlen;
-
-    Status = fileref_get_filename(fileref, &newfn, &name_offset, &reqlen);
-    if (!NT_SUCCESS(Status)) {
-        ERR("fileref_get_filename returned %08lx\n", Status);
-        ExFreePool(oldfn.Buffer);
-        ExFreePool(newfn.Buffer);
-        return Status;
-    }
-
-    // update INODE_ITEM
-
-    KeQuerySystemTime(&time);
-    win_time_to_unix(time, &now);
-
-    if (fcb != fcb->Vcb->dummy_fcb && (fileref->parent->fcb->subvol == fcb->subvol || !is_subvol_readonly(fcb->subvol, Irp))) {
-        fcb->inode_item.transid = fcb->Vcb->superblock.generation;
-        fcb->inode_item.sequence++;
-
-        if (!ccb->user_set_change_time)
-            fcb->inode_item.ctime = now;
-
-        fcb->inode_item_changed = true;
-        mark_fcb_dirty(fcb);
-    }
-
-    // update parent's INODE_ITEM
-
-    related->fcb->inode_item.transid = fcb->Vcb->superblock.generation;
-
-    TRACE("related->fcb->inode_item.size (inode %I64x) was %I64x\n",
-          related->fcb->inode, related->fcb->inode_item.size);
-
-    related->fcb->inode_item.size = related->fcb->inode_item.size + (2 * utf8->Length) - (2 * oldutf8len);
-
-    TRACE("related->fcb->inode_item.size (inode %I64x) now %I64x\n",
-          related->fcb->inode, related->fcb->inode_item.size);
-
-    related->fcb->inode_item.sequence++;
-    related->fcb->inode_item.ctime = now;
-    related->fcb->inode_item.mtime = now;
-
-    related->fcb->inode_item_changed = true;
-    mark_fcb_dirty(related->fcb);
-    send_notification_fileref(related, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED, NULL);
-
-    FsRtlNotifyFilterReportChange(fcb->Vcb->NotifySync, &fcb->Vcb->DirNotifyList,
-                                  (PSTRING)&oldfn, name_offset, NULL, NULL,
-                                  fcb->type == BTRFS_FT_DIR ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME,
-                                  FILE_ACTION_RENAMED_OLD_NAME, NULL, NULL);
-    FsRtlNotifyFilterReportChange(fcb->Vcb->NotifySync, &fcb->Vcb->DirNotifyList,
-                                  (PSTRING)&newfn, name_offset, NULL, NULL,
-                                  fcb->type == BTRFS_FT_DIR ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME,
-                                  FILE_ACTION_RENAMED_NEW_NAME, NULL, NULL);
-
-    ExFreePool(oldfn.Buffer);
-    ExFreePool(newfn.Buffer);
+    parts->newfn.Length = parts->newfn.MaximumLength = (uint16_t)newlen;
+    RtlCopyMemory(parts->newfn.Buffer, parts->oldfn.Buffer, parts->name_offset);
+    RtlCopyMemory((uint8_t*)parts->newfn.Buffer + parts->name_offset, fnus->Buffer, fnus->Length);
 
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS move_across_directories(file_ref* fileref, ccb* ccb,
-                                        file_ref* related, ANSI_STRING* utf8,
-                                        UNICODE_STRING* fnus, PIRP Irp) {
-    NTSTATUS Status;
+static NTSTATUS prepare_move(file_ref* fileref, const ANSI_STRING* utf8, const UNICODE_STRING* fnus, rename_parts* parts) {
     fcb* fcb = fileref->fcb;
-    LARGE_INTEGER time;
-    struct btrfs_timespec now;
-    file_ref* fr2;
-    hardlink* hl;
-    LIST_ENTRY* le;
-    uint16_t origutf8len;
-    ANSI_STRING oldutf8;
 
-    origutf8len = fileref->dc->utf8.Length;
+    parts->dummy = create_fileref(fcb->Vcb);
+    if (!parts->dummy)
+        return STATUS_INSUFFICIENT_RESOURCES;
 
-    // We move files by moving the existing fileref to the new directory, and
-    // replacing it with a dummy fileref with the same original values, but marked as deleted.
+    if (fcb->inode_item.nlink <= 1)
+        return STATUS_SUCCESS;
 
-    send_notification_fileref(fileref, fcb->type == BTRFS_FT_DIR ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED, NULL);
+    parts->hl = ExAllocatePoolWithTag(PagedPool, sizeof(hardlink), ALLOC_TAG);
+    if (!parts->hl)
+        return STATUS_INSUFFICIENT_RESOURCES;
 
-    if (!fileref->oldutf8.Buffer) {
-        oldutf8.Buffer = ExAllocatePoolWithTag(PagedPool, fileref->dc->utf8.Length,
-                                               ALLOC_TAG);
-        if (!oldutf8.Buffer) {
-            ERR("out of memory\n");
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
+    RtlZeroMemory(parts->hl, sizeof(hardlink));
 
-        RtlCopyMemory(oldutf8.Buffer, fileref->dc->utf8.Buffer,
-                      fileref->dc->utf8.Length);
+    if (!copy_utf16(&parts->hl->name, fnus) || !copy_utf8(&parts->hl->utf8, utf8))
+        return STATUS_INSUFFICIENT_RESOURCES;
 
-        oldutf8.Length = oldutf8.MaximumLength = fileref->dc->utf8.Length;
+    return STATUS_SUCCESS;
+}
+
+// Allocates all that rename_in_same_directory or move_across_directories needs. Changes nothing.
+static NTSTATUS prepare_rename(file_ref* fileref, file_ref* related, const ANSI_STRING* utf8, const UNICODE_STRING* fnus,
+                               rename_parts* parts) {
+    NTSTATUS Status;
+    bool same_directory = related == fileref->parent;
+
+    if (!fileref->dc) {
+        ERR("fileref has no dir_child\n");
+        return STATUS_INTERNAL_ERROR;
     }
 
-    fr2 = create_fileref(fcb->Vcb);
-    if (!fr2) {
-        ERR("create_fileref failed\n");
-
-        if (!fileref->oldutf8.Buffer)
-            ExFreePool(oldutf8.Buffer);
-
+    if (!copy_utf8(&parts->utf8, utf8) || !copy_utf16(&parts->name, fnus)) {
+        ERR("out of memory\n");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    fr2->fcb = fileref->fcb;
-    InterlockedIncrement(&fr2->fcb->refcount);
+    Status = RtlUpcaseUnicodeString(&parts->name_uc, fnus, true);
+    if (!NT_SUCCESS(Status)) {
+        ERR("RtlUpcaseUnicodeString returned %08lx\n", Status);
+        parts->name_uc.Buffer = NULL;
+        return Status;
+    }
 
-    fr2->oldutf8 = fileref->oldutf8;
-    fr2->oldindex = fileref->dc->index;
-    fr2->delete_on_close = fileref->delete_on_close;
-    fr2->deleted = true;
-    fr2->created = fileref->created;
-    fr2->parent = fileref->parent;
-    fr2->dc = NULL;
+    // (one that isn't on the disk yet has no name there, but its dummy needs one)
+    if (!fileref->oldutf8.Buffer && (!same_directory || !fileref->created) && !copy_utf8(&parts->oldutf8, &fileref->dc->utf8)) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
 
-    if (!fileref->oldutf8.Buffer)
-        fr2->oldutf8 = oldutf8;
+    Status = same_directory ? prepare_rename_paths(fileref, fnus, parts) : prepare_move(fileref, utf8, fnus, parts);
+    if (!NT_SUCCESS(Status))
+        ERR("preparing the rename failed: %08lx\n", Status);
 
-    if (fileref->fcb->inode == BTRFS_FIRST_FREE_OBJECTID)
-        fileref->fcb->subvol->parent = related->fcb->subvol->id;
+    return Status;
+}
+
+// Gives a dir_child, which is on none of its folder's hash lists, its new name.
+static void take_new_name(device_extension* Vcb, dir_child* dc, rename_parts* parts) {
+    ExFreePool(dc->utf8.Buffer);
+    dc->utf8 = parts->utf8;
+    parts->utf8.Buffer = NULL;
+
+    ExAcquireResourceExclusiveLite(&Vcb->name_lock, true);
+    ExFreePool(dc->name.Buffer);
+    dc->name = parts->name;
+    ExReleaseResourceLite(&Vcb->name_lock);
+    parts->name.Buffer = NULL;
+
+    ExFreePool(dc->name_uc.Buffer);
+    dc->name_uc = parts->name_uc;
+    parts->name_uc.Buffer = NULL;
+
+    dc->hash = calc_crc32c(0xffffffff, (uint8_t*)dc->name.Buffer, dc->name.Length);
+    dc->hash_uc = calc_crc32c(0xffffffff, (uint8_t*)dc->name_uc.Buffer, dc->name_uc.Length);
+}
+
+// Notes in the INODE_ITEM of a renamed file when that was.
+static void touch_renamed_inode(file_ref* fileref, ccb* ccb, const struct btrfs_timespec* now, PIRP Irp) {
+    fcb* fcb = fileref->fcb;
+
+    if (fcb == fcb->Vcb->dummy_fcb || (fileref->parent->fcb->subvol != fcb->subvol && is_subvol_readonly(fcb->subvol, Irp)))
+        return;
+
+    fcb->inode_item.transid = fcb->Vcb->superblock.generation;
+    fcb->inode_item.sequence++;
+
+    if (!ccb->user_set_change_time)
+        fcb->inode_item.ctime = *now;
+
+    fcb->inode_item_changed = true;
+    mark_fcb_dirty(fcb);
+}
+
+// Updates the INODE_ITEM of a folder whose names take up more, or less, by the given number of bytes.
+static void resize_directory(fcb* dir, int32_t change, const struct btrfs_timespec* now) {
+    TRACE("size of inode %I64x was %I64x, changes by %i\n", dir->inode, dir->inode_item.size, change);
+
+    dir->inode_item.size += (int64_t)change * 2; // (there's a DIR_ITEM and a DIR_INDEX of each)
+    dir->inode_item.transid = dir->Vcb->superblock.generation;
+    dir->inode_item.sequence++;
+    dir->inode_item.ctime = *now;
+    dir->inode_item.mtime = *now;
+
+    dir->inode_item_changed = true;
+    mark_fcb_dirty(dir);
+}
+
+// Can't fail (see rename_parts).
+static void rename_in_same_directory(file_ref* fileref, ccb* ccb, rename_parts* parts, PIRP Irp) {
+    LARGE_INTEGER time;
+    struct btrfs_timespec now;
+    fcb* fcb = fileref->fcb;
+    file_ref* parent = fileref->parent;
+    int32_t change = (int32_t)parts->utf8.Length - fileref->dc->utf8.Length;
+    ULONG filter = fcb->type == BTRFS_FT_DIR ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME;
+
+    TRACE("renaming %.*S to %.*S\n", (int)(fileref->dc->name.Length / sizeof(WCHAR)),
+          fileref->dc->name.Buffer, (int)(parts->name.Length / sizeof(WCHAR)), parts->name.Buffer);
+
+    if (parts->oldutf8.Buffer) {
+        fileref->oldutf8 = parts->oldutf8;
+        parts->oldutf8.Buffer = NULL;
+    }
+
+    mark_fileref_dirty(fileref);
+
+    ExAcquireResourceExclusiveLite(&parent->fcb->nonpaged->dir_children_lock, true);
+    remove_dir_child_from_hash_lists(parent->fcb, fileref->dc);
+    take_new_name(fcb->Vcb, fileref->dc, parts);
+    insert_dir_child_into_hash_lists(parent->fcb, fileref->dc);
+    ExReleaseResourceLite(&parent->fcb->nonpaged->dir_children_lock);
+
+    KeQuerySystemTime(&time);
+    win_time_to_unix(time, &now);
+
+    touch_renamed_inode(fileref, ccb, &now, Irp);
+    resize_directory(parent->fcb, change, &now);
+
+    send_notification_fileref(parent, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED, NULL);
+
+    FsRtlNotifyFilterReportChange(fcb->Vcb->NotifySync, &fcb->Vcb->DirNotifyList, (PSTRING)&parts->oldfn, parts->name_offset,
+                                  NULL, NULL, filter, FILE_ACTION_RENAMED_OLD_NAME, NULL, NULL);
+    FsRtlNotifyFilterReportChange(fcb->Vcb->NotifySync, &fcb->Vcb->DirNotifyList, (PSTRING)&parts->newfn, parts->name_offset,
+                                  NULL, NULL, filter, FILE_ACTION_RENAMED_NEW_NAME, NULL, NULL);
+}
+
+static void remove_hardlink(fcb* fcb, uint64_t parent, uint64_t index) {
+    for (LIST_ENTRY* le = fcb->hardlinks.Flink; le != &fcb->hardlinks; le = le->Flink) {
+        hardlink* hl = CONTAINING_RECORD(le, hardlink, list_entry);
+
+        if (hl->parent == parent && hl->index == index) {
+            RemoveEntryList(&hl->list_entry);
+            free_hardlink(hl);
+            break;
+        }
+    }
+}
+
+/* Moves the existing fileref to the new directory, and replaces it with a dummy fileref with the same original values, but
+ * marked as deleted. Can't fail (see rename_parts). The fileref takes over the caller's reference on related, and the dummy
+ * the fileref's on its old parent. */
+static void move_across_directories(file_ref* fileref, ccb* ccb, file_ref* related, rename_parts* parts, PIRP Irp) {
+    fcb* fcb = fileref->fcb;
+    LARGE_INTEGER time;
+    struct btrfs_timespec now;
+    file_ref* oldparent = fileref->parent;
+    file_ref* dummy = parts->dummy;
+    uint16_t oldlen = fileref->dc->utf8.Length, newlen = parts->utf8.Length;
+    ULONG filter = fcb->type == BTRFS_FT_DIR ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME;
+
+    send_notification_fileref(fileref, filter, FILE_ACTION_REMOVED, NULL);
+
+    parts->dummy = NULL;
+    dummy->fcb = fcb;
+    InterlockedIncrement(&fcb->refcount);
+
+    if (fileref->oldutf8.Buffer)
+        dummy->oldutf8 = fileref->oldutf8;
+    else {
+        dummy->oldutf8 = parts->oldutf8;
+        parts->oldutf8.Buffer = NULL;
+    }
+
+    dummy->oldindex = fileref->dc->index;
+    dummy->delete_on_close = fileref->delete_on_close;
+    dummy->deleted = true;
+    dummy->created = fileref->created;
+    dummy->parent = oldparent;
+    dummy->dc = NULL;
+
+    if (fcb->inode == BTRFS_FIRST_FREE_OBJECTID)
+        fcb->subvol->parent = related->fcb->subvol->id;
 
     fileref->oldutf8.Length = fileref->oldutf8.MaximumLength = 0;
     fileref->oldutf8.Buffer = NULL;
     fileref->deleted = false;
     fileref->created = true;
-    ExAcquireResourceExclusiveLite(&fileref->fcb->Vcb->name_lock, true);
+
+    ExAcquireResourceExclusiveLite(&fcb->Vcb->name_lock, true);
     fileref->parent = related;
-    ExReleaseResourceLite(&fileref->fcb->Vcb->name_lock);
+    ExReleaseResourceLite(&fcb->Vcb->name_lock);
 
-    ExAcquireResourceExclusiveLite(&fileref->parent->fcb->nonpaged->dir_children_lock,
-                                   true);
-    InsertHeadList(&fileref->list_entry, &fr2->list_entry);
+    ExAcquireResourceExclusiveLite(&oldparent->fcb->nonpaged->dir_children_lock, true);
+    InsertHeadList(&fileref->list_entry, &dummy->list_entry);
     RemoveEntryList(&fileref->list_entry);
-    ExReleaseResourceLite(&fileref->parent->fcb->nonpaged->dir_children_lock);
+    RemoveEntryList(&fileref->dc->list_entry_index);
+    remove_dir_child_from_hash_lists(oldparent->fcb, fileref->dc);
+    ExReleaseResourceLite(&oldparent->fcb->nonpaged->dir_children_lock);
 
-    mark_fileref_dirty(fr2);
+    mark_fileref_dirty(dummy);
     mark_fileref_dirty(fileref);
 
-    if (fileref->dc) {
-        // remove from old parent
-        ExAcquireResourceExclusiveLite(&fr2->parent->fcb->nonpaged->dir_children_lock,
-                                       true);
-        RemoveEntryList(&fileref->dc->list_entry_index);
-        remove_dir_child_from_hash_lists(fr2->parent->fcb, fileref->dc);
-        ExReleaseResourceLite(&fr2->parent->fcb->nonpaged->dir_children_lock);
+    take_new_name(fcb->Vcb, fileref->dc, parts);
 
-        if (fileref->dc->utf8.Length != utf8->Length || RtlCompareMemory(fileref->dc->utf8.Buffer, utf8->Buffer, utf8->Length) != utf8->Length) {
-            ANSI_STRING new_utf8;
-            UNICODE_STRING name, name_uc;
+    ExAcquireResourceExclusiveLite(&related->fcb->nonpaged->dir_children_lock, true);
 
-            // handle changed name
+    if (IsListEmpty(&related->fcb->dir_children_index))
+        fileref->dc->index = 2;
+    else {
+        dir_child* last = CONTAINING_RECORD(related->fcb->dir_children_index.Blink, dir_child, list_entry_index);
 
-            new_utf8.Buffer = ExAllocatePoolWithTag(PagedPool, utf8->Length,
-                                                    ALLOC_TAG);
-            if (!new_utf8.Buffer) {
-                ERR("out of memory\n");
-                Status = STATUS_INSUFFICIENT_RESOURCES;
-                goto fail;
-            }
-
-            new_utf8.Length = new_utf8.MaximumLength = utf8->Length;
-            RtlCopyMemory(new_utf8.Buffer, utf8->Buffer, utf8->Length);
-
-            name.Buffer = ExAllocatePoolWithTag(PagedPool, fnus->Length,
-                                                ALLOC_TAG);
-            if (!name.Buffer) {
-                ERR("out of memory\n");
-                Status = STATUS_INSUFFICIENT_RESOURCES;
-                ExFreePool(new_utf8.Buffer);
-                goto fail;
-            }
-
-            name.Length = name.MaximumLength = fnus->Length;
-            RtlCopyMemory(name.Buffer, fnus->Buffer, fnus->Length);
-
-            Status = RtlUpcaseUnicodeString(&name_uc, &name, true);
-            if (!NT_SUCCESS(Status)) {
-                ERR("RtlUpcaseUnicodeString returned %08lx\n", Status);
-                ExFreePool(name.Buffer);
-                ExFreePool(new_utf8.Buffer);
-                goto fail;
-            }
-
-            ExFreePool(fileref->dc->utf8.Buffer);
-            fileref->dc->utf8 = new_utf8;
-
-            ExAcquireResourceExclusiveLite(&fileref->fcb->Vcb->name_lock, true);
-            ExFreePool(fileref->dc->name.Buffer);
-            fileref->dc->name = name;
-            ExReleaseResourceLite(&fileref->fcb->Vcb->name_lock);
-
-            ExFreePool(fileref->dc->name_uc.Buffer);
-            fileref->dc->name_uc = name_uc;
-
-            fileref->dc->hash = calc_crc32c(0xffffffff, (uint8_t*)fileref->dc->name.Buffer,
-                                            fileref->dc->name.Length);
-            fileref->dc->hash_uc = calc_crc32c(0xffffffff, (uint8_t*)fileref->dc->name_uc.Buffer,
-                                               fileref->dc->name_uc.Length);
-        }
-
-        // add to new parent
-        ExAcquireResourceExclusiveLite(&related->fcb->nonpaged->dir_children_lock,
-                                       true);
-
-        if (IsListEmpty(&related->fcb->dir_children_index))
-            fileref->dc->index = 2;
-        else {
-            dir_child* dc2 = CONTAINING_RECORD(related->fcb->dir_children_index.Blink,
-                                               dir_child, list_entry_index);
-
-            fileref->dc->index = max(2, dc2->index + 1);
-        }
-
-        InsertTailList(&related->fcb->dir_children_index, &fileref->dc->list_entry_index);
-        insert_dir_child_into_hash_lists(related->fcb, fileref->dc);
-        ExReleaseResourceLite(&related->fcb->nonpaged->dir_children_lock);
+        fileref->dc->index = max(2, last->index + 1);
     }
 
-    ExAcquireResourceExclusiveLite(&related->fcb->nonpaged->dir_children_lock,
-                                   true);
+    InsertTailList(&related->fcb->dir_children_index, &fileref->dc->list_entry_index);
+    insert_dir_child_into_hash_lists(related->fcb, fileref->dc);
     InsertTailList(&related->children, &fileref->list_entry);
     ExReleaseResourceLite(&related->fcb->nonpaged->dir_children_lock);
 
-    if (fcb->inode_item.nlink > 1) {
-        // add new hardlink entry to fcb
+    remove_hardlink(fcb, oldparent->fcb->inode, dummy->oldindex);
 
-        hl = ExAllocatePoolWithTag(PagedPool, sizeof(hardlink), ALLOC_TAG);
-        if (!hl) {
-            ERR("out of memory\n");
-            Status = STATUS_INSUFFICIENT_RESOURCES;
-            goto fail;
-        }
-
-        hl->parent = related->fcb->inode;
-        hl->index = fileref->dc->index;
-
-        hl->name.Length = hl->name.MaximumLength = fnus->Length;
-        hl->name.Buffer = ExAllocatePoolWithTag(PagedPool, hl->name.MaximumLength,
-                                                ALLOC_TAG);
-
-        if (!hl->name.Buffer) {
-            ERR("out of memory\n");
-            ExFreePool(hl);
-            Status = STATUS_INSUFFICIENT_RESOURCES;
-            goto fail;
-        }
-
-        RtlCopyMemory(hl->name.Buffer, fnus->Buffer, fnus->Length);
-
-        hl->utf8.Length = hl->utf8.MaximumLength = fileref->dc->utf8.Length;
-        hl->utf8.Buffer = ExAllocatePoolWithTag(PagedPool, hl->utf8.MaximumLength,
-                                                ALLOC_TAG);
-
-        if (!hl->utf8.Buffer) {
-            ERR("out of memory\n");
-            ExFreePool(hl->name.Buffer);
-            ExFreePool(hl);
-            Status = STATUS_INSUFFICIENT_RESOURCES;
-            goto fail;
-        }
-
-        RtlCopyMemory(hl->utf8.Buffer, fileref->dc->utf8.Buffer, fileref->dc->utf8.Length);
-
-        InsertTailList(&fcb->hardlinks, &hl->list_entry);
+    // (since prepare_rename the file may have lost a name: the one that it takes over)
+    if (parts->hl && fcb->inode_item.nlink > 1) {
+        parts->hl->parent = related->fcb->inode;
+        parts->hl->index = fileref->dc->index;
+        InsertTailList(&fcb->hardlinks, &parts->hl->list_entry);
+        parts->hl = NULL;
     }
-
-    // delete old hardlink entry from fcb
-
-    le = fcb->hardlinks.Flink;
-    while (le != &fcb->hardlinks) {
-        hl = CONTAINING_RECORD(le, hardlink, list_entry);
-
-        if (hl->parent == fr2->parent->fcb->inode && hl->index == fr2->oldindex) {
-            RemoveEntryList(&hl->list_entry);
-
-            if (hl->utf8.Buffer)
-                ExFreePool(hl->utf8.Buffer);
-
-            if (hl->name.Buffer)
-                ExFreePool(hl->name.Buffer);
-
-            ExFreePool(hl);
-            break;
-        }
-
-        le = le->Flink;
-    }
-
-    // update inode's INODE_ITEM
 
     KeQuerySystemTime(&time);
     win_time_to_unix(time, &now);
 
-    if (fcb != fcb->Vcb->dummy_fcb && (fileref->parent->fcb->subvol == fcb->subvol || !is_subvol_readonly(fcb->subvol, Irp))) {
-        fcb->inode_item.transid = fcb->Vcb->superblock.generation;
-        fcb->inode_item.sequence++;
+    touch_renamed_inode(fileref, ccb, &now, Irp);
+    resize_directory(related->fcb, newlen, &now);
+    resize_directory(oldparent->fcb, -(int32_t)oldlen, &now);
 
-        if (!ccb->user_set_change_time)
-            fcb->inode_item.ctime = now;
+    send_notification_fileref(fileref, filter, FILE_ACTION_ADDED, NULL);
+    send_notification_fileref(related, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED, NULL);
+    send_notification_fileref(oldparent, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED, NULL);
 
-        fcb->inode_item_changed = true;
-        mark_fcb_dirty(fcb);
-    }
-
-    // update new parent's INODE_ITEM
-
-    related->fcb->inode_item.transid = fcb->Vcb->superblock.generation;
-
-    TRACE("related->fcb->inode_item.size (inode %I64x) was %I64x\n",
-          related->fcb->inode, related->fcb->inode_item.size);
-
-    related->fcb->inode_item.size += 2 * utf8->Length;
-
-    TRACE("related->fcb->inode_item.size (inode %I64x) now %I64x\n",
-          related->fcb->inode, related->fcb->inode_item.size);
-
-    related->fcb->inode_item.sequence++;
-    related->fcb->inode_item.ctime = now;
-    related->fcb->inode_item.mtime = now;
-
-    related->fcb->inode_item_changed = true;
-    mark_fcb_dirty(related->fcb);
-
-    // update old parent's INODE_ITEM
-
-    fr2->parent->fcb->inode_item.transid = fcb->Vcb->superblock.generation;
-
-    TRACE("fr2->parent->fcb->inode_item.size (inode %I64x) was %I64x\n",
-          fr2->parent->fcb->inode, fr2->parent->fcb->inode_item.size);
-
-    fr2->parent->fcb->inode_item.size -= 2 * origutf8len;
-
-    TRACE("fr2->parent->fcb->inode_item.size (inode %I64x) now %I64x\n",
-          fr2->parent->fcb->inode, fr2->parent->fcb->inode_item.size);
-
-    fr2->parent->fcb->inode_item.sequence++;
-    fr2->parent->fcb->inode_item.ctime = now;
-    fr2->parent->fcb->inode_item.mtime = now;
-
-    free_fileref(fr2);
-
-    fr2->parent->fcb->inode_item_changed = true;
-    mark_fcb_dirty(fr2->parent->fcb);
-
-    send_notification_fileref(fileref, fcb->type == BTRFS_FT_DIR ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME,
-                              FILE_ACTION_ADDED, NULL);
-    send_notification_fileref(related, FILE_NOTIFY_CHANGE_LAST_WRITE,
-                              FILE_ACTION_MODIFIED, NULL);
-    send_notification_fileref(fr2->parent, FILE_NOTIFY_CHANGE_LAST_WRITE,
-                              FILE_ACTION_MODIFIED, NULL);
-
-    return STATUS_SUCCESS;
-
-fail:
-    free_fileref(fr2);
-
-    return Status;
+    free_fileref(dummy);
 }
 
 // Whether somebody has fcb open only in case it's needed again (an oplock that caches the handle, as the SMB server
@@ -3133,8 +3010,11 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
     SECURITY_SUBJECT_CONTEXT subjcont;
     ACCESS_MASK access;
     ULONG flags;
+    bool across_subvols;
+    rename_parts parts;
 
     InitializeListHead(&rollback);
+    RtlZeroMemory(&parts, sizeof(parts));
 
     if (ex)
         flags = fri->Flags;
@@ -3365,6 +3245,16 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
         }
     }
 
+    across_subvols = fileref->parent->fcb->subvol != related->fcb->subvol &&
+                     (fileref->fcb->subvol == fileref->parent->fcb->subvol || fileref->fcb == Vcb->dummy_fcb);
+
+    // before the file that has the name goes
+    if (!across_subvols) {
+        Status = prepare_rename(fileref, related, &utf8, &fnus, &parts);
+        if (!NT_SUCCESS(Status))
+            goto end;
+    }
+
     if (oldfileref) {
         bool may_delete;
 
@@ -3394,14 +3284,20 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
         }
     }
 
-    if (fileref->parent->fcb->subvol != related->fcb->subvol && (fileref->fcb->subvol == fileref->parent->fcb->subvol || fileref->fcb == Vcb->dummy_fcb))
+    if (across_subvols) // (which makes the volume readonly if it fails)
         Status = move_across_subvols(fileref, ccb, related, &utf8, &fnus, Irp);
-    else if (related == fileref->parent) // keeping file in same directory
-        Status = rename_in_same_directory(fileref, ccb, related, &utf8, &fnus, Irp);
-    else
-        Status = move_across_directories(fileref, ccb, related, &utf8, &fnus, Irp);
+    else {
+        if (related == fileref->parent)
+            rename_in_same_directory(fileref, ccb, &parts, Irp);
+        else
+            move_across_directories(fileref, ccb, related, &parts, Irp);
+
+        Status = STATUS_SUCCESS;
+    }
 
 end:
+    free_rename_parts(Vcb, &parts);
+
     if (utf8.Buffer)
         ExFreePool(utf8.Buffer);
 
