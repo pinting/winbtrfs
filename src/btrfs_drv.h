@@ -1748,9 +1748,7 @@ changed_extent* get_changed_extent_item(chunk* c, uint64_t address, uint64_t siz
                                         bool no_csum);
 
 // in worker-thread.c
-NTSTATUS do_read_job(PIRP Irp);
-NTSTATUS do_write_job(device_extension* Vcb, PIRP Irp);
-bool add_thread_job(device_extension* Vcb, PIRP Irp);
+NTSTATUS post_request(device_extension* Vcb, PIRP Irp);
 
 // in registry.c
 void read_registry(PUNICODE_STRING regpath, bool refresh);

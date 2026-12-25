@@ -6443,12 +6443,8 @@ end:
 
     if (Status != STATUS_PENDING)
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    else {
-        IoMarkIrpPending(Irp);
-
-        if (!add_thread_job(Vcb, Irp))
-            Status = do_write_job(Vcb, Irp);
-    }
+    else
+        Status = post_request(Vcb, Irp);
 
 exit:
     if (top_level)

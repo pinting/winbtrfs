@@ -3500,7 +3500,6 @@ NTSTATUS do_read(PIRP Irp, bool wait, ULONG* bytes_read) {
                 if (!fCcCopyReadEx(FileObject, &IrpSp->Parameters.Read.ByteOffset, length, wait, data, &Irp->IoStatus, Irp->Tail.Overlay.Thread)) {
                     TRACE("CcCopyReadEx could not wait\n");
 
-                    IoMarkIrpPending(Irp);
                     return STATUS_PENDING;
                 }
                 TRACE("CcCopyReadEx finished\n");
@@ -3510,7 +3509,6 @@ NTSTATUS do_read(PIRP Irp, bool wait, ULONG* bytes_read) {
                 if (!CcCopyRead(FileObject, &IrpSp->Parameters.Read.ByteOffset, length, wait, data, &Irp->IoStatus)) {
                     TRACE("CcCopyRead could not wait\n");
 
-                    IoMarkIrpPending(Irp);
                     return STATUS_PENDING;
                 }
                 TRACE("CcCopyRead finished\n");
@@ -3531,7 +3529,6 @@ NTSTATUS do_read(PIRP Irp, bool wait, ULONG* bytes_read) {
         NTSTATUS Status;
 
         if (!wait) {
-            IoMarkIrpPending(Irp);
             return STATUS_PENDING;
         }
 
@@ -3674,7 +3671,6 @@ NTSTATUS __stdcall drv_read(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     if (!ExIsResourceAcquiredSharedLite(fcb->Header.Resource)) {
         if (!ExAcquireResourceSharedLite(fcb->Header.Resource, wait)) {
             Status = STATUS_PENDING;
-            IoMarkIrpPending(Irp);
             goto exit;
         }
 
@@ -3699,10 +3695,8 @@ end:
 
     if (Status != STATUS_PENDING)
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    else {
-        if (!add_thread_job(Vcb, Irp))
-            Status = do_read_job(Irp);
-    }
+    else
+        Status = post_request(Vcb, Irp);
 
 exit2:
     if (top_level)

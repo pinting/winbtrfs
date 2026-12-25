@@ -23,7 +23,7 @@ typedef struct {
     WORK_QUEUE_ITEM item;
 } job_info;
 
-NTSTATUS do_read_job(PIRP Irp) {
+static void do_read_job(PIRP Irp) {
     NTSTATUS Status;
     ULONG bytes_read;
     bool top_level = is_top_level(Irp);
@@ -59,13 +59,9 @@ NTSTATUS do_read_job(PIRP Irp) {
 
     if (top_level)
         IoSetTopLevelIrp(NULL);
-
-    TRACE("returning %08lx\n", Status);
-
-    return Status;
 }
 
-NTSTATUS do_write_job(device_extension* Vcb, PIRP Irp) {
+static void do_write_job(device_extension* Vcb, PIRP Irp) {
     bool top_level = is_top_level(Irp);
     NTSTATUS Status;
 
@@ -86,10 +82,6 @@ NTSTATUS do_write_job(device_extension* Vcb, PIRP Irp) {
 
     if (top_level)
         IoSetTopLevelIrp(NULL);
-
-    TRACE("returning %08lx\n", Status);
-
-    return Status;
 }
 
 _Function_class_(WORKER_THREAD_ROUTINE)
@@ -106,7 +98,7 @@ static void __stdcall do_job(void* context) {
     ExFreePool(ji);
 }
 
-bool add_thread_job(device_extension* Vcb, PIRP Irp) {
+static bool add_thread_job(device_extension* Vcb, PIRP Irp) {
     job_info* ji;
 
     ji = ExAllocatePoolWithTag(NonPagedPool, sizeof(job_info), ALLOC_TAG);
@@ -161,4 +153,20 @@ bool add_thread_job(device_extension* Vcb, PIRP Irp) {
     ExQueueWorkItem(&ji->item, DelayedWorkQueue);
 
     return true;
+}
+
+/* Has a worker thread do what would have had to wait, or does it here if that can't be, as when the caller's buffer can't be
+ * locked. The request is completed as a pending one either way: with any other status returned, Windows would finish it a
+ * second time, after it has been freed. */
+NTSTATUS post_request(device_extension* Vcb, PIRP Irp) {
+    IoMarkIrpPending(Irp);
+
+    if (!add_thread_job(Vcb, Irp)) {
+        if (IoGetCurrentIrpStackLocation(Irp)->MajorFunction == IRP_MJ_READ)
+            do_read_job(Irp);
+        else
+            do_write_job(Vcb, Irp);
+    }
+
+    return STATUS_PENDING;
 }
