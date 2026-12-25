@@ -4355,6 +4355,73 @@ end:
     return Status;
 }
 
+// The file's only extent is inline, and becomes one of `end` bytes: inline again, or if that's too much a sector of its own.
+__attribute__((nonnull(1,3,4)))
+static NTSTATUS cut_inline_extent(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
+    NTSTATUS Status;
+    uint8_t* buf;
+    uint64_t sector_end = sector_align(end, fcb->Vcb->superblock.sectorsize);
+    bool make_inline = end <= fcb->Vcb->options.max_inline;
+
+    buf = alloc_patiently(PagedPool, (ULONG)(make_inline ? (offsetof(struct btrfs_file_extent_item, disk_bytenr) + end) : sector_end));
+    if (!buf) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    Status = read_file(fcb, make_inline ? (buf + offsetof(struct btrfs_file_extent_item, disk_bytenr)) : buf, 0, end, NULL, Irp);
+    if (!NT_SUCCESS(Status)) {
+        ERR("read_file returned %08lx\n", Status);
+        goto end;
+    }
+
+    Status = excise_extents(fcb->Vcb, fcb, 0, fcb_extents_end(fcb), Irp, rollback);
+    if (!NT_SUCCESS(Status)) {
+        ERR("excise_extents returned %08lx\n", Status);
+        goto end;
+    }
+
+    if (!make_inline) {
+        RtlZeroMemory(buf + end, (ULONG)(sector_end - end));
+
+        Status = do_write_file(fcb, 0, sector_end, buf, Irp, false, 0, rollback);
+        if (!NT_SUCCESS(Status))
+            ERR("do_write_file returned %08lx\n", Status);
+    } else {
+        uint8_t compress_type = BTRFS_COMPRESS_NONE;
+        unsigned int inline_len = (unsigned int)end;
+        struct btrfs_file_extent_item* ed = (struct btrfs_file_extent_item*)buf;
+
+        if (write_fcb_compressed(fcb)) {
+            Status = compress_inline(fcb, buf + offsetof(struct btrfs_file_extent_item, disk_bytenr), end, &compress_type, &inline_len);
+            if (!NT_SUCCESS(Status)) {
+                ERR("compress_inline returned %08lx\n", Status);
+                goto end;
+            }
+        }
+
+        ed->generation = fcb->Vcb->superblock.generation;
+        ed->ram_bytes = end;
+        ed->compression = compress_type;
+        ed->encryption = 0;
+        ed->other_encoding = 0;
+        ed->type = BTRFS_FILE_EXTENT_INLINE;
+
+        Status = add_extent_to_fcb(fcb, 0, ed, (uint16_t)(offsetof(struct btrfs_file_extent_item, disk_bytenr) + inline_len),
+                                   false, NULL, rollback);
+        if (!NT_SUCCESS(Status)) {
+            ERR("add_extent_to_fcb returned %08lx\n", Status);
+            goto end;
+        }
+
+        fcb->inode_item.nbytes += end;
+    }
+
+end:
+    ExFreePool(buf);
+    return Status;
+}
+
 __attribute__((nonnull(1,4)))
 NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
     NTSTATUS Status;
@@ -4367,102 +4434,28 @@ NTSTATUS truncate_file(fcb* fcb, uint64_t end, PIRP Irp, LIST_ENTRY* rollback) {
     // (it's the only extent, or the others are cut off with the rest: see may_be_inline)
     if (end > 0 && fcb_is_inline(fcb) &&
         end <= sector_align(first_live_extent(fcb)->extent_data.ram_bytes, fcb->Vcb->superblock.sectorsize)) {
-        uint8_t* buf;
-        bool make_inline = end <= fcb->Vcb->options.max_inline;
-
-        buf = alloc_patiently(PagedPool, (ULONG)(make_inline ? (offsetof(struct btrfs_file_extent_item, disk_bytenr) + end) : sector_align(end, fcb->Vcb->superblock.sectorsize)));
-        if (!buf) {
-            ERR("out of memory\n");
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        Status = read_file(fcb, make_inline ? (buf + offsetof(struct btrfs_file_extent_item, disk_bytenr)) : buf, 0, end, NULL, Irp);
-        if (!NT_SUCCESS(Status)) {
-            ERR("read_file returned %08lx\n", Status);
-            ExFreePool(buf);
+        Status = cut_inline_extent(fcb, end, Irp, rollback);
+        if (!NT_SUCCESS(Status))
             return Status;
+    } else {
+        if (end & (fcb->Vcb->superblock.sectorsize - 1)) {
+            Status = zero_end_of_sector(fcb, end, Irp, rollback);
+            if (!NT_SUCCESS(Status)) {
+                ERR("zero_end_of_sector returned %08lx\n", Status);
+                return Status;
+            }
         }
 
-        Status = excise_extents(fcb->Vcb, fcb, 0, fcb_extents_end(fcb), Irp, rollback);
+        // also what's allocated beyond the file's size
+        Status = excise_extents(fcb->Vcb, fcb, sector_align(end, fcb->Vcb->superblock.sectorsize),
+                                fcb_extents_end(fcb), Irp, rollback);
         if (!NT_SUCCESS(Status)) {
             ERR("excise_extents returned %08lx\n", Status);
-            ExFreePool(buf);
-            return Status;
-        }
-
-        if (!make_inline) {
-            RtlZeroMemory(buf + end, (ULONG)(sector_align(end, fcb->Vcb->superblock.sectorsize) - end));
-
-            Status = do_write_file(fcb, 0, sector_align(end, fcb->Vcb->superblock.sectorsize), buf, Irp, false, 0, rollback);
-            if (!NT_SUCCESS(Status)) {
-                ERR("do_write_file returned %08lx\n", Status);
-                ExFreePool(buf);
-                return Status;
-            }
-        } else {
-            uint8_t compress_type;
-            unsigned int inline_len;
-            struct btrfs_file_extent_item* ed = (struct btrfs_file_extent_item*)buf;
-
-            if (write_fcb_compressed(fcb)) {
-                Status = compress_inline(fcb, buf + offsetof(struct btrfs_file_extent_item, disk_bytenr),
-                                         end, &compress_type, &inline_len);
-                if (!NT_SUCCESS(Status)) {
-                    ERR("compress_inline returned %08lx\n", Status);
-                    ExFreePool(buf);
-                    return Status;
-                }
-            } else {
-                compress_type = BTRFS_COMPRESS_NONE;
-                inline_len = end;
-            }
-
-            ed->generation = fcb->Vcb->superblock.generation;
-            ed->ram_bytes = end;
-            ed->compression = compress_type;
-            ed->encryption = 0;
-            ed->other_encoding = 0;
-            ed->type = BTRFS_FILE_EXTENT_INLINE;
-
-            Status = add_extent_to_fcb(fcb, 0, ed, (uint16_t)(offsetof(struct btrfs_file_extent_item, disk_bytenr) + inline_len),
-                                       false, NULL, rollback);
-            if (!NT_SUCCESS(Status)) {
-                ERR("add_extent_to_fcb returned %08lx\n", Status);
-                ExFreePool(buf);
-                return Status;
-            }
-
-            fcb->inode_item.nbytes += end;
-
-            fcb->inode_item.size = end;
-            fcb->inode_item_changed = true;
-            TRACE("setting size to %I64x\n", end);
-
-            fcb->Header.AllocationSize.QuadPart = sector_align(fcb->inode_item.size, fcb->Vcb->superblock.sectorsize);
-            fcb->Header.FileSize.QuadPart = fcb->inode_item.size;
-            fcb->Header.ValidDataLength.QuadPart = fcb->inode_item.size;
-        }
-
-        ExFreePool(buf);
-        return STATUS_SUCCESS;
-    }
-
-    if (end & (fcb->Vcb->superblock.sectorsize - 1)) {
-        Status = zero_end_of_sector(fcb, end, Irp, rollback);
-        if (!NT_SUCCESS(Status)) {
-            ERR("zero_end_of_sector returned %08lx\n", Status);
             return Status;
         }
     }
 
-    // also what's allocated beyond the file's size
-    Status = excise_extents(fcb->Vcb, fcb, sector_align(end, fcb->Vcb->superblock.sectorsize),
-                            fcb_extents_end(fcb), Irp, rollback);
-    if (!NT_SUCCESS(Status)) {
-        ERR("excise_extents returned %08lx\n", Status);
-        return Status;
-    }
-
+    // however it was done: the file ends here now
     fcb->inode_item.size = end;
     fcb->inode_item_changed = true;
     TRACE("setting size to %I64x\n", end);
