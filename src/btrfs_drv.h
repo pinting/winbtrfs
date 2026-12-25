@@ -1198,6 +1198,7 @@ NTSTATUS chunk_lock_range(_In_ device_extension* Vcb, _In_ chunk* c, _In_ uint64
                           _In_ uint64_t length);
 void chunk_unlock_range(_In_ device_extension* Vcb, _In_ chunk* c, _In_ uint64_t start, _In_ uint64_t length);
 void call_device(_In_ device* dev, _In_ PIRP Irp);
+device* new_device(void) __attribute__((warn_unused_result));
 void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_nums);
 void init_file_cache(_In_ PFILE_OBJECT FileObject, _In_ CC_FILE_SIZES* ccfs);
 void* alloc_patiently(_In_ POOL_TYPE type, _In_ SIZE_T size);

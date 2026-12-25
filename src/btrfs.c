@@ -2356,12 +2356,167 @@ void stop_balance_and_scrub(device_extension* Vcb) {
     KeWaitForSingleObject(&Vcb->scrub.finished, Executive, KernelMode, false, NULL);
 }
 
+/* What a volume has before anything is read from its disks. free_volume undoes it, and frees what was loaded or made
+ * since, so that a mount can give up at any point. */
+static void init_volume(_Out_ device_extension* Vcb) {
+    RtlZeroMemory(Vcb, sizeof(device_extension));
+    Vcb->type = VCB_TYPE_FS;
+
+    ExInitializeResourceLite(&Vcb->tree_lock);
+    ExInitializeResourceLite(&Vcb->load_lock);
+    ExInitializeResourceLite(&Vcb->fcb_lock);
+    ExInitializeResourceLite(&Vcb->fileref_lock);
+    ExInitializeResourceLite(&Vcb->name_lock);
+    ExInitializeResourceLite(&Vcb->chunk_lock);
+    ExInitializeResourceLite(&Vcb->dirty_fcbs_lock);
+    ExInitializeResourceLite(&Vcb->dirty_filerefs_lock);
+    ExInitializeResourceLite(&Vcb->dirty_subvols_lock);
+    ExInitializeResourceLite(&Vcb->scrub.stats_lock);
+    ExInitializeResourceLite(&Vcb->send_load_lock);
+
+    ExInitializeFastMutex(&Vcb->reserve_mutex);
+    ExInitializeFastMutex(&Vcb->trees_list_mutex);
+
+    KeInitializeEvent(&Vcb->balance.finished, NotificationEvent, true); // (none is running)
+    KeInitializeEvent(&Vcb->scrub.finished, NotificationEvent, true);
+    KeInitializeEvent(&Vcb->flush_thread_finished, NotificationEvent, false);
+    KeInitializeTimer(&Vcb->flush_thread_timer);
+
+    InitializeListHead(&Vcb->devices);
+    InitializeListHead(&Vcb->roots);
+    InitializeListHead(&Vcb->drop_roots);
+    InitializeListHead(&Vcb->sys_chunks);
+    InitializeListHead(&Vcb->chunks);
+    InitializeListHead(&Vcb->dropped_chunks);
+    InitializeListHead(&Vcb->trees);
+    InitializeListHead(&Vcb->trees_hash);
+    InitializeListHead(&Vcb->all_fcbs);
+    InitializeListHead(&Vcb->dirty_fcbs);
+    InitializeListHead(&Vcb->dirty_filerefs);
+    InitializeListHead(&Vcb->dirty_subvols);
+    InitializeListHead(&Vcb->send_ops);
+    InitializeListHead(&Vcb->DirNotifyList);
+    InitializeListHead(&Vcb->scrub.errors);
+
+    ExInitializePagedLookasideList(&Vcb->tree_data_lookaside, NULL, NULL, 0, sizeof(tree_data), ALLOC_TAG, 0);
+    ExInitializePagedLookasideList(&Vcb->traverse_ptr_lookaside, NULL, NULL, 0, sizeof(traverse_ptr), ALLOC_TAG, 0);
+    ExInitializePagedLookasideList(&Vcb->batch_item_lookaside, NULL, NULL, 0, sizeof(batch_item), ALLOC_TAG, 0);
+    ExInitializePagedLookasideList(&Vcb->fileref_lookaside, NULL, NULL, 0, sizeof(file_ref), ALLOC_TAG, 0);
+    ExInitializePagedLookasideList(&Vcb->fcb_lookaside, NULL, NULL, 0, sizeof(fcb), ALLOC_TAG, 0);
+    ExInitializePagedLookasideList(&Vcb->name_bit_lookaside, NULL, NULL, 0, sizeof(name_bit), ALLOC_TAG, 0);
+    ExInitializeNPagedLookasideList(&Vcb->range_lock_lookaside, NULL, NULL, 0, sizeof(range_lock), ALLOC_TAG, 0);
+    ExInitializeNPagedLookasideList(&Vcb->fcb_np_lookaside, NULL, NULL, 0, sizeof(fcb_nonpaged), ALLOC_TAG, 0);
+}
+
+static void free_root(_In_ _Post_ptr_invalid_ root* r) {
+    ExDeleteResourceLite(&r->nonpaged->load_tree_lock);
+    ExFreePool(r->nonpaged);
+    ExFreePool(r);
+}
+
+/* Frees all that a volume holds, mounted completely or not. Nobody uses it any more: its threads have ended, and no file
+ * is open. Not the device itself, which is the caller's. */
+static void free_volume(_In_ device_extension* Vcb) {
+    LIST_ENTRY* le;
+
+    free_loaded_trees(Vcb);
+
+    if (Vcb->volume_fcb)
+        reap_fcb(Vcb->volume_fcb);
+
+    if (Vcb->dummy_fcb)
+        reap_fcb(Vcb->dummy_fcb);
+
+    if (Vcb->root_file)
+        free_root_file(Vcb);
+
+    if (Vcb->root_fileref) {
+        // the driver keeps one reference to the root for as long as the volume is there
+        free_fileref(Vcb->root_fileref);
+        reap_filerefs(Vcb);
+    }
+
+    for (le = Vcb->chunks.Flink; le != &Vcb->chunks; le = le->Flink) {
+        chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
+
+        if (c->cache) {
+            reap_fcb(c->cache);
+            c->cache = NULL;
+        }
+    }
+
+    while (!IsListEmpty(&Vcb->all_fcbs)) {
+        reap_fcb(CONTAINING_RECORD(Vcb->all_fcbs.Flink, struct _fcb, list_entry_all));
+    }
+
+    while (!IsListEmpty(&Vcb->sys_chunks)) {
+        sys_chunk* sc = CONTAINING_RECORD(RemoveHeadList(&Vcb->sys_chunks), sys_chunk, list_entry);
+
+        ExFreePool(sc->data);
+        ExFreePool(sc);
+    }
+
+    while (!IsListEmpty(&Vcb->roots)) {
+        free_root(CONTAINING_RECORD(RemoveHeadList(&Vcb->roots), root, list_entry));
+    }
+
+    // (of subvolumes whose deletion wasn't committed any more)
+    while (!IsListEmpty(&Vcb->drop_roots)) {
+        free_root(CONTAINING_RECORD(RemoveHeadList(&Vcb->drop_roots), root, list_entry));
+    }
+
+    while (!IsListEmpty(&Vcb->chunks)) {
+        free_chunk(CONTAINING_RECORD(RemoveHeadList(&Vcb->chunks), chunk, list_entry));
+    }
+
+    while (!IsListEmpty(&Vcb->devices)) {
+        device* dev = CONTAINING_RECORD(RemoveHeadList(&Vcb->devices), device, list_entry);
+
+        while (!IsListEmpty(&dev->space)) {
+            ExFreePool(CONTAINING_RECORD(RemoveHeadList(&dev->space), space, list_entry));
+        }
+
+        while (!IsListEmpty(&dev->trim_list)) {
+            ExFreePool(CONTAINING_RECORD(RemoveHeadList(&dev->trim_list), space, list_entry));
+        }
+
+        ExFreePool(dev);
+    }
+
+    while (!IsListEmpty(&Vcb->scrub.errors)) {
+        ExFreePool(CONTAINING_RECORD(RemoveHeadList(&Vcb->scrub.errors), scrub_error, list_entry));
+    }
+
+    if (Vcb->NotifySync)
+        FsRtlNotifyUninitializeSync(&Vcb->NotifySync);
+
+    ExDeleteResourceLite(&Vcb->tree_lock);
+    ExDeleteResourceLite(&Vcb->load_lock);
+    ExDeleteResourceLite(&Vcb->fcb_lock);
+    ExDeleteResourceLite(&Vcb->fileref_lock);
+    ExDeleteResourceLite(&Vcb->name_lock);
+    ExDeleteResourceLite(&Vcb->chunk_lock);
+    ExDeleteResourceLite(&Vcb->dirty_fcbs_lock);
+    ExDeleteResourceLite(&Vcb->dirty_filerefs_lock);
+    ExDeleteResourceLite(&Vcb->dirty_subvols_lock);
+    ExDeleteResourceLite(&Vcb->scrub.stats_lock);
+    ExDeleteResourceLite(&Vcb->send_load_lock);
+
+    ExDeletePagedLookasideList(&Vcb->tree_data_lookaside);
+    ExDeletePagedLookasideList(&Vcb->traverse_ptr_lookaside);
+    ExDeletePagedLookasideList(&Vcb->batch_item_lookaside);
+    ExDeletePagedLookasideList(&Vcb->fileref_lookaside);
+    ExDeletePagedLookasideList(&Vcb->fcb_lookaside);
+    ExDeletePagedLookasideList(&Vcb->name_bit_lookaside);
+    ExDeleteNPagedLookasideList(&Vcb->range_lock_lookaside);
+    ExDeleteNPagedLookasideList(&Vcb->fcb_np_lookaside);
+}
+
 void uninit(_In_ device_extension* Vcb) {
     uint64_t i;
     PDEVICE_OBJECT mounted_on;
     KIRQL irql;
     NTSTATUS Status;
-    LIST_ENTRY* le;
     LARGE_INTEGER time;
 
     if (!Vcb->removing) {
@@ -2411,97 +2566,7 @@ void uninit(_In_ device_extension* Vcb) {
     KeWaitForSingleObject(&Vcb->flush_thread_finished, Executive, KernelMode, false, NULL);
     KeCancelTimer(&Vcb->flush_thread_timer); // the thread may have been gone when commit_soon set it
 
-    reap_fcb(Vcb->volume_fcb);
-    reap_fcb(Vcb->dummy_fcb);
-
-    if (Vcb->root_file)
-        free_root_file(Vcb);
-
-    le = Vcb->chunks.Flink;
-    while (le != &Vcb->chunks) {
-        chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
-
-        if (c->cache) {
-            reap_fcb(c->cache);
-            c->cache = NULL;
-        }
-
-        le = le->Flink;
-    }
-
-    while (!IsListEmpty(&Vcb->all_fcbs)) {
-        fcb* fcb = CONTAINING_RECORD(Vcb->all_fcbs.Flink, struct _fcb, list_entry_all);
-
-        reap_fcb(fcb);
-    }
-
-    while (!IsListEmpty(&Vcb->sys_chunks)) {
-        sys_chunk* sc = CONTAINING_RECORD(RemoveHeadList(&Vcb->sys_chunks), sys_chunk, list_entry);
-
-        if (sc->data)
-            ExFreePool(sc->data);
-
-        ExFreePool(sc);
-    }
-
-    while (!IsListEmpty(&Vcb->roots)) {
-        root* r = CONTAINING_RECORD(RemoveHeadList(&Vcb->roots), root, list_entry);
-
-        ExDeleteResourceLite(&r->nonpaged->load_tree_lock);
-        ExFreePool(r->nonpaged);
-        ExFreePool(r);
-    }
-
-    while (!IsListEmpty(&Vcb->chunks)) {
-        chunk* c = CONTAINING_RECORD(RemoveHeadList(&Vcb->chunks), chunk, list_entry);
-
-        if (c->cache)
-            reap_fcb(c->cache);
-
-        free_chunk(c);
-    }
-
-    while (!IsListEmpty(&Vcb->devices)) {
-        device* dev = CONTAINING_RECORD(RemoveHeadList(&Vcb->devices), device, list_entry);
-
-        while (!IsListEmpty(&dev->space)) {
-            LIST_ENTRY* le2 = RemoveHeadList(&dev->space);
-            space* s = CONTAINING_RECORD(le2, space, list_entry);
-
-            ExFreePool(s);
-        }
-
-        ExFreePool(dev);
-    }
-
-    ExAcquireResourceExclusiveLite(&Vcb->scrub.stats_lock, true);
-    while (!IsListEmpty(&Vcb->scrub.errors)) {
-        scrub_error* err = CONTAINING_RECORD(RemoveHeadList(&Vcb->scrub.errors), scrub_error, list_entry);
-
-        ExFreePool(err);
-    }
-    ExReleaseResourceLite(&Vcb->scrub.stats_lock);
-
-    ExDeleteResourceLite(&Vcb->fcb_lock);
-    ExDeleteResourceLite(&Vcb->fileref_lock);
-    ExDeleteResourceLite(&Vcb->name_lock);
-    ExDeleteResourceLite(&Vcb->load_lock);
-    ExDeleteResourceLite(&Vcb->tree_lock);
-    ExDeleteResourceLite(&Vcb->chunk_lock);
-    ExDeleteResourceLite(&Vcb->dirty_fcbs_lock);
-    ExDeleteResourceLite(&Vcb->dirty_filerefs_lock);
-    ExDeleteResourceLite(&Vcb->dirty_subvols_lock);
-    ExDeleteResourceLite(&Vcb->scrub.stats_lock);
-    ExDeleteResourceLite(&Vcb->send_load_lock);
-
-    ExDeletePagedLookasideList(&Vcb->tree_data_lookaside);
-    ExDeletePagedLookasideList(&Vcb->traverse_ptr_lookaside);
-    ExDeletePagedLookasideList(&Vcb->batch_item_lookaside);
-    ExDeletePagedLookasideList(&Vcb->fileref_lookaside);
-    ExDeletePagedLookasideList(&Vcb->fcb_lookaside);
-    ExDeletePagedLookasideList(&Vcb->name_bit_lookaside);
-    ExDeleteNPagedLookasideList(&Vcb->range_lock_lookaside);
-    ExDeleteNPagedLookasideList(&Vcb->fcb_np_lookaside);
+    free_volume(Vcb);
 
     ZwClose(Vcb->flush_thread_handle);
 
@@ -3796,14 +3861,25 @@ static NTSTATUS look_for_roots(_Requires_exclusive_lock_held_(_Curr_->tree_lock)
     return STATUS_SUCCESS;
 }
 
+// A device of a volume, with nothing known about it yet.
+device* new_device(void) {
+    device* dev = ExAllocatePoolWithTag(NonPagedPool, sizeof(device), ALLOC_TAG);
+
+    if (dev) {
+        RtlZeroMemory(dev, sizeof(device));
+        InitializeListHead(&dev->space);
+        InitializeListHead(&dev->trim_list);
+    }
+
+    return dev;
+}
+
 static NTSTATUS find_disk_holes(_In_ _Requires_lock_held_(_Curr_->tree_lock) device_extension* Vcb, _In_ device* dev, _In_opt_ PIRP Irp) {
     struct btrfs_key searchkey;
     traverse_ptr tp;
     bool end;
     uint64_t lastaddr;
     NTSTATUS Status;
-
-    InitializeListHead(&dev->space);
 
     searchkey.objectid = 0;
     searchkey.type = BTRFS_PERSISTENT_ITEM_KEY;
@@ -3928,14 +4004,13 @@ device* find_device_from_uuid(_In_ device_extension* Vcb, _In_ uint8_t* uuid) {
             if (RtlCompareMemory(uuid, &vc->uuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE) {
                 device* dev;
 
-                dev = ExAllocatePoolWithTag(NonPagedPool, sizeof(device), ALLOC_TAG);
+                dev = new_device();
                 if (!dev) {
                     ExReleaseResourceLite(&pdode->child_lock);
                     ERR("out of memory\n");
                     return NULL;
                 }
 
-                RtlZeroMemory(dev, sizeof(device));
                 dev->devobj = vc->devobj;
                 dev->fileobj = vc->fileobj;
                 memcpy(dev->devitem.uuid, uuid, BTRFS_UUID_SIZE);
@@ -3948,8 +4023,6 @@ device* find_device_from_uuid(_In_ device_extension* Vcb, _In_ uint8_t* uuid) {
                 dev->disk_num = vc->disk_num;
                 dev->part_num = vc->part_num;
                 dev->num_trim_entries = 0;
-                InitializeListHead(&dev->trim_list);
-
                 add_device_to_list(Vcb, dev);
                 Vcb->devices_loaded++;
 
@@ -4059,8 +4132,6 @@ void init_device(_In_ device_extension* Vcb, _Inout_ device* dev, _In_ bool get_
     dev->reloc = false;
     dev->num_trim_entries = 0;
     dev->stats_changed = false;
-    InitializeListHead(&dev->trim_list);
-
     if (!dev->readonly) {
         Status = dev_ioctl(dev->devobj, IOCTL_DISK_IS_WRITABLE, NULL, 0,
                         NULL, 0, true, NULL);
@@ -4156,14 +4227,12 @@ static NTSTATUS load_chunk_root(_In_ _Requires_lock_held_(_Curr_->tree_lock) dev
                             if (RtlCompareMemory(&di->uuid, &vc->uuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE) {
                                 device* dev;
 
-                                dev = ExAllocatePoolWithTag(NonPagedPool, sizeof(device), ALLOC_TAG);
+                                dev = new_device();
                                 if (!dev) {
                                     ExReleaseResourceLite(&pdode->child_lock);
                                     ERR("out of memory\n");
                                     return STATUS_INSUFFICIENT_RESOURCES;
                                 }
-
-                                RtlZeroMemory(dev, sizeof(device));
 
                                 dev->devobj = vc->devobj;
                                 dev->fileobj = vc->fileobj;
@@ -4198,19 +4267,15 @@ static NTSTATUS load_chunk_root(_In_ _Requires_lock_held_(_Curr_->tree_lock) dev
                             } else {
                                 device* dev;
 
-                                dev = ExAllocatePoolWithTag(NonPagedPool, sizeof(device), ALLOC_TAG);
+                                dev = new_device();
                                 if (!dev) {
                                     ExReleaseResourceLite(&pdode->child_lock);
                                     ERR("out of memory\n");
                                     return STATUS_INSUFFICIENT_RESOURCES;
                                 }
 
-                                RtlZeroMemory(dev, sizeof(device));
-
                                 // Missing device, so we keep dev->devobj as NULL
                                 RtlCopyMemory(&dev->devitem, di, min(tp.item->size, sizeof(struct btrfs_dev_item)));
-                                InitializeListHead(&dev->trim_list);
-
                                 add_device_to_list(Vcb, dev);
                                 Vcb->devices_loaded++;
                             }
@@ -4291,6 +4356,7 @@ static NTSTATUS load_chunk_root(_In_ _Requires_lock_held_(_Curr_->tree_lock) dev
 
                         if (!c->devices[i]) {
                             ERR("missing device\n");
+                            ExFreePool(c->devices);
                             ExFreePool(c->chunk_item);
                             ExFreePool(c);
                             return STATUS_INTERNAL_ERROR;
@@ -5026,7 +5092,6 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     traverse_ptr tp;
     fcb* root_fcb = NULL;
     ccb* root_ccb = NULL;
-    bool init_lookaside = false;
     bool flush_thread_started = false;
     device* dev;
     volume_device_extension* vde = NULL;
@@ -5188,26 +5253,9 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     NewDeviceObject->SectorSize = min(DeviceToMount->SectorSize, 512);
 
     Vcb = (PVOID)NewDeviceObject->DeviceExtension;
-    RtlZeroMemory(Vcb, sizeof(device_extension));
-    Vcb->type = VCB_TYPE_FS;
+    init_volume(Vcb);
     Vcb->vde = vde;
 
-    ExInitializeResourceLite(&Vcb->tree_lock);
-    Vcb->need_write = false;
-
-    ExInitializeResourceLite(&Vcb->fcb_lock);
-    ExInitializeResourceLite(&Vcb->fileref_lock);
-    ExInitializeResourceLite(&Vcb->name_lock);
-    ExInitializeResourceLite(&Vcb->chunk_lock);
-    ExInitializeFastMutex(&Vcb->reserve_mutex);
-    ExInitializeResourceLite(&Vcb->dirty_fcbs_lock);
-    ExInitializeResourceLite(&Vcb->dirty_filerefs_lock);
-    ExInitializeResourceLite(&Vcb->dirty_subvols_lock);
-    ExInitializeResourceLite(&Vcb->scrub.stats_lock);
-    KeInitializeEvent(&Vcb->balance.finished, NotificationEvent, true); // (none is running)
-    KeInitializeEvent(&Vcb->scrub.finished, NotificationEvent, true);
-
-    ExInitializeResourceLite(&Vcb->load_lock);
     ExAcquireResourceExclusiveLite(&Vcb->load_lock, true);
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
@@ -5318,8 +5366,7 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
             break;
     }
 
-    InitializeListHead(&Vcb->devices);
-    dev = ExAllocatePoolWithTag(NonPagedPool, sizeof(device), ALLOC_TAG);
+    dev = new_device();
     if (!dev) {
         ERR("out of memory\n");
         Status = STATUS_INSUFFICIENT_RESOURCES;
@@ -5355,9 +5402,6 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     NewDeviceObject->StackSize = DeviceToMount->StackSize + 1;
     NewDeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
 
-    InitializeListHead(&Vcb->roots);
-    InitializeListHead(&Vcb->drop_roots);
-
     Vcb->log_to_phys_loaded = false;
 
     add_root(Vcb, BTRFS_CHUNK_TREE_OBJECTID, Vcb->superblock.chunk_root, Vcb->superblock.chunk_root_generation, NULL);
@@ -5368,39 +5412,19 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
         goto exit;
     }
 
-    InitializeListHead(&Vcb->sys_chunks);
     Status = load_sys_chunks(Vcb);
     if (!NT_SUCCESS(Status)) {
         ERR("load_sys_chunks returned %08lx\n", Status);
         goto exit;
     }
 
-    InitializeListHead(&Vcb->chunks);
-    InitializeListHead(&Vcb->dropped_chunks);
-    InitializeListHead(&Vcb->trees);
-    InitializeListHead(&Vcb->trees_hash);
-    InitializeListHead(&Vcb->all_fcbs);
-    InitializeListHead(&Vcb->dirty_fcbs);
-    InitializeListHead(&Vcb->dirty_filerefs);
-    InitializeListHead(&Vcb->dirty_subvols);
-    InitializeListHead(&Vcb->send_ops);
-
-    ExInitializeFastMutex(&Vcb->trees_list_mutex);
-
-    InitializeListHead(&Vcb->DirNotifyList);
-    InitializeListHead(&Vcb->scrub.errors);
-
-    FsRtlNotifyInitializeSync(&Vcb->NotifySync);
-
-    ExInitializePagedLookasideList(&Vcb->tree_data_lookaside, NULL, NULL, 0, sizeof(tree_data), ALLOC_TAG, 0);
-    ExInitializePagedLookasideList(&Vcb->traverse_ptr_lookaside, NULL, NULL, 0, sizeof(traverse_ptr), ALLOC_TAG, 0);
-    ExInitializePagedLookasideList(&Vcb->batch_item_lookaside, NULL, NULL, 0, sizeof(batch_item), ALLOC_TAG, 0);
-    ExInitializePagedLookasideList(&Vcb->fileref_lookaside, NULL, NULL, 0, sizeof(file_ref), ALLOC_TAG, 0);
-    ExInitializePagedLookasideList(&Vcb->fcb_lookaside, NULL, NULL, 0, sizeof(fcb), ALLOC_TAG, 0);
-    ExInitializePagedLookasideList(&Vcb->name_bit_lookaside, NULL, NULL, 0, sizeof(name_bit), ALLOC_TAG, 0);
-    ExInitializeNPagedLookasideList(&Vcb->range_lock_lookaside, NULL, NULL, 0, sizeof(range_lock), ALLOC_TAG, 0);
-    ExInitializeNPagedLookasideList(&Vcb->fcb_np_lookaside, NULL, NULL, 0, sizeof(fcb_nonpaged), ALLOC_TAG, 0);
-    init_lookaside = true;
+    // (it raises an exception for want of memory)
+    try {
+        FsRtlNotifyInitializeSync(&Vcb->NotifySync);
+    } except (EXCEPTION_EXECUTE_HANDLER) {
+        Status = GetExceptionCode();
+        goto exit;
+    }
 
     Vcb->Vpb = IrpSp->Parameters.MountVolume.Vpb;
 
@@ -5679,9 +5703,6 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
 
     IoReleaseVpbSpinLock(irql);
 
-    KeInitializeEvent(&Vcb->flush_thread_finished, NotificationEvent, false);
-    KeInitializeTimer(&Vcb->flush_thread_timer);
-
     note_commit(Vcb); // what data can use now, as after a commit
 
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -5716,8 +5737,6 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
     Vcb->devobj = NewDeviceObject;
     Vcb->mounted_on = DeviceToMount;
 
-    ExInitializeResourceLite(&Vcb->send_load_lock);
-
 exit:
     if (Vcb) {
         ExReleaseResourceLite(&Vcb->tree_lock);
@@ -5744,48 +5763,15 @@ exit:
         }
 
         if (Vcb) {
-            if (init_lookaside) {
-                ExDeletePagedLookasideList(&Vcb->tree_data_lookaside);
-                ExDeletePagedLookasideList(&Vcb->traverse_ptr_lookaside);
-                ExDeletePagedLookasideList(&Vcb->batch_item_lookaside);
-                ExDeletePagedLookasideList(&Vcb->fileref_lookaside);
-                ExDeletePagedLookasideList(&Vcb->fcb_lookaside);
-                ExDeletePagedLookasideList(&Vcb->name_bit_lookaside);
-                ExDeleteNPagedLookasideList(&Vcb->range_lock_lookaside);
-                ExDeleteNPagedLookasideList(&Vcb->fcb_np_lookaside);
-            }
-
-            if (Vcb->root_file)
-                free_root_file(Vcb);
-            else if (Vcb->root_fileref)
-                free_fileref(Vcb->root_fileref);
-            else if (root_fcb)
-                free_fcb(root_fcb);
-
-            if (root_fcb && root_fcb->refcount == 0)
+            // (until it's the root's, or in the list of them all)
+            if (root_fcb && !Vcb->root_fileref)
                 reap_fcb(root_fcb);
 
-            if (Vcb->volume_fcb)
-                reap_fcb(Vcb->volume_fcb);
+            // (nor is root_ccb root_file's until that's there)
+            if (root_ccb && !Vcb->root_file)
+                ExFreePool(root_ccb);
 
-            ExDeleteResourceLite(&Vcb->tree_lock);
-            ExDeleteResourceLite(&Vcb->load_lock);
-            ExDeleteResourceLite(&Vcb->fcb_lock);
-            ExDeleteResourceLite(&Vcb->fileref_lock);
-            ExDeleteResourceLite(&Vcb->name_lock);
-            ExDeleteResourceLite(&Vcb->chunk_lock);
-            ExDeleteResourceLite(&Vcb->dirty_fcbs_lock);
-            ExDeleteResourceLite(&Vcb->dirty_filerefs_lock);
-            ExDeleteResourceLite(&Vcb->dirty_subvols_lock);
-            ExDeleteResourceLite(&Vcb->scrub.stats_lock);
-
-            if (Vcb->devices.Flink) {
-                while (!IsListEmpty(&Vcb->devices)) {
-                    device* dev2 = CONTAINING_RECORD(RemoveHeadList(&Vcb->devices), device, list_entry);
-
-                    ExFreePool(dev2);
-                }
-            }
+            free_volume(Vcb);
         }
 
         if (NewDeviceObject) {

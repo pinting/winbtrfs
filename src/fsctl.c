@@ -3333,21 +3333,17 @@ static NTSTATUS add_device(device_extension* Vcb, PIRP Irp, KPROCESSOR_MODE proc
         goto end;
     }
 
-    dev = ExAllocatePoolWithTag(NonPagedPool, sizeof(device), ALLOC_TAG);
+    dev = new_device();
     if (!dev) {
         ERR("out of memory\n");
         Status = STATUS_INSUFFICIENT_RESOURCES;
         goto end;
     }
 
-    RtlZeroMemory(dev, sizeof(device));
-
     dev->devobj = DeviceObject;
     dev->fileobj = fileobj;
     dev->seeding = false;
     init_device(Vcb, dev, true);
-
-    InitializeListHead(&dev->space);
 
     if (size > 0x100000) { // add disk hole - the first MB is marked as used
         Status = add_space_entry(&dev->space, NULL, 0x100000, size - 0x100000);
