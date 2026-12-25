@@ -122,6 +122,7 @@ image after the test.
 | `5710646c` | Space stayed allocated after the file it belonged to had gone (`btrfs check`: "extent item 1, found 0"). | What a request under way added after the deletion was never freed. The commit does it now. | F45 |
 | `08506198` | A request to create a file's stream could fail and leave an empty file, or one with the stream's allocation size. | The file made for a stream was treated as if it were what had been asked for. | F45 |
 | `875796f0` | A program that reserved more space for a stream than it then wrote got a stream with zeros at its end. | Setting a stream's allocation size, or giving one when it's overwritten, set the stream's size. | Code review, F37 |
+| `90039321` | A symlink that was opened by file ID turned into a character device, a socket or block device into a folder. Renaming it then wrote the wrong type to the disk. | The type in the mode is a number, but it was compared bit by bit, and the types' bits overlap. A wrong type in a folder's entry was believed as well. Now the inode decides. | Code review, B26, B30 |
 
 ## Crashes and hangs
 
