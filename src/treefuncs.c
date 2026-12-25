@@ -17,28 +17,18 @@
 
 #include "btrfs_drv.h"
 #include "crc32c.h"
+#include "checkitem.h"
 
 // The checksum says that the node is as it was written, not that it makes sense: the lists made from it point into it.
 __attribute__((nonnull(1,3)))
 static NTSTATUS check_node(device_extension* Vcb, uint64_t addr, uint8_t* buf) {
-    struct btrfs_header* th = (struct btrfs_header*)buf;
-    uint32_t space = Vcb->superblock.nodesize - sizeof(struct btrfs_header);
-    uint32_t itemsize = th->level == 0 ? sizeof(struct btrfs_item) : sizeof(struct btrfs_key_ptr);
+    const check_params p = { Vcb->superblock.nodesize, Vcb->superblock.sectorsize, Vcb->csum_size };
+    uint32_t item;
+    const char* wrong = check_tree_block(&p, buf, &item);
 
-    if ((uint64_t)th->nritems * itemsize > space || (th->level > 0 && th->nritems == 0)) {
-        ERR("tree at %I64x, level %x, has %x items\n", addr, th->level, th->nritems);
+    if (wrong) {
+        ERR("tree at %I64x, level %x, item %x: invalid %s\n", addr, ((struct btrfs_header*)buf)->level, item, wrong);
         return STATUS_FILE_CORRUPT_ERROR;
-    }
-
-    if (th->level == 0) {
-        struct btrfs_item* ln = (struct btrfs_item*)(buf + sizeof(struct btrfs_header));
-
-        for (uint32_t i = 0; i < th->nritems; i++) {
-            if (ln[i].size > space - sizeof(struct btrfs_item) || (uint64_t)ln[i].offset + ln[i].size > space) {
-                ERR("item %x in tree %I64x is outside of it (offset %x, size %x)\n", i, addr, ln[i].offset, ln[i].size);
-                return STATUS_FILE_CORRUPT_ERROR;
-            }
-        }
     }
 
     return STATUS_SUCCESS;

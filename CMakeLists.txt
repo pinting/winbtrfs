@@ -85,6 +85,7 @@ set(SRC_FILES src/balance.c
     src/btrfs.c
     src/cache.c
     src/calcthread.c
+    src/checkitem.c
     src/compress.c
     src/crc32c.c
     src/create.c

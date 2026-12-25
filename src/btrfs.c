@@ -20,6 +20,7 @@
 #endif
 
 #include "btrfs_drv.h"
+#include "checkitem.h"
 #include "zstd/lib/common/xxhash.h"
 #include "crc32c.h"
 #ifndef _MSC_VER
@@ -3564,14 +3565,10 @@ static NTSTATUS read_superblock(_In_ device_extension* Vcb, _In_ PDEVICE_OBJECT 
         } else {
             TRACE("got superblock %lu!\n", i);
 
-            if (sb->sectorsize == 0)
-                WARN("superblock sector size was 0\n");
-            else if (sb->sectorsize & (sb->sectorsize - 1))
-                WARN("superblock sector size was not power of 2\n");
-            else if (sb->nodesize < sizeof(struct btrfs_header) + sizeof(struct btrfs_key_ptr) || sb->nodesize > 0x10000)
-                WARN("invalid node size %x\n", sb->nodesize);
-            else if ((sb->nodesize % sb->sectorsize) != 0)
-                WARN("node size %x was not a multiple of sectorsize %x\n", sb->nodesize, sb->sectorsize);
+            const char* wrong = check_superblock_values(sb);
+
+            if (wrong)
+                WARN("superblock %lu: invalid %s\n", i, wrong);
             else if (check_superblock_checksum(sb) && (valid_superblocks == 0 || sb->generation > Vcb->superblock.generation)) {
                 RtlCopyMemory(&Vcb->superblock, sb, sizeof(struct btrfs_super_block));
                 valid_superblocks++;
@@ -4329,15 +4326,6 @@ static NTSTATUS load_chunk_root(_In_ _Requires_lock_held_(_Curr_->tree_lock) dev
                 if (c->chunk_item->type & BTRFS_BLOCK_GROUP_SYSTEM && c->chunk_item->type > Vcb->system_flags)
                     Vcb->system_flags = c->chunk_item->type;
 
-                if (c->chunk_item->type & BTRFS_BLOCK_GROUP_RAID10) {
-                    if (c->chunk_item->sub_stripes == 0 || c->chunk_item->sub_stripes > c->chunk_item->num_stripes) {
-                        ERR("chunk %I64x: invalid stripes (num_stripes %u, sub_stripes %u)\n", c->offset, c->chunk_item->num_stripes, c->chunk_item->sub_stripes);
-                        ExFreePool(c->chunk_item);
-                        ExFreePool(c);
-                        return STATUS_INTERNAL_ERROR;
-                    }
-                }
-
                 if (c->chunk_item->num_stripes > 0) {
                     uint16_t i;
 
@@ -4600,56 +4588,52 @@ NTSTATUS find_chunk_usage(_In_ _Requires_lock_held_(_Curr_->tree_lock) device_ex
 
 static NTSTATUS load_sys_chunks(_In_ device_extension* Vcb) {
     struct btrfs_key key;
-    ULONG n = Vcb->superblock.sys_chunk_array_size;
+    ULONG n = Vcb->superblock.sys_chunk_array_size; // (check_superblock_values has looked at it)
 
-    while (n > 0) {
-        if (n > sizeof(struct btrfs_key)) {
-            RtlCopyMemory(&key, &Vcb->superblock.sys_chunk_array[Vcb->superblock.sys_chunk_array_size - n], sizeof(struct btrfs_key));
-            n -= sizeof(struct btrfs_key);
-        } else
-            return STATUS_SUCCESS;
+    while (n > sizeof(struct btrfs_key)) {
+        struct btrfs_chunk* ci;
+        const char* wrong;
+        sys_chunk* sc;
+
+        RtlCopyMemory(&key, &Vcb->superblock.sys_chunk_array[Vcb->superblock.sys_chunk_array_size - n], sizeof(struct btrfs_key));
+        n -= sizeof(struct btrfs_key);
 
         TRACE("bootstrap: %I64x,%x,%I64x\n", key.objectid, key.type, key.offset);
 
-        if (key.type == BTRFS_CHUNK_ITEM_KEY) {
-            struct btrfs_chunk* ci;
-            USHORT cisize;
-            sys_chunk* sc;
-
-            if (n < offsetof(struct btrfs_chunk, stripe))
-                return STATUS_SUCCESS;
-
-            ci = (struct btrfs_chunk*)&Vcb->superblock.sys_chunk_array[Vcb->superblock.sys_chunk_array_size - n];
-            cisize = offsetof(struct btrfs_chunk, stripe) + (ci->num_stripes * sizeof(struct btrfs_stripe));
-
-            if (n < cisize)
-                return STATUS_SUCCESS;
-
-            sc = ExAllocatePoolWithTag(PagedPool, sizeof(sys_chunk), ALLOC_TAG);
-
-            if (!sc) {
-                ERR("out of memory\n");
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-
-            sc->key = key;
-            sc->size = cisize;
-            sc->data = ExAllocatePoolWithTag(PagedPool, sc->size, ALLOC_TAG);
-
-            if (!sc->data) {
-                ERR("out of memory\n");
-                ExFreePool(sc);
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-
-            RtlCopyMemory(sc->data, ci, sc->size);
-            InsertTailList(&Vcb->sys_chunks, &sc->list_entry);
-
-            n -= cisize;
-        } else {
+        if (key.type != BTRFS_CHUNK_ITEM_KEY) {
             ERR("unexpected item %I64x,%x,%I64x in bootstrap\n", key.objectid, key.type, key.offset);
             return STATUS_INTERNAL_ERROR;
         }
+
+        ci = (struct btrfs_chunk*)&Vcb->superblock.sys_chunk_array[Vcb->superblock.sys_chunk_array_size - n];
+
+        wrong = check_chunk(ci, n, key.offset, Vcb->superblock.sectorsize);
+        if (wrong) {
+            ERR("chunk %I64x in bootstrap: invalid %s\n", key.offset, wrong);
+            return STATUS_FILE_CORRUPT_ERROR;
+        }
+
+        sc = ExAllocatePoolWithTag(PagedPool, sizeof(sys_chunk), ALLOC_TAG);
+
+        if (!sc) {
+            ERR("out of memory\n");
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        sc->key = key;
+        sc->size = (USHORT)(offsetof(struct btrfs_chunk, stripe) + (ci->num_stripes * sizeof(struct btrfs_stripe)));
+        sc->data = ExAllocatePoolWithTag(PagedPool, sc->size, ALLOC_TAG);
+
+        if (!sc->data) {
+            ERR("out of memory\n");
+            ExFreePool(sc);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        RtlCopyMemory(sc->data, ci, sc->size);
+        InsertTailList(&Vcb->sys_chunks, &sc->list_entry);
+
+        n -= sc->size;
     }
 
     return STATUS_SUCCESS;
@@ -5363,7 +5347,8 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
 
         default:
             ERR("unrecognized csum type %x\n", Vcb->superblock.csum_type);
-            break;
+            Status = STATUS_UNRECOGNIZED_VOLUME;
+            goto exit;
     }
 
     dev = new_device();
