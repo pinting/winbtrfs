@@ -3289,8 +3289,10 @@ static NTSTATUS set_rename_information(device_extension* Vcb, PIRP Irp, PFILE_OB
     else {
         if (related == fileref->parent)
             rename_in_same_directory(fileref, ccb, &parts, Irp);
-        else
+        else {
             move_across_directories(fileref, ccb, related, &parts, Irp);
+            related = NULL; // (its reference is the fileref's now)
+        }
 
         Status = STATUS_SUCCESS;
     }
@@ -3304,7 +3306,7 @@ end:
     if (oldfileref)
         free_fileref(oldfileref);
 
-    if (!NT_SUCCESS(Status) && related)
+    if (related)
         free_fileref(related);
 
     if (NT_SUCCESS(Status))
