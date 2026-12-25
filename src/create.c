@@ -1476,6 +1476,34 @@ static NTSTATUS open_fcb_stream(_Requires_lock_held_(_Curr_->tree_lock) _Require
     return STATUS_SUCCESS;
 }
 
+/* The stream's fileref, for whoever opens it by the file's name sf. It is the only one that the stream has, and hangs on the
+ * name by which it was opened first. sf takes it over if nobody has the stream open, or if that name has been deleted: else
+ * the stream would seem to be deleted by the file's other names, too. All names have the same fcb, and so the same
+ * dir_children_lock, which has to be held exclusively, or shared with fileref_lock held exclusively. A name that has let go
+ * of its stream is freed with tree_lock held exclusively only: others may look at it still. */
+static file_ref* reference_stream_fileref(_In_ device_extension* Vcb, _In_ dir_child* dc, _In_ file_ref* sf) {
+    file_ref* fr = dc->fileref;
+    file_ref* old = fr->parent;
+
+    increase_fileref_refcount(fr);
+
+    if (!old || old == sf || old->fcb != sf->fcb || (fr->open_count > 0 && !old->deleted && !old->delete_on_close))
+        return fr;
+
+    increase_fileref_refcount(sf);
+
+    ExAcquireResourceExclusiveLite(&Vcb->name_lock, true);
+    fr->parent = sf;
+    ExReleaseResourceLite(&Vcb->name_lock);
+
+    RemoveEntryList(&fr->list_entry);
+    InsertTailList(&sf->children, &fr->list_entry);
+
+    free_fileref(old);
+
+    return fr;
+}
+
 NTSTATUS open_fileref_child(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lock_held_(_Curr_->fcb_lock) _In_ device_extension* Vcb,
                             _In_ file_ref* sf, _In_ PUNICODE_STRING name, _In_ bool case_sensitive, _In_ bool lastpart, _In_ bool streampart,
                             _In_ POOL_TYPE pooltype, _Out_ file_ref** psf2, _In_opt_ PIRP Irp) {
@@ -1534,23 +1562,23 @@ NTSTATUS open_fileref_child(_Requires_lock_held_(_Curr_->tree_lock) _Requires_ex
             return STATUS_OBJECT_NAME_NOT_FOUND;
         }
 
-        if (dc->fileref) {
-            if (locked)
-                ExReleaseResourceLite(&sf->fcb->nonpaged->dir_children_lock);
-
-            if (!case_sensitive)
-                ExFreePool(name_uc.Buffer);
-
-            increase_fileref_refcount(dc->fileref);
-            *psf2 = dc->fileref;
-            return STATUS_SUCCESS;
-        }
-
         if (locked)
             ExReleaseResourceLite(&sf->fcb->nonpaged->dir_children_lock);
 
         if (!case_sensitive)
             ExFreePool(name_uc.Buffer);
+
+        if (dc->fileref) { // (it stays as long as tree_lock is held)
+            if (locked)
+                ExAcquireResourceExclusiveLite(&sf->fcb->nonpaged->dir_children_lock, true);
+
+            *psf2 = reference_stream_fileref(Vcb, dc, sf);
+
+            if (locked)
+                ExReleaseResourceLite(&sf->fcb->nonpaged->dir_children_lock);
+
+            return STATUS_SUCCESS;
+        }
 
         Status = open_fcb_stream(Vcb, dc, sf->fcb, &fcb, Irp);
         if (!NT_SUCCESS(Status)) {
@@ -1607,8 +1635,7 @@ NTSTATUS open_fileref_child(_Requires_lock_held_(_Curr_->tree_lock) _Requires_ex
 
         if (dc->fileref) {
             duff_fr = sf2;
-            sf2 = dc->fileref;
-            increase_fileref_refcount(sf2);
+            sf2 = reference_stream_fileref(Vcb, dc, sf);
         } else {
             sf2->fcb = fcb;
             sf2->parent = (struct _file_ref*)sf;
