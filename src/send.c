@@ -17,6 +17,7 @@
 
 #include "btrfs_drv.h"
 #include "crc32c.h"
+#include "checkitem.h"
 
 typedef struct send_dir {
     LIST_ENTRY list_entry;
@@ -256,6 +257,19 @@ static orphan* find_orphan(send_context* context, uint64_t inode, uint64_t gen) 
     return NULL;
 }
 
+// end is where the extent before this one ends, in the same file
+static NTSTATUS check_extent(device_extension* Vcb, const tree_data* td, uint64_t end) {
+    const check_params params = { Vcb->superblock.nodesize, Vcb->superblock.sectorsize, Vcb->csum_size };
+    const char* wrong = check_file_extent(&params, td->key.offset, td->data, td->size, &end);
+
+    if (wrong) {
+        ERR("(%I64x,%x,%I64x): invalid %s\n", td->key.objectid, td->key.type, td->key.offset, wrong);
+        return STATUS_FILE_CORRUPT_ERROR;
+    }
+
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS send_read_symlink(send_context* context, uint64_t inode, char** link, uint16_t* linklen) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
@@ -277,11 +291,9 @@ static NTSTATUS send_read_symlink(send_context* context, uint64_t inode, char** 
         return STATUS_INTERNAL_ERROR;
     }
 
-    if (tp.item->size < offsetof(struct btrfs_file_extent_item, disk_bytenr)) {
-        ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset,
-            tp.item->size, offsetof(struct btrfs_file_extent_item, disk_bytenr));
-        return STATUS_INTERNAL_ERROR;
-    }
+    Status = check_extent(context->Vcb, tp.item, 0);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     ed = (struct btrfs_file_extent_item*)tp.item->data;
 
@@ -290,12 +302,6 @@ static NTSTATUS send_read_symlink(send_context* context, uint64_t inode, char** 
         *link = NULL;
         *linklen = 0;
         return STATUS_SUCCESS;
-    }
-
-    if (tp.item->size < offsetof(struct btrfs_file_extent_item, disk_bytenr) + ed->ram_bytes) {
-        ERR("(%I64x,%x,%I64x) was %u bytes, expected %I64u\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset,
-            tp.item->size, offsetof(struct btrfs_file_extent_item, disk_bytenr) + ed->ram_bytes);
-        return STATUS_INTERNAL_ERROR;
     }
 
     *link = (char*)&ed->disk_bytenr;
@@ -2899,8 +2905,7 @@ static NTSTATUS add_inline_ext(LIST_ENTRY* exts, traverse_ptr* tp) {
     uint32_t inlen = tp->item->size - (uint32_t)offsetof(struct btrfs_file_extent_item, disk_bytenr), outlen;
     send_ext* se;
 
-    if (ed->ram_bytes > MAX_SEND_WRITE || (ed->compression == BTRFS_COMPRESS_NONE && inlen < ed->ram_bytes) ||
-        (ed->compression == BTRFS_COMPRESS_LZO && inlen < sizeof(uint32_t))) {
+    if (ed->ram_bytes > MAX_SEND_WRITE || (ed->compression == BTRFS_COMPRESS_LZO && inlen < sizeof(uint32_t))) {
         ERR("(%I64x,%x,%I64x) has %u bytes of inline data for %I64u\n", tp->item->key.objectid, tp->item->key.type, tp->item->key.offset, inlen, ed->ram_bytes);
         return STATUS_INTERNAL_ERROR;
     }
@@ -2950,15 +2955,21 @@ static NTSTATUS add_inline_ext(LIST_ENTRY* exts, traverse_ptr* tp) {
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS add_ext(LIST_ENTRY* exts, traverse_ptr* tp) {
+static NTSTATUS add_ext(device_extension* Vcb, LIST_ENTRY* exts, traverse_ptr* tp) {
+    NTSTATUS Status;
     struct btrfs_file_extent_item* ed = (struct btrfs_file_extent_item*)tp->item->data;
     send_ext* se;
+    uint64_t end = 0;
 
-    if (tp->item->size < offsetof(struct btrfs_file_extent_item, disk_bytenr)) {
-        ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp->item->key.objectid, tp->item->key.type, tp->item->key.offset,
-            tp->item->size, offsetof(struct btrfs_file_extent_item, disk_bytenr));
-        return STATUS_INTERNAL_ERROR;
+    if (!IsListEmpty(exts)) {
+        send_ext* last = CONTAINING_RECORD(exts->Blink, send_ext, list_entry);
+
+        end = last->offset + (last->data.type == BTRFS_FILE_EXTENT_INLINE ? last->data.ram_bytes : last->data.num_bytes);
     }
+
+    Status = check_extent(Vcb, tp->item, end);
+    if (!NT_SUCCESS(Status))
+        return Status;
 
     if (ed->encryption != 0) {
         ERR("unknown encryption type %u\n", ed->encryption);
@@ -2984,12 +2995,6 @@ static NTSTATUS add_ext(LIST_ENTRY* exts, traverse_ptr* tp) {
 
     if (ed->type != BTRFS_FILE_EXTENT_REG)
         return STATUS_SUCCESS;
-
-    if (tp->item->size < sizeof(struct btrfs_file_extent_item)) {
-        ERR("(%I64x,%x,%I64x) was %u bytes, expected %Iu\n", tp->item->key.objectid, tp->item->key.type, tp->item->key.offset,
-            tp->item->size, sizeof(struct btrfs_file_extent_item));
-        return STATUS_INTERNAL_ERROR;
-    }
 
     if (ed->disk_num_bytes == 0) // hole
         return STATUS_SUCCESS;
@@ -3030,7 +3035,7 @@ static NTSTATUS send_extent_data(send_context* context, traverse_ptr* tp, traver
         return STATUS_SUCCESS;
 
     if (tp) {
-        Status = add_ext(&context->lastinode.exts, tp);
+        Status = add_ext(context->Vcb, &context->lastinode.exts, tp);
         if (!NT_SUCCESS(Status)) {
             ERR("add_ext returned %08lx\n", Status);
             return Status;
@@ -3038,7 +3043,7 @@ static NTSTATUS send_extent_data(send_context* context, traverse_ptr* tp, traver
     }
 
     if (tp2) {
-        Status = add_ext(&context->lastinode.oldexts, tp2);
+        Status = add_ext(context->Vcb, &context->lastinode.oldexts, tp2);
         if (!NT_SUCCESS(Status)) {
             ERR("add_ext returned %08lx\n", Status);
             return Status;

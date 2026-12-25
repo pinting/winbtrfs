@@ -39,5 +39,11 @@ const char* check_superblock_values(const struct btrfs_super_block* sb);
 const char* check_chunk(const struct btrfs_chunk* c, uint32_t size, uint64_t address, uint32_t sectorsize);
 const char* check_item(const check_params* p, const struct btrfs_key* key, const uint8_t* data, uint32_t size);
 
+/* A file's extent, before its data is read: the ranges in it are within the extent, and its sizes such that buffers can
+ * be made of them. data has passed check_item. The extents of a file have to be checked in their order: *end (0 at the
+ * first one) is where the one before ends. This is for whoever reads files, as only the file that's wrong should give
+ * an error: check_item's errors make the other files in the same leaf unreadable, too. */
+const char* check_file_extent(const check_params* p, uint64_t offset, const uint8_t* data, uint32_t size, uint64_t* end);
+
 // buf is a whole node or leaf (nodesize bytes). *item is the number of the item that's wrong.
 const char* check_tree_block(const check_params* p, const uint8_t* buf, uint32_t* item);

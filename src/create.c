@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include "btrfs_drv.h"
 #include "crc32c.h"
+#include "checkitem.h"
 #include <ntddstor.h>
 
 extern PDEVICE_OBJECT master_devobj;
@@ -797,7 +798,8 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
     bool atts_set = false, sd_set = false, no_data;
     LIST_ENTRY* lastle = NULL;
     struct btrfs_file_extent_item* ed = NULL;
-    uint64_t fcbs_version = 0;
+    const check_params params = { Vcb->superblock.nodesize, Vcb->superblock.sectorsize, Vcb->csum_size };
+    uint64_t fcbs_version = 0, extents_end = 0;
     uint32_t hash;
 
     hash = calc_crc32c(0xffffffff, (uint8_t*)&inode, sizeof(uint64_t));
@@ -906,6 +908,12 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
 
     // (an empty file can have extents: space that has been allocated beyond its end)
     no_data = fcb->type != BTRFS_FT_REG_FILE && fcb->type != BTRFS_FT_SYMLINK;
+
+    if (!no_data && fcb->inode_item.size > MAXLONGLONG - Vcb->superblock.sectorsize) { // (Windows' sizes have a sign)
+        ERR("inode %I64x in subvol %I64x has an invalid size, %I64x\n", inode, subvol->id, fcb->inode_item.size);
+        reap_fcb(fcb);
+        return STATUS_FILE_CORRUPT_ERROR;
+    }
 
     while (true) {
         bool end;
@@ -1174,26 +1182,18 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
         } else if (tp.item->key.type == BTRFS_EXTENT_DATA_KEY) {
             extent* ext;
             bool unique = false;
+            const char* wrong;
 
             ed = (struct btrfs_file_extent_item*)tp.item->data;
 
-            if (tp.item->size < offsetof(struct btrfs_file_extent_item, disk_bytenr)) {
-                ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset,
-                    tp.item->size, offsetof(struct btrfs_file_extent_item, disk_bytenr));
-
+            wrong = check_file_extent(&params, tp.item->key.offset, tp.item->data, tp.item->size, &extents_end);
+            if (wrong) {
+                ERR("(%I64x,%x,%I64x) in subvol %I64x: invalid %s\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, subvol->id, wrong);
                 reap_fcb(fcb);
-                return STATUS_INTERNAL_ERROR;
+                return STATUS_FILE_CORRUPT_ERROR;
             }
 
             if (ed->type == BTRFS_FILE_EXTENT_REG || ed->type == BTRFS_FILE_EXTENT_PREALLOC) {
-                if (tp.item->size < sizeof(struct btrfs_file_extent_item)) {
-                    ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset,
-                        tp.item->size, sizeof(struct btrfs_file_extent_item));
-
-                    reap_fcb(fcb);
-                    return STATUS_INTERNAL_ERROR;
-                }
-
                 if (ed->disk_bytenr == 0 || ed->disk_num_bytes == 0) // sparse
                     continue;
 

@@ -19,6 +19,8 @@
 
 #define MAX_LEVEL 7 // the root of the highest tree that Btrfs allows
 
+#define MAX_COMPRESSED 0x20000 // both the data and what is on the disk
+
 #define ALL_PROFILES (BTRFS_BLOCK_GROUP_RAID0 | BTRFS_BLOCK_GROUP_RAID1 | BTRFS_BLOCK_GROUP_DUP | BTRFS_BLOCK_GROUP_RAID10 | \
                       BTRFS_BLOCK_GROUP_RAID5 | BTRFS_BLOCK_GROUP_RAID6 | BTRFS_BLOCK_GROUP_RAID1C3 | BTRFS_BLOCK_GROUP_RAID1C4)
 
@@ -187,6 +189,52 @@ static const char* check_extent_data(const check_params* p, const struct btrfs_k
 
     if (ed->offset % p->sectorsize != 0 || ed->offset + ed->num_bytes < ed->offset)
         return "place in the extent";
+
+    return NULL;
+}
+
+const char* check_file_extent(const check_params* p, uint64_t offset, const uint8_t* data, uint32_t size, uint64_t* end) {
+    const struct btrfs_file_extent_item* ed = (const struct btrfs_file_extent_item*)data;
+    uint64_t length;
+
+    if (offset < *end)
+        return "place, as another extent is there";
+
+    if (ed->type == BTRFS_FILE_EXTENT_INLINE) {
+        if (ed->compression == BTRFS_COMPRESS_NONE) {
+            if (ed->ram_bytes > size - offsetof(struct btrfs_file_extent_item, disk_bytenr))
+                return "length of inline data";
+        } else if (ed->ram_bytes > MAX_COMPRESSED)
+            return "length of compressed data";
+
+        length = (ed->ram_bytes + p->sectorsize - 1) / p->sectorsize * p->sectorsize;
+    } else {
+        length = ed->num_bytes;
+
+        if (ed->disk_bytenr != 0) {
+            uint64_t whole;
+
+            if (ed->compression == BTRFS_COMPRESS_NONE)
+                whole = ed->disk_num_bytes; // (Linux has at times written wrong ram_bytes here)
+            else {
+                if (ed->disk_num_bytes > MAX_COMPRESSED || ed->ram_bytes > MAX_COMPRESSED)
+                    return "length of compressed data";
+
+                whole = ed->ram_bytes;
+            }
+
+            if (whole > 0xffffffff - p->sectorsize) // the driver counts in 32 bits
+                return "length of an extent";
+
+            if (ed->offset > whole || length > whole - ed->offset)
+                return "place in the extent";
+        }
+    }
+
+    if (offset + length < offset)
+        return "place in the file";
+
+    *end = offset + length;
 
     return NULL;
 }
