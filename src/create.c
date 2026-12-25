@@ -4970,6 +4970,11 @@ loaded:
         if (!NT_SUCCESS(Status)) {
             ERR("get_reparse_block returned %08lx\n", Status);
 
+            if (out_of_resources(Status)) { // what was asked for isn't the link itself, but where it leads
+                free_fileref(fileref);
+                goto exit;
+            }
+
             Status = STATUS_SUCCESS;
         } else {
             Status = STATUS_REPARSE;
