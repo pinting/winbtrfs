@@ -21,6 +21,7 @@ image after the test.
 | `60f05379` | A program could read pieces of the kernel's memory from a damaged, or specially made, compressed file. | What the decompression left of the buffer wasn't cleared. | Code review |
 | `3c3db7b5` | Who was only allowed to read a file could empty it (CREATE_ALWAYS with GENERIC_READ). | Only the access that the program had asked for was checked. | Code review, F37 |
 | `90f9f9e1` | Who could only read a file could change the type of its compression. | FSCTL_BTRFS_SET_INODE_INFO checked the right for the file's flags only. | Code review |
+| `70f80951` | A disk that somebody had made for it, with right checksums and wrong metadata, could make the kernel read or write outside its buffers. | Sizes and offsets were checked in some of the places that use them. Each item is checked now when its block is read, before anything uses it. | Code review, fuzzing, B30 |
 
 ## Data loss and corruption
 
@@ -187,6 +188,8 @@ image after the test.
 | `2727ad88` | A folder moved into itself (`move x x\y`) hung every program that used the volume, with a processor busy until a reset. | It became its own parent, and building its name never ended. Nothing checked where the new parent is. | F37, F44 |
 | `29a71289` | Each time a program opened a symlink's target through the link, a few hundred bytes of the kernel's memory were gone until the volume was unmounted. A deleted link's structures stayed, too. | open_file2 released the link on failure only. STATUS_REPARSE is a success to NT_SUCCESS, though nothing was opened. | F44 |
 | `f25af523` | Scrub crashed Windows (0x7E) on a RAID5 or RAID6 if a sector couldn't be read in the free space beside a tree block, and that block had to be repaired, too. | The bitmap of the sectors with checksums was only set up for data. For metadata, whatever was on the stack was used. | B29 |
+| `af563d98` | Each try to mount a damaged volume lost kernel memory, and Windows tries again at every access. | A failed mount and an unmount each had their own list of what to free, neither complete. Both use one now. | Code review |
+| `6d83bb91` | After a failed mount of a damaged volume the disk's driver (WinLUKS) couldn't unload until a restart. | The reference that IoCreateStreamFileObject takes on the VPB was only given back by an unmount. | B5, B30 |
 
 ## Wrong results
 
@@ -275,3 +278,4 @@ image after the test.
 | `1be48c0e` | The space used on each disk was wrong for RAID0, RAID10, RAID5 and RAID6 once a disk had been added. | get_usage took the number of stripes of the first chunk for all chunks of its type. | Code review |
 | `bb138937` | FSCTL_BTRFS_MKNOD refused names of one or two letters. | The request was compared with the padded size of its structure. | B26 |
 | `6cc0ee05` | The streams of a symlink or another reparse point couldn't be opened by name. | The name led to the link's target, also with FILE_OPEN_REPARSE_POINT. | F37 |
+| `86bff8a9` | A program that asked for a stream's name with a short buffer could be told a wrong length for it. | The length was only set if the file's name alone didn't fit. | Static analysis |
