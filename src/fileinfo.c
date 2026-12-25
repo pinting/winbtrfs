@@ -4911,7 +4911,7 @@ static NTSTATUS fill_in_file_name_information(FILE_NAME_INFORMATION* fni, fcb* f
 
     fn.Buffer = fni->FileName;
     fn.Length = 0;
-    fn.MaximumLength = (uint16_t)*length;
+    fn.MaximumLength = (uint16_t)min(*length, 0xfffe);
 
     Status = fileref_get_filename(fileref, &fn, NULL, &reqlen);
     if (!NT_SUCCESS(Status) && Status != STATUS_BUFFER_OVERFLOW) {
@@ -4925,7 +4925,7 @@ static NTSTATUS fill_in_file_name_information(FILE_NAME_INFORMATION* fni, fcb* f
         else {
             if (fn.Length + datasuflen > fn.MaximumLength) {
                 RtlCopyMemory(&fn.Buffer[fn.Length / sizeof(WCHAR)], datasuf, fn.MaximumLength - fn.Length);
-                reqlen += datasuflen;
+                reqlen = fn.Length + datasuflen; // (only set by fileref_get_filename if the name didn't fit)
                 Status = STATUS_BUFFER_OVERFLOW;
             } else {
                 RtlCopyMemory(&fn.Buffer[fn.Length / sizeof(WCHAR)], datasuf, datasuflen);
