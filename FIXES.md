@@ -279,3 +279,4 @@ image after the test.
 | `bb138937` | FSCTL_BTRFS_MKNOD refused names of one or two letters. | The request was compared with the padded size of its structure. | B26 |
 | `6cc0ee05` | The streams of a symlink or another reparse point couldn't be opened by name. | The name led to the link's target, also with FILE_OPEN_REPARSE_POINT. | F37 |
 | `86bff8a9` | A program that asked for a file's name with a buffer of 64 KiB or a little more got only a piece of it. With a short one it could be told a wrong length for a stream's name. | The buffer's size was cut to 16 bits, and the length was only set if the file's name alone didn't fit. | Static analysis, F37 |
+| `c92d4012` | Asked for the name of an open stream, the driver gave `file:stream:$DATA`, NTFS gives `file:stream`. | WinBtrfs added the type to each stream's name. | F37 |
