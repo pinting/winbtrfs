@@ -921,6 +921,16 @@ void remove_fcb_from_subvol(_In_ _Requires_exclusive_lock_held_(_Curr_->Vcb->fcb
     RemoveEntryList(&fcb->list_entry);
 }
 
+// For a rename that has failed halfway, and can't be undone: it must not get to the disk.
+static NTSTATUS abandon_rename(device_extension* Vcb, NTSTATUS Status) {
+    ERR("a rename failed halfway (%08lx), dropping into readonly mode\n", Status);
+
+    Vcb->readonly = true;
+    FsRtlNotifyVolumeEvent(Vcb->root_file, FSRTL_VOLUME_FORCED_CLOSED);
+
+    return Status;
+}
+
 static NTSTATUS move_across_subvols(file_ref* fileref, ccb* ccb, file_ref* destdir,
                                     PANSI_STRING utf8, PUNICODE_STRING fnus,
                                     PIRP Irp) {
@@ -1478,16 +1488,7 @@ end:
 
     release_fcb_lock(fileref->fcb->Vcb);
 
-    if (!NT_SUCCESS(Status)) {
-        ERR("move_across_subvols returned %08lx, dropping into readonly mode\n",
-            Status);
-
-        fileref->fcb->Vcb->readonly = true;
-        FsRtlNotifyVolumeEvent(fileref->fcb->Vcb->root_file,
-                               FSRTL_VOLUME_FORCED_CLOSED);
-    }
-
-    return Status;
+    return NT_SUCCESS(Status) ? Status : abandon_rename(fileref->fcb->Vcb, Status);
 }
 
 void insert_dir_child_into_hash_lists(fcb* fcb, dir_child* dc) {
@@ -1798,7 +1799,7 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
                 ERR("out of memory\n");
                 ExFreePool(adsdata.Buffer);
                 reap_fcb(dummyfcb);
-                return STATUS_INSUFFICIENT_RESOURCES;
+                return abandon_rename(Vcb, STATUS_INSUFFICIENT_RESOURCES);
             }
 
             ed->generation = Vcb->superblock.generation;
@@ -1817,7 +1818,7 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
                 ERR("add_extent_to_fcb returned %08lx\n", Status);
                 ExFreePool(ed);
                 reap_fcb(dummyfcb);
-                return Status;
+                return abandon_rename(Vcb, Status);
             }
 
             ExFreePool(ed);
@@ -1831,7 +1832,7 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
                 ERR("out of memory\n");
                 ExFreePool(adsdata.Buffer);
                 reap_fcb(dummyfcb);
-                return STATUS_INSUFFICIENT_RESOURCES;
+                return abandon_rename(Vcb, STATUS_INSUFFICIENT_RESOURCES);
             }
 
             RtlCopyMemory(newbuf, adsdata.Buffer, adsdata.Length);
@@ -1848,7 +1849,7 @@ static NTSTATUS rename_stream_to_file(device_extension* Vcb, file_ref* fileref, 
                 ERR("do_write_file returned %08lx\n", Status);
                 ExFreePool(adsdata.Buffer);
                 reap_fcb(dummyfcb);
-                return Status;
+                return abandon_rename(Vcb, Status);
             }
 
             ExFreePool(adsdata.Buffer);
