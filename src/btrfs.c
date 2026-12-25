@@ -2310,6 +2310,14 @@ static void free_root_file(_In_ device_extension* Vcb) {
     root_file->SectionObjectPointer = NULL;
 
     ObDereferenceObject(root_file);
+
+    if (Vcb->root_file_vpb) {
+        KIRQL irql;
+
+        IoAcquireVpbSpinLock(&irql);
+        Vcb->root_file_vpb->ReferenceCount--;
+        IoReleaseVpbSpinLock(irql);
+    }
 }
 
 void free_chunk(_In_ _Post_ptr_invalid_ chunk* c) {
@@ -5751,7 +5759,20 @@ static NTSTATUS mount_vol(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp) {
         goto exit;
     }
 
-    Vcb->root_file = IoCreateStreamFileObject(NULL, DeviceToMount);
+    /* IoCreateStreamFileObject counts the file as a reference to the VPB of the device, if that has one: not if it's a
+     * filter's, such as volsnap's, attached to the device that we're to be mounted on. Closing the file doesn't give the
+     * reference back, as its Vpb is NULL: free_root_file does. (Given back without having been taken, once for each
+     * mount that failed, it was one too few for the next one: bugcheck 0x18 in IopIncrementVpbRefCount, harness F24.) */
+    try {
+        Vcb->root_file = IoCreateStreamFileObject(NULL, DeviceToMount);
+        Vcb->root_file_vpb = DeviceToMount->Vpb;
+    } except (EXCEPTION_EXECUTE_HANDLER) {
+        Status = GetExceptionCode();
+        ERR("IoCreateStreamFileObject raised %08lx\n", Status);
+        ExFreePool(root_ccb);
+        root_ccb = NULL;
+        goto exit;
+    }
 
     /* The stream file object is on the volume device's stack, and with no VPB its close goes down that stack
      * to vol_close, which counts it as a close of the device: it counts as an open too. Else the volume
@@ -5873,15 +5894,6 @@ exit:
             // (nor is root_ccb root_file's until that's there)
             if (root_ccb && !Vcb->root_file)
                 ExFreePool(root_ccb);
-
-            if (Vcb->root_file) {
-                /* IoCreateStreamFileObject counted it as a reference to the VPB. uninit gives that back, for a volume
-                 * that was mounted. Without this, the VPB would keep the device we were to be mounted on, and its
-                 * driver, until the next restart. */
-                IoAcquireVpbSpinLock(&irql);
-                IrpSp->Parameters.MountVolume.Vpb->ReferenceCount--;
-                IoReleaseVpbSpinLock(irql);
-            }
 
             free_volume(Vcb);
         }

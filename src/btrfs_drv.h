@@ -871,6 +871,7 @@ typedef struct _device_extension {
     LONG running_sends;
     LIST_ENTRY send_ops;
     PFILE_OBJECT root_file;
+    PVPB root_file_vpb; // the VPB that counts root_file as a reference, if any (see mount_vol)
     struct _volume_device_extension* root_file_vde; // the volume device that counted root_file as an open (see vol_close)
     PAGED_LOOKASIDE_LIST tree_data_lookaside;
     PAGED_LOOKASIDE_LIST traverse_ptr_lookaside;
