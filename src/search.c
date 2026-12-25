@@ -686,7 +686,7 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
         if (!NT_SUCCESS(Status))
             ERR("pnp_surprise_removal returned %08lx\n", Status);
 
-        release_mounted_volume(Vcb);
+        release_volume(Vcb);
         Vcb = NULL;
     }
 
@@ -796,7 +796,7 @@ void remove_volume_child(_Inout_ _Requires_exclusive_lock_held_(_Curr_->child_lo
         ExReleaseResourceLite(&pdode->child_lock);
 
     if (Vcb)
-        release_mounted_volume(Vcb);
+        release_volume(Vcb);
 }
 
 /* A PDO whose volume device was never made - the bus's enumeration that should have reported it, or

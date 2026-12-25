@@ -179,8 +179,7 @@ static NTSTATUS pnp_remove_device(PDEVICE_OBJECT DeviceObject) {
 
         purge_fcb_caches(Vcb);
 
-        if (InterlockedDecrement(&Vcb->open_files) == 0)
-            uninit(Vcb);
+        release_volume(Vcb);
     }
 
     return STATUS_SUCCESS;
@@ -206,8 +205,7 @@ NTSTATUS pnp_surprise_removal(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
         purge_fcb_caches(Vcb);
 
-        if (InterlockedDecrement(&Vcb->open_files) == 0)
-            uninit(Vcb);
+        release_volume(Vcb);
     }
 
     return STATUS_SUCCESS;

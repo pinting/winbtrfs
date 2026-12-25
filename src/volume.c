@@ -33,10 +33,10 @@ extern LIST_ENTRY pdo_list;
 extern UNICODE_STRING registry_path;
 extern tIoUnregisterPlugPlayNotificationEx fIoUnregisterPlugPlayNotificationEx;
 
-/* The volume mounted on vde, or NULL, with a count on its open_files: a dismount or a removal meanwhile leaves
- * freeing it to release_mounted_volume. With only child_lock held the volume could go at any time, for a dismount
- * holds tree_lock and mustn't wait for child_lock: who removes a disk holds that, and waits for tree_lock.
- * Once tree_lock is held, Vcb->removing tells whether the volume has gone. */
+/* The volume mounted on vde, or NULL, held: a dismount or a removal meanwhile leaves freeing it to release_volume. With
+ * only child_lock held the volume could go at any time, for a dismount holds tree_lock and mustn't wait for child_lock:
+ * who removes a disk holds that, and waits for tree_lock. Once tree_lock is held, Vcb->removing tells whether the volume
+ * has gone. */
 device_extension* hold_mounted_volume(volume_device_extension* vde) {
     device_extension* Vcb = NULL;
     KIRQL irql;
@@ -45,25 +45,14 @@ device_extension* hold_mounted_volume(volume_device_extension* vde) {
 
     if (vde->mounted_device) {
         Vcb = vde->mounted_device->DeviceExtension;
-        InterlockedIncrement(&Vcb->open_files);
+
+        if (!hold_volume(Vcb)) // uninit is about to take it away from vde
+            Vcb = NULL;
     }
 
     IoReleaseVpbSpinLock(irql);
 
     return Vcb;
-}
-
-void release_mounted_volume(device_extension* Vcb) {
-    bool last;
-
-    // removing is set with tree_lock held, by somebody who counts in open_files too: so just one of us finds that
-    // it was the last
-    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
-    last = InterlockedDecrement(&Vcb->open_files) == 0 && Vcb->removing;
-    ExReleaseResourceLite(&Vcb->tree_lock);
-
-    if (last)
-        uninit(Vcb);
 }
 
 // The volume lets go of the volume device it's mounted on, which may go before the volume does.
@@ -1133,7 +1122,7 @@ end:
     ExReleaseResourceLite(&pdode->child_lock);
 
     if (Vcb)
-        release_mounted_volume(Vcb);
+        release_volume(Vcb);
 
     return Status;
 }
@@ -1203,7 +1192,7 @@ end:
     ExReleaseResourceLite(&pdode->child_lock);
 
     if (Vcb)
-        release_mounted_volume(Vcb);
+        release_volume(Vcb);
 }
 
 _Function_class_(DRIVER_NOTIFICATION_CALLBACK_ROUTINE)
@@ -1642,7 +1631,7 @@ void add_volume_device(struct btrfs_super_block* sb, PUNICODE_STRING devpath, ui
 
         ExReleaseResourceLite(&Vcb->tree_lock);
 
-        release_mounted_volume(Vcb);
+        release_volume(Vcb);
     }
 
     if (DeviceObject->Characteristics & FILE_REMOVABLE_MEDIA) {

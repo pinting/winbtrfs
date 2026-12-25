@@ -5381,10 +5381,7 @@ again:
                 free_fileref(ctx.fileref);
 
             removing = Vcb->removing;
-            if (InterlockedDecrement(&Vcb->open_files) == 0 && Vcb->removing) {
-                removing = true;
-                uninit(Vcb);
-            }
+            release_volume(Vcb);
 
             if (NT_SUCCESS(Status) && removing)
                 Status = STATUS_ACCESS_DENIED;

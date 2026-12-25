@@ -801,7 +801,8 @@ typedef struct _device_extension {
     fcb* volume_fcb;
     fcb* dummy_fcb;
     file_ref* root_fileref;
-    LONG open_files;
+    LONG open_files; // who uses it, open files among others: see release_volume
+    bool gone;       // the last of them has let go of it, after a dismount or removal
     _Has_lock_level_(fcb_lock) ERESOURCE fcb_lock;
     ERESOURCE fileref_lock;
     // What a file's full name is made of: each fileref's parent and dc, and the dc's name. Whoever changes them (with
@@ -1166,7 +1167,12 @@ bool is_top_level(_In_ PIRP Irp);
 NTSTATUS create_root(_In_ _Requires_exclusive_lock_held_(_Curr_->tree_lock) device_extension* Vcb, _In_ uint64_t id,
                      _Out_ root** rootptr, _In_ bool no_tree, _In_ uint64_t offset, _In_opt_ PIRP Irp);
 void free_chunk(_In_ _Post_ptr_invalid_ chunk* c) __attribute__((nonnull(1)));
-void uninit(_In_ device_extension* Vcb);
+void set_inode_deleted(_In_ fcb* fcb);
+void retire_dir_child(_In_ file_ref* fileref);
+bool hold_volume(_In_ device_extension* Vcb);
+void release_volume(_In_ device_extension* Vcb);
+void add_volume(_In_ device_extension* Vcb);
+device_extension* next_volume(_In_opt_ device_extension* Vcb);
 NTSTATUS dev_ioctl(_In_ PDEVICE_OBJECT DeviceObject, _In_ ULONG ControlCode, _In_reads_bytes_opt_(InputBufferSize) PVOID InputBuffer, _In_ ULONG InputBufferSize,
                    _Out_writes_bytes_opt_(OutputBufferSize) PVOID OutputBuffer, _In_ ULONG OutputBufferSize, _In_ bool Override, _Out_opt_ IO_STATUS_BLOCK* iosb);
 NTSTATUS check_file_name_valid(_In_ PUNICODE_STRING us, _In_ bool posix, _In_ bool stream);
@@ -1811,7 +1817,6 @@ void release_volume_child_device(volume_child* vc);
 bool out_of_resources(NTSTATUS Status);
 
 device_extension* hold_mounted_volume(volume_device_extension* vde) __attribute__((nonnull(1)));
-void release_mounted_volume(device_extension* Vcb) __attribute__((nonnull(1)));
 void leave_volume_device(device_extension* Vcb) __attribute__((nonnull(1)));
 void free_vol(volume_device_extension* vde);
 

@@ -68,8 +68,8 @@ DEFINE_GUID(BtrfsBusInterface, 0x4d414874, 0x6865, 0x6761, 0x6d, 0x65, 0x83, 0x6
 PDRIVER_OBJECT drvobj;
 PDEVICE_OBJECT master_devobj, busobj;
 LIST_ENTRY uid_map_list, gid_map_list;
-LIST_ENTRY VcbList;
-ERESOURCE global_loading_lock;
+static LIST_ENTRY VcbList;       // the mounted volumes, and those dismounted that are still used
+static KSPIN_LOCK VcbList_lock; // also for each one's gone and the end of its open_files
 uint32_t debug_log_level = 0;
 uint32_t mount_compress = 0;
 uint32_t mount_compress_force = 0;
@@ -454,7 +454,6 @@ static void __stdcall DriverUnload(_In_ PDRIVER_OBJECT DriverObject) {
         ZwClose(log_handle);
 #endif
 
-    ExDeleteResourceLite(&global_loading_lock);
     ExDeleteResourceLite(&pdo_list_lock);
 
     if (log_device.Buffer)
@@ -2212,7 +2211,7 @@ static NTSTATUS close_file(_In_ PFILE_OBJECT FileObject, _In_ PIRP Irp) {
     fcb* fcb;
     ccb* ccb;
     file_ref* fileref = NULL;
-    LONG open_files;
+    device_extension* Vcb;
 
     UNUSED(Irp);
 
@@ -2224,8 +2223,7 @@ static NTSTATUS close_file(_In_ PFILE_OBJECT FileObject, _In_ PIRP Irp) {
         return STATUS_SUCCESS;
     }
 
-    open_files = InterlockedDecrement(&fcb->Vcb->open_files);
-
+    Vcb = fcb->Vcb;
     ccb = FileObject->FsContext2;
 
     TRACE("close called for fcb %p)\n", fcb);
@@ -2268,18 +2266,14 @@ static NTSTATUS close_file(_In_ PFILE_OBJECT FileObject, _In_ PIRP Irp) {
 
     CcUninitializeCacheMap(FileObject, NULL, NULL);
 
-    if (open_files == 0 && fcb->Vcb->removing) {
-        uninit(fcb->Vcb);
-        return STATUS_SUCCESS;
+    if (Vcb->Vpb->Flags & VPB_MOUNTED) {
+        if (fileref)
+            free_fileref(fileref);
+        else
+            free_fcb(fcb);
     }
 
-    if (!(fcb->Vcb->Vpb->Flags & VPB_MOUNTED))
-        return STATUS_SUCCESS;
-
-    if (fileref)
-        free_fileref(fileref);
-    else
-        free_fcb(fcb);
+    release_volume(Vcb); // at the very end: another close may free the volume from here on
 
     return STATUS_SUCCESS;
 }
@@ -2513,7 +2507,63 @@ static void free_volume(_In_ device_extension* Vcb) {
     ExDeleteNPagedLookasideList(&Vcb->fcb_np_lookaside);
 }
 
-void uninit(_In_ device_extension* Vcb) {
+/* The volumes and who uses them
+ *
+ * Whoever uses a volume counts in its open_files: files that are open, and hold_volume for everybody else. Once it's been
+ * dismounted or its disk removed (removing: set by somebody who counts, too) it goes when the last of them lets go of it,
+ * in release_volume and nowhere else. There, in one step, the count becomes 0 and the volume leaves the list, so that
+ * nobody finds it any more and only one of them frees it.
+ *
+ * VcbList_lock is a spin lock and nothing is done with it held: next_volume gives those who look at all volumes one after
+ * the other, each held meanwhile. */
+bool hold_volume(_In_ device_extension* Vcb) {
+    KIRQL irql;
+    bool there;
+
+    KeAcquireSpinLock(&VcbList_lock, &irql);
+
+    there = !Vcb->gone;
+
+    if (there)
+        InterlockedIncrement(&Vcb->open_files);
+
+    KeReleaseSpinLock(&VcbList_lock, irql);
+
+    return there;
+}
+
+void add_volume(_In_ device_extension* Vcb) {
+    KIRQL irql;
+
+    KeAcquireSpinLock(&VcbList_lock, &irql);
+    InsertTailList(&VcbList, &Vcb->list_entry);
+    KeReleaseSpinLock(&VcbList_lock, irql);
+}
+
+// The volume after Vcb, or the first one, held; NULL after the last. Lets go of Vcb.
+device_extension* next_volume(_In_opt_ device_extension* Vcb) {
+    device_extension* next = NULL;
+    LIST_ENTRY* le;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&VcbList_lock, &irql);
+
+    le = Vcb ? Vcb->list_entry.Flink : VcbList.Flink;
+
+    if (le != &VcbList) { // (one that has gone isn't in the list)
+        next = CONTAINING_RECORD(le, device_extension, list_entry);
+        InterlockedIncrement(&next->open_files);
+    }
+
+    KeReleaseSpinLock(&VcbList_lock, irql);
+
+    if (Vcb)
+        release_volume(Vcb);
+
+    return next;
+}
+
+static void uninit(_In_ device_extension* Vcb) {
     uint64_t i;
     PDEVICE_OBJECT mounted_on;
     KIRQL irql;
@@ -2535,10 +2585,6 @@ void uninit(_In_ device_extension* Vcb) {
     Vcb->Vpb->Flags |= VPB_DIRECT_WRITES_ALLOWED;
     Vcb->Vpb->DeviceObject = NULL;
     IoReleaseVpbSpinLock(irql);
-
-    // FIXME - needs global_loading_lock to be held
-    if (Vcb->list_entry.Flink)
-        RemoveEntryList(&Vcb->list_entry);
 
     stop_balance_and_scrub(Vcb);
 
@@ -2594,6 +2640,28 @@ void uninit(_In_ device_extension* Vcb) {
 
     // release the reference that the I/O manager took when mounting
     ObDereferenceObject(mounted_on);
+}
+
+// The end of what hold_volume began, or of an open file. May free the volume.
+void release_volume(_In_ device_extension* Vcb) {
+    KIRQL irql;
+    bool last;
+
+    KeAcquireSpinLock(&VcbList_lock, &irql);
+
+    last = InterlockedDecrement(&Vcb->open_files) == 0 && Vcb->removing && !Vcb->gone;
+
+    if (last) {
+        Vcb->gone = true;
+
+        if (Vcb->list_entry.Flink) // (not if it was never quite mounted)
+            RemoveEntryList(&Vcb->list_entry);
+    }
+
+    KeReleaseSpinLock(&VcbList_lock, irql);
+
+    if (last)
+        uninit(Vcb);
 }
 
 // Where a file's extents end, sector-aligned: past its size when space has been preallocated beyond it
@@ -5790,9 +5858,7 @@ exit:
             IoDeleteDevice(NewDeviceObject);
         }
     } else {
-        ExAcquireResourceExclusiveLite(&global_loading_lock, true);
-        InsertTailList(&VcbList, &Vcb->list_entry);
-        ExReleaseResourceLite(&global_loading_lock);
+        add_volume(Vcb);
 
         FsRtlNotifyVolumeEvent(Vcb->root_file, FSRTL_VOLUME_MOUNT);
     }
@@ -5908,9 +5974,9 @@ static NTSTATUS verify_volume(_In_ PDEVICE_OBJECT devobj) {
     NTSTATUS Status;
     LIST_ENTRY* le;
     uint64_t failed_devices = 0;
-    bool locked = false, remove = false;
+    bool locked = false;
 
-    if (!(Vcb->Vpb->Flags & VPB_MOUNTED))
+    if (!(Vcb->Vpb->Flags & VPB_MOUNTED) || !hold_volume(Vcb))
         return STATUS_WRONG_VOLUME;
 
     if (!ExIsResourceAcquiredExclusive(&Vcb->tree_lock)) {
@@ -5920,12 +5986,11 @@ static NTSTATUS verify_volume(_In_ PDEVICE_OBJECT devobj) {
 
     if (Vcb->removing) {
         if (locked) ExReleaseResourceLite(&Vcb->tree_lock);
+        release_volume(Vcb);
         return STATUS_WRONG_VOLUME;
     }
 
     Status = STATUS_SUCCESS;
-
-    InterlockedIncrement(&Vcb->open_files); // so pnp_surprise_removal doesn't uninit the device while we're still using it
 
     le = Vcb->devices.Flink;
     while (le != &Vcb->devices) {
@@ -5942,21 +6007,12 @@ static NTSTATUS verify_volume(_In_ PDEVICE_OBJECT devobj) {
         le = le->Flink;
     }
 
-    InterlockedDecrement(&Vcb->open_files);
-
-    if (Vcb->removing && Vcb->open_files == 0)
-        remove = true;
-
     if (locked)
         ExReleaseResourceLite(&Vcb->tree_lock);
 
-    if (remove) {
-        uninit(Vcb);
-        return Status;
-    }
-
     if (failed_devices == 0 || (Vcb->options.allow_degraded && failed_devices < Vcb->superblock.num_devices)) {
         Vcb->Vpb->RealDevice->Flags &= ~DO_VERIFY_VOLUME;
+        release_volume(Vcb);
 
         return STATUS_SUCCESS;
     }
@@ -5965,10 +6021,13 @@ static NTSTATUS verify_volume(_In_ PDEVICE_OBJECT devobj) {
      * being removed, it refused every open - those of a disk driver that wants to dismount it too - and
      * stayed mounted until a restart, with its device and that device's driver (a WinLUKS volume whose
      * open for the dismount failed under Driver Verifier's low-resources simulation, harness F17). */
-    if (locked)
-        volume_lost(Vcb); // (may free Vcb)
-    else
+    if (locked) {
+        volume_lost(Vcb);
+        release_volume(Vcb); // (may free it)
+    } else {
+        release_volume(Vcb);
         Vcb->removing = true; // (our caller has the tree lock, and its own way out)
+    }
 
     return Status;
 }
@@ -6099,17 +6158,15 @@ exit:
 }
 
 void do_shutdown(PIRP Irp) {
-    LIST_ENTRY* le;
+    device_extension* Vcb;
     bus_device_extension* bde;
 
     shutting_down = true;
     KeSetEvent(&mountmgr_thread_event, 0, false);
 
-    le = VcbList.Flink;
-    while (le != &VcbList) {
-        LIST_ENTRY* le2 = le->Flink;
+    Vcb = next_volume(NULL);
 
-        device_extension* Vcb = CONTAINING_RECORD(le, device_extension, list_entry);
+    while (Vcb) {
         volume_device_extension* vde = Vcb->vde;
         PDEVICE_OBJECT devobj = vde ? vde->device : NULL;
 
@@ -6122,6 +6179,7 @@ void do_shutdown(PIRP Irp) {
             ObReferenceObject(devobj);
 
         dismount_volume(Vcb, true, Irp);
+        Vcb = next_volume(Vcb);
 
         if (vde) {
             NTSTATUS Status;
@@ -6165,8 +6223,6 @@ void do_shutdown(PIRP Irp) {
 
         if (devobj)
             ObDereferenceObject(devobj);
-
-        le = le2;
     }
 
 #ifdef _DEBUG
@@ -6304,7 +6360,7 @@ static void __stdcall check_after_wakeup(PDEVICE_OBJECT DeviceObject, PVOID con)
 
     if (Vcb->removing) {
         ExReleaseResourceLite(&Vcb->tree_lock);
-        release_mounted_volume(Vcb);
+        release_volume(Vcb);
         return;
     }
 
@@ -6331,7 +6387,7 @@ static void __stdcall check_after_wakeup(PDEVICE_OBJECT DeviceObject, PVOID con)
                     FsRtlNotifyVolumeEvent(Vcb->root_file, FSRTL_VOLUME_FORCED_CLOSED);
 
                     ExReleaseResourceLite(&Vcb->tree_lock);
-                    release_mounted_volume(Vcb);
+                    release_volume(Vcb);
                     return;
                 }
 
@@ -6352,13 +6408,7 @@ static void __stdcall check_after_wakeup(PDEVICE_OBJECT DeviceObject, PVOID con)
 
                 ExReleaseResourceLite(&Vcb->tree_lock);
 
-                // remove from VcbList
-                ExAcquireResourceExclusiveLite(&global_loading_lock, true);
-                RemoveEntryList(&Vcb->list_entry);
-                Vcb->list_entry.Flink = NULL;
-                ExReleaseResourceLite(&global_loading_lock);
-
-                release_mounted_volume(Vcb); // frees it, unless files are open
+                release_volume(Vcb); // frees it, unless files are open
 
                 return;
             }
@@ -6369,7 +6419,7 @@ static void __stdcall check_after_wakeup(PDEVICE_OBJECT DeviceObject, PVOID con)
 
     ExReleaseResourceLite(&Vcb->tree_lock);
 
-    release_mounted_volume(Vcb);
+    release_volume(Vcb);
 }
 
 _Dispatch_type_(IRP_MJ_POWER)
@@ -6412,7 +6462,7 @@ static NTSTATUS __stdcall drv_power(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP 
 
                 ExReleaseResourceLite(&Vcb2->tree_lock);
 
-                release_mounted_volume(Vcb2);
+                release_volume(Vcb2);
             }
         } else if (IrpSp->MinorFunction == IRP_MN_SET_POWER && IrpSp->Parameters.Power.Type == SystemPowerState &&
             IrpSp->Parameters.Power.State.SystemState == PowerSystemWorking) {
@@ -6426,7 +6476,7 @@ static NTSTATUS __stdcall drv_power(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP 
                 work_item = IoAllocateWorkItem(DeviceObject);
                 if (!work_item) {
                     ERR("out of memory\n");
-                    release_mounted_volume(Vcb2);
+                    release_volume(Vcb2);
                 } else
                     IoQueueWorkItem(work_item, check_after_wakeup, DelayedWorkQueue, Vcb2);
             }
@@ -7251,7 +7301,7 @@ NTSTATUS __stdcall DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_S
     init_cache();
 
     InitializeListHead(&VcbList);
-    ExInitializeResourceLite(&global_loading_lock);
+    KeInitializeSpinLock(&VcbList_lock);
     ExInitializeResourceLite(&pdo_list_lock);
 
     InitializeListHead(&pdo_list);

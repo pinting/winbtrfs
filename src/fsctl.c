@@ -37,8 +37,6 @@
 #define SEF_DACL_AUTO_INHERIT 0x01
 #define SEF_SACL_AUTO_INHERIT 0x02
 
-extern LIST_ENTRY VcbList;
-extern ERESOURCE global_loading_lock;
 extern PDRIVER_OBJECT drvobj;
 extern tFsRtlCheckLockForOplockRequest fFsRtlCheckLockForOplockRequest;
 extern tFsRtlAreThereCurrentOrInProgressFileLocks fFsRtlAreThereCurrentOrInProgressFileLocks;
@@ -2677,7 +2675,7 @@ static NTSTATUS invalidate_volumes(PIRP Irp) {
     HANDLE h;
     PFILE_OBJECT fileobj;
     PDEVICE_OBJECT devobj;
-    LIST_ENTRY* le;
+    device_extension* Vcb;
 
     TRACE("FSCTL_INVALIDATE_VOLUMES\n");
 
@@ -2709,110 +2707,85 @@ static NTSTATUS invalidate_volumes(PIRP Irp) {
 
     devobj = fileobj->DeviceObject;
 
-    ExAcquireResourceSharedLite(&global_loading_lock, true);
+    Vcb = next_volume(NULL);
 
-    le = VcbList.Flink;
+    while (Vcb && Vcb->Vpb->RealDevice != devobj) {
+        Vcb = next_volume(Vcb);
+    }
 
-    while (le != &VcbList) {
-        device_extension* Vcb = CONTAINING_RECORD(le, device_extension, list_entry);
+    if (Vcb && Vcb->Vpb == devobj->Vpb) { // else its device has another one by now
+        KIRQL irql;
+        PVPB newvpb;
+        bool free_newvpb = false;
 
-        if (Vcb->Vpb && Vcb->Vpb->RealDevice == devobj) {
-            if (Vcb->Vpb == devobj->Vpb) {
-                KIRQL irql;
-                PVPB newvpb;
-                bool free_newvpb = false;
-
-                newvpb = ExAllocatePoolWithTag(NonPagedPool, sizeof(VPB), ALLOC_TAG);
-                if (!newvpb) {
-                    ERR("out of memory\n");
-                    Status = STATUS_INSUFFICIENT_RESOURCES;
-                    goto end;
-                }
-
-                RtlZeroMemory(newvpb, sizeof(VPB));
-
-                ObReferenceObject(devobj);
-
-                /* Our own count while we work, as dismount and PnP removal hold theirs: whoever drops it
-                 * to 0 uninits the volume. Seeing 0 and uninitting, as before, raced with them: both
-                 * uninitted it (bugcheck 0xA in ExDeleteResourceLite <- reap_fcb <- uninit, harness F22:
-                 * a USB disk pulled while Windows invalidated its volumes). */
-                InterlockedIncrement(&Vcb->open_files);
-
-                lock_tree_for_dismount(Vcb);
-
-                Vcb->removing = true;
-
-                ExReleaseResourceLite(&Vcb->tree_lock);
-
-                CcWaitForCurrentLazyWriterActivity();
-
-                ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
-
-                flush_fcb_caches(Vcb);
-
-                if (Vcb->need_write && !Vcb->readonly)
-                    Status = do_write(Vcb, Irp);
-                else
-                    Status = STATUS_SUCCESS;
-
-                free_trees(Vcb);
-
-                if (!NT_SUCCESS(Status)) {
-                    ERR("do_write returned %08lx\n", Status);
-                    leave_volume_device(Vcb);
-                    ExReleaseResourceLite(&Vcb->tree_lock);
-                    ExFreePool(newvpb);
-
-                    if (InterlockedDecrement(&Vcb->open_files) == 0) // (removing: as the last close would)
-                        uninit(Vcb);
-
-                    ObDereferenceObject(devobj);
-                    goto end;
-                }
-
-                flush_fcb_caches(Vcb);
-
-                leave_volume_device(Vcb);
-                ExReleaseResourceLite(&Vcb->tree_lock);
-
-                IoAcquireVpbSpinLock(&irql);
-
-                if (devobj->Vpb->Flags & VPB_MOUNTED) {
-                    newvpb->Type = IO_TYPE_VPB;
-                    newvpb->Size = sizeof(VPB);
-                    newvpb->RealDevice = devobj;
-                    newvpb->Flags = devobj->Vpb->Flags & VPB_REMOVE_PENDING;
-
-                    devobj->Vpb = newvpb;
-                } else
-                    free_newvpb = true;
-
-                IoReleaseVpbSpinLock(irql);
-
-                if (free_newvpb)
-                    ExFreePool(newvpb);
-
-                purge_fcb_caches(Vcb); // (see dismount_volume)
-
-                if (InterlockedDecrement(&Vcb->open_files) == 0)
-                    uninit(Vcb);
-
-                ObDereferenceObject(devobj);
-            }
-
-            break;
+        newvpb = ExAllocatePoolWithTag(NonPagedPool, sizeof(VPB), ALLOC_TAG);
+        if (!newvpb) {
+            ERR("out of memory\n");
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto end;
         }
 
-        le = le->Flink;
+        RtlZeroMemory(newvpb, sizeof(VPB));
+
+        lock_tree_for_dismount(Vcb);
+
+        Vcb->removing = true;
+
+        ExReleaseResourceLite(&Vcb->tree_lock);
+
+        CcWaitForCurrentLazyWriterActivity();
+
+        ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
+
+        flush_fcb_caches(Vcb);
+
+        if (Vcb->need_write && !Vcb->readonly)
+            Status = do_write(Vcb, Irp);
+        else
+            Status = STATUS_SUCCESS;
+
+        free_trees(Vcb);
+
+        if (!NT_SUCCESS(Status)) {
+            ERR("do_write returned %08lx\n", Status);
+            leave_volume_device(Vcb);
+            ExReleaseResourceLite(&Vcb->tree_lock);
+            ExFreePool(newvpb);
+            goto end;
+        }
+
+        flush_fcb_caches(Vcb);
+
+        leave_volume_device(Vcb);
+        ExReleaseResourceLite(&Vcb->tree_lock);
+
+        IoAcquireVpbSpinLock(&irql);
+
+        if (devobj->Vpb->Flags & VPB_MOUNTED) {
+            newvpb->Type = IO_TYPE_VPB;
+            newvpb->Size = sizeof(VPB);
+            newvpb->RealDevice = devobj;
+            newvpb->Flags = devobj->Vpb->Flags & VPB_REMOVE_PENDING;
+
+            devobj->Vpb = newvpb;
+        } else
+            free_newvpb = true;
+
+        IoReleaseVpbSpinLock(irql);
+
+        if (free_newvpb)
+            ExFreePool(newvpb);
+
+        purge_fcb_caches(Vcb); // (see dismount_volume)
     }
 
     Status = STATUS_SUCCESS;
 
 end:
-    ExReleaseResourceLite(&global_loading_lock);
+    if (Vcb)
+        release_volume(Vcb); // (frees it, unless files are still open)
 
-    ObDereferenceObject(fileobj);
+    ObDereferenceObject(fileobj); // (which has kept devobj until now)
 
     return Status;
 }
@@ -2987,9 +2960,7 @@ static void let_go_of_volume(device_extension* Vcb, bool shutdown) {
     if (!shutdown)
         purge_fcb_caches(Vcb);
 
-    if (InterlockedDecrement(&Vcb->open_files) == 0)
-        uninit(Vcb);
-
+    release_volume(Vcb);
 }
 
 NTSTATUS dismount_volume(device_extension* Vcb, bool shutdown, PIRP Irp) {
@@ -3058,7 +3029,7 @@ static NTSTATUS is_device_part_of_mounted_btrfs_raid(PDEVICE_OBJECT devobj, PFIL
     ULONG to_read;
     struct btrfs_super_block* sb;
     uint8_t fsuuid[BTRFS_UUID_SIZE], devuuid[BTRFS_UUID_SIZE];
-    LIST_ENTRY* le;
+    device_extension* Vcb;
 
     to_read = devobj->SectorSize == 0 ? sizeof(struct btrfs_super_block) : (ULONG)sector_align(sizeof(struct btrfs_super_block), devobj->SectorSize);
 
@@ -3092,44 +3063,30 @@ static NTSTATUS is_device_part_of_mounted_btrfs_raid(PDEVICE_OBJECT devobj, PFIL
 
     ExFreePool(sb);
 
-    ExAcquireResourceSharedLite(&global_loading_lock, true);
+    Status = STATUS_SUCCESS;
 
-    le = VcbList.Flink;
-
-    while (le != &VcbList) {
-        device_extension* Vcb = CONTAINING_RECORD(le, device_extension, list_entry);
-
-        if (RtlCompareMemory(&Vcb->superblock.fsid, &fsuuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE) {
-            LIST_ENTRY* le2;
-
+    for (Vcb = next_volume(NULL); Vcb; Vcb = next_volume(Vcb)) {
+        if (!Vcb->removing && RtlCompareMemory(&Vcb->superblock.fsid, &fsuuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE) {
             ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
 
             if (Vcb->superblock.num_devices > 1) {
-                le2 = Vcb->devices.Flink;
-                while (le2 != &Vcb->devices) {
-                    device* dev = CONTAINING_RECORD(le2, device, list_entry);
+                for (LIST_ENTRY* le = Vcb->devices.Flink; le != &Vcb->devices; le = le->Flink) {
+                    device* dev = CONTAINING_RECORD(le, device, list_entry);
 
                     if (RtlCompareMemory(&dev->devitem.uuid, &devuuid, BTRFS_UUID_SIZE) == BTRFS_UUID_SIZE) {
-                        ExReleaseResourceLite(&Vcb->tree_lock);
-                        ExReleaseResourceLite(&global_loading_lock);
-                        return STATUS_DEVICE_NOT_READY;
+                        Status = STATUS_DEVICE_NOT_READY;
+                        break;
                     }
-
-                    le2 = le2->Flink;
                 }
             }
 
             ExReleaseResourceLite(&Vcb->tree_lock);
-            ExReleaseResourceLite(&global_loading_lock);
-            return STATUS_SUCCESS;
+            release_volume(Vcb);
+            break;
         }
-
-        le = le->Flink;
     }
 
-    ExReleaseResourceLite(&global_loading_lock);
-
-    return STATUS_SUCCESS;
+    return Status;
 }
 
 void trim_whole_device(device* dev) {

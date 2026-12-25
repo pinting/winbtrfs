@@ -21,8 +21,6 @@
 #include <diskguid.h>
 
 extern PDRIVER_OBJECT drvobj;
-extern LIST_ENTRY VcbList;
-extern ERESOURCE global_loading_lock;
 
 static NTSTATUS mountdev_query_stable_guid(device_extension* Vcb, PIRP Irp) {
     MOUNTDEV_STABLE_GUID* msg = Irp->AssociatedIrp.SystemBuffer;
@@ -48,29 +46,24 @@ static NTSTATUS is_writable(device_extension* Vcb) {
 
 static NTSTATUS query_filesystems(void* data, ULONG length) {
     NTSTATUS Status;
-    LIST_ENTRY *le, *le2;
+    device_extension* Vcb;
     btrfs_filesystem* bfs = NULL;
     ULONG itemsize;
     USHORT namelen; // of the last device: the buffer is mapped from user mode, so nothing is read back from it
 
-    ExAcquireResourceSharedLite(&global_loading_lock, true);
+    Vcb = next_volume(NULL);
 
-    if (IsListEmpty(&VcbList)) {
-        if (length < sizeof(btrfs_filesystem)) {
-            Status = STATUS_BUFFER_OVERFLOW;
-            goto end;
-        } else {
-            RtlZeroMemory(data, sizeof(btrfs_filesystem));
-            Status = STATUS_SUCCESS;
-            goto end;
-        }
+    if (!Vcb) {
+        if (length < sizeof(btrfs_filesystem))
+            return STATUS_BUFFER_OVERFLOW;
+
+        RtlZeroMemory(data, sizeof(btrfs_filesystem));
+        return STATUS_SUCCESS;
     }
 
-    le = VcbList.Flink;
-
-    while (le != &VcbList) {
-        device_extension* Vcb = CONTAINING_RECORD(le, device_extension, list_entry);
+    while (Vcb) {
         btrfs_filesystem_device* bfd;
+        LIST_ENTRY* le2;
 
         if (bfs) {
             bfs->next_entry = itemsize;
@@ -151,13 +144,14 @@ static NTSTATUS query_filesystems(void* data, ULONG length) {
 
         ExReleaseResourceLite(&Vcb->tree_lock);
 
-        le = le->Flink;
+        Vcb = next_volume(Vcb);
     }
 
     Status = STATUS_SUCCESS;
 
 end:
-    ExReleaseResourceLite(&global_loading_lock);
+    if (Vcb)
+        release_volume(Vcb);
 
     return Status;
 }
