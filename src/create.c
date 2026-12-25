@@ -210,6 +210,9 @@ NTSTATUS find_file_in_dir(PUNICODE_STRING filename, fcb* fcb, root** subvol, uin
     uint8_t c;
     bool locked = false;
 
+    if (fcb->type != BTRFS_FT_DIR) // only folders have the lists that are searched here
+        return STATUS_OBJECT_PATH_NOT_FOUND;
+
     if (!case_sensitive) {
         Status = RtlUpcaseUnicodeString(&fnus, filename, true);
 
@@ -889,21 +892,32 @@ NTSTATUS open_fcb(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lo
     if (tp.item->size > 0)
         RtlCopyMemory(&fcb->inode_item, tp.item->data, min(sizeof(struct btrfs_inode_item), tp.item->size));
 
-    if (fcb->type == 0) { // guess the type from the inode mode, if the caller doesn't know already
-        if ((fcb->inode_item.mode & __S_IFDIR) == __S_IFDIR)
-            fcb->type = BTRFS_FT_DIR;
-        else if ((fcb->inode_item.mode & __S_IFCHR) == __S_IFCHR)
-            fcb->type = BTRFS_FT_CHRDEV;
-        else if ((fcb->inode_item.mode & __S_IFBLK) == __S_IFBLK)
-            fcb->type = BTRFS_FT_BLKDEV;
-        else if ((fcb->inode_item.mode & __S_IFIFO) == __S_IFIFO)
-            fcb->type = BTRFS_FT_FIFO;
-        else if ((fcb->inode_item.mode & __S_IFLNK) == __S_IFLNK)
-            fcb->type = BTRFS_FT_SYMLINK;
-        else if ((fcb->inode_item.mode & __S_IFSOCK) == __S_IFSOCK)
-            fcb->type = BTRFS_FT_SOCK;
-        else
+    // What it is is up to the inode: a folder's entry can be wrong, and who opens it by ID has none.
+    switch (fcb->inode_item.mode & __S_IFMT) { // (a number, not flags: the bits of one type are in others)
+        case __S_IFREG:
             fcb->type = BTRFS_FT_REG_FILE;
+            break;
+        case __S_IFDIR:
+            fcb->type = BTRFS_FT_DIR;
+            break;
+        case __S_IFCHR:
+            fcb->type = BTRFS_FT_CHRDEV;
+            break;
+        case __S_IFBLK:
+            fcb->type = BTRFS_FT_BLKDEV;
+            break;
+        case __S_IFIFO:
+            fcb->type = BTRFS_FT_FIFO;
+            break;
+        case __S_IFLNK:
+            fcb->type = BTRFS_FT_SYMLINK;
+            break;
+        case __S_IFSOCK:
+            fcb->type = BTRFS_FT_SOCK;
+            break;
+        default:
+            if (fcb->type == 0)
+                fcb->type = BTRFS_FT_REG_FILE;
     }
 
     // (an empty file can have extents: space that has been allocated beyond its end)
@@ -1649,7 +1663,7 @@ NTSTATUS open_fileref_child(_Requires_lock_held_(_Curr_->tree_lock) _Requires_ex
                 }
             }
 
-            if (dc->type != BTRFS_FT_DIR && !lastpart && !(fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            if (fcb->type != BTRFS_FT_DIR && !lastpart && !(fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT)) {
                 TRACE("passed path including file as subdirectory\n");
                 free_fcb(fcb);
                 return STATUS_OBJECT_PATH_NOT_FOUND;
@@ -1665,6 +1679,8 @@ NTSTATUS open_fileref_child(_Requires_lock_held_(_Curr_->tree_lock) _Requires_ex
             sf2->fcb = fcb;
 
             ExAcquireResourceExclusiveLite(&sf->fcb->nonpaged->dir_children_lock, true);
+
+            dc->type = fcb->type; // (see open_fcb)
 
             if (!dc->fileref) {
                 sf2->parent = (struct _file_ref*)sf;
