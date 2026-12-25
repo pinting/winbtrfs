@@ -188,7 +188,7 @@ image after the test.
 | `2727ad88` | A folder moved into itself (`move x x\y`) hung every program that used the volume, with a processor busy until a reset. | It became its own parent, and building its name never ended. Nothing checked where the new parent is. | F37, F44 |
 | `29a71289` | Each time a program opened a symlink's target through the link, a few hundred bytes of the kernel's memory were gone until the volume was unmounted. A deleted link's structures stayed, too. | open_file2 released the link on failure only. STATUS_REPARSE is a success to NT_SUCCESS, though nothing was opened. | F44 |
 | `f25af523` | Scrub crashed Windows (0x7E) on a RAID5 or RAID6 if a sector couldn't be read in the free space beside a tree block, and that block had to be repaired, too. | The bitmap of the sectors with checksums was only set up for data. For metadata, whatever was on the stack was used. | B29 |
-| `af563d98` | Each try to mount a damaged volume lost kernel memory, and Windows tries again at every access. | A failed mount and an unmount each had their own list of what to free, neither complete. Both use one now. | Code review |
+| `af563d98` | Each try to mount a damaged volume lost kernel memory (200 KB), and Windows tries again at every access. | A failed mount and an unmount each had their own list of what to free, neither complete. Both use one now. | Code review, B30 |
 | `6d83bb91` | After a failed mount of a damaged volume the disk's driver (WinLUKS) couldn't unload until a restart. | The reference that IoCreateStreamFileObject takes on the VPB was only given back by an unmount. | B5, B30 |
 
 ## Wrong results
@@ -278,4 +278,4 @@ image after the test.
 | `1be48c0e` | The space used on each disk was wrong for RAID0, RAID10, RAID5 and RAID6 once a disk had been added. | get_usage took the number of stripes of the first chunk for all chunks of its type. | Code review |
 | `bb138937` | FSCTL_BTRFS_MKNOD refused names of one or two letters. | The request was compared with the padded size of its structure. | B26 |
 | `6cc0ee05` | The streams of a symlink or another reparse point couldn't be opened by name. | The name led to the link's target, also with FILE_OPEN_REPARSE_POINT. | F37 |
-| `86bff8a9` | A program that asked for a stream's name with a short buffer could be told a wrong length for it. | The length was only set if the file's name alone didn't fit. | Static analysis |
+| `86bff8a9` | A program that asked for a file's name with a buffer of 64 KiB or a little more got only a piece of it. With a short one it could be told a wrong length for a stream's name. | The buffer's size was cut to 16 bits, and the length was only set if the file's name alone didn't fit. | Static analysis, F37 |
