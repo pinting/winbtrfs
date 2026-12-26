@@ -4822,6 +4822,9 @@ static NTSTATUS fsctl_set_xattr(device_extension* Vcb, PFILE_OBJECT FileObject, 
     if (datalen < offsetof(btrfs_set_xattr, data[0]) + bsxa->namelen + bsxa->valuelen)
         return STATUS_INVALID_PARAMETER;
 
+    if (bsxa->namelen == 0 || bsxa->namelen > 255) // as Linux and btrfs check have it
+        return STATUS_OBJECT_NAME_INVALID;
+
     if (bsxa->namelen + bsxa->valuelen + sizeof(struct btrfs_header) + sizeof(struct btrfs_item) + sizeof(struct btrfs_dir_item) > Vcb->superblock.nodesize)
         return STATUS_INVALID_PARAMETER;
 
