@@ -3434,6 +3434,12 @@ static bool still_mapped(NTSTATUS Status, PIRP Irp, unsigned int tries) {
     return true;
 }
 
+// Is there nothing left whose size could be set? A file that was deleted while it's open is still one, as for a write: many
+// programs make their temporary files that way. (A stream is a part of its file, and has nothing but its name.)
+static bool is_gone(fcb* fcb, file_ref* fileref) {
+    return fcb->deleted || (fcb->ads && fileref->deleted);
+}
+
 static NTSTATUS set_end_of_file_information(device_extension* Vcb, PIRP Irp, PFILE_OBJECT FileObject, bool advance_only) {
     FILE_END_OF_FILE_INFORMATION* feofi = Irp->AssociatedIrp.SystemBuffer;
     fcb* fcb = FileObject->FsContext;
@@ -3458,7 +3464,7 @@ static NTSTATUS set_end_of_file_information(device_extension* Vcb, PIRP Irp, PFI
 
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
-    if (fileref ? fileref->deleted : fcb->deleted) {
+    if (is_gone(fcb, fileref)) {
         Status = STATUS_FILE_CLOSED;
         goto end;
     }
@@ -3648,7 +3654,7 @@ static NTSTATUS set_allocation_information(device_extension* Vcb, PIRP Irp, PFIL
 
     ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
 
-    if (fileref ? fileref->deleted : fcb->deleted) {
+    if (is_gone(fcb, fileref)) {
         Status = STATUS_FILE_CLOSED;
         goto end;
     }
@@ -4273,7 +4279,7 @@ static NTSTATUS set_valid_data_length_information(device_extension* Vcb, PIRP Ir
         goto end;
     }
 
-    if (fileref ? fileref->deleted : fcb->deleted) {
+    if (is_gone(fcb, fileref)) {
         Status = STATUS_FILE_CLOSED;
         goto end;
     }
