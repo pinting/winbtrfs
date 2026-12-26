@@ -95,7 +95,7 @@ static NTSTATUS query_remove_direct_mount(device_extension* Vcb, PIRP Irp) {
 
     ExAcquireResourceExclusiveLite(&Vcb->fileref_lock, true);
 
-    if (Vcb->root_fileref && Vcb->root_fileref->fcb && (Vcb->root_fileref->open_count > 0 || has_open_children(Vcb->root_fileref)))
+    if (has_open_files(Vcb))
         Status = STATUS_ACCESS_DENIED;
 
     ExReleaseResourceLite(&Vcb->fileref_lock);
@@ -136,7 +136,7 @@ NTSTATUS pnp_query_remove_device(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
-    if (Vcb->root_fileref && Vcb->root_fileref->fcb && (Vcb->root_fileref->open_count > 0 || has_open_children(Vcb->root_fileref))) {
+    if (has_open_files(Vcb)) {
         ExReleaseResourceLite(&Vcb->tree_lock);
         return STATUS_ACCESS_DENIED;
     }

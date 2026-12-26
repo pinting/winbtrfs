@@ -5263,6 +5263,34 @@ static void delete_abandoned(device_extension* Vcb, file_ref* fileref, PIRP Irp)
     free_fileref(fileref);
 }
 
+// Programs that format, check or copy a whole volume count on being alone with it, if they've asked for that.
+static NTSTATUS share_volume(device_extension* Vcb, PFILE_OBJECT FileObject, ACCESS_MASK access, USHORT share) {
+    fcb* fcb = Vcb->volume_fcb;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    ExAcquireResourceSharedLite(&Vcb->tree_lock, true);
+    ExAcquireResourceSharedLite(&Vcb->fileref_lock, true);
+    ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+    if (Vcb->locked)
+        Status = STATUS_ACCESS_DENIED;
+    else if (!(share & (FILE_SHARE_READ | FILE_SHARE_WRITE)) && has_open_files(Vcb))
+        Status = STATUS_SHARING_VIOLATION;
+    else if (fcb->open_count > 0)
+        Status = IoCheckShareAccess(access, share, FileObject, &fcb->share_access, true);
+    else
+        IoSetShareAccess(access, share, FileObject, &fcb->share_access);
+
+    if (NT_SUCCESS(Status))
+        InterlockedIncrement(&fcb->open_count);
+
+    ExReleaseResourceLite(fcb->Header.Resource);
+    ExReleaseResourceLite(&Vcb->fileref_lock);
+    ExReleaseResourceLite(&Vcb->tree_lock);
+
+    return Status;
+}
+
 _Dispatch_type_(IRP_MJ_CREATE)
 _Function_class_(DRIVER_DISPATCH)
 NTSTATUS __stdcall drv_create(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp) {
@@ -5415,6 +5443,12 @@ again:
                                                    IrpSp->Flags & SL_FORCE_ACCESS_CHECK ? UserMode : Irp->RequestorMode);
         ccb->reserving = false;
         ccb->lxss = called_from_lxss();
+
+        Status = share_volume(Vcb, IrpSp->FileObject, ccb->access, IrpSp->Parameters.Create.ShareAccess);
+        if (!NT_SUCCESS(Status)) {
+            ExFreePool(ccb);
+            goto exit;
+        }
 
 #ifdef DEBUG_FCB_REFCOUNTS
         rc = InterlockedIncrement(&Vcb->volume_fcb->refcount);

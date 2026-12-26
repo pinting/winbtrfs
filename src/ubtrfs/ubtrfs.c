@@ -1295,8 +1295,9 @@ static NTSTATUS open_volume(PUNICODE_STRING name, HANDLE* h) {
 
     InitializeObjectAttributes(&attr, name, OBJ_CASE_INSENSITIVE, NULL, NULL);
 
+    // (it's the lock that makes sure nobody else has it open: see lock_volume)
     return NtOpenFile(h, FILE_GENERIC_READ | FILE_GENERIC_WRITE, &attr, &iosb,
-                      FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_ALERT);
+                      FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_ALERT);
 }
 
 static NTSTATUS try_lock(HANDLE h, unsigned int tries, DWORD wait) {

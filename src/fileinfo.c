@@ -451,6 +451,13 @@ bool has_open_children(file_ref* fileref) {
     return false;
 }
 
+// (the volume's own handles aside)
+bool has_open_files(device_extension* Vcb) {
+    file_ref* root = Vcb->root_fileref;
+
+    return root && root->fcb && (root->open_count > 0 || has_open_children(root));
+}
+
 static NTSTATUS duplicate_fcb(fcb* oldfcb, fcb** pfcb) {
     device_extension* Vcb = oldfcb->Vcb;
     fcb* fcb;

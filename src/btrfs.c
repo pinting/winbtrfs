@@ -3136,6 +3136,9 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
             }
         }
 
+        if (fcb == fcb->Vcb->volume_fcb)
+            InterlockedDecrement(&fcb->open_count); // (it has no fileref)
+
         // Every file object's cleanup has to uninitialize its own cache map, not just the last
         // handle's: one left over keeps the shared cache map, and with it the section and its file
         // object, so the last IRP_MJ_CLOSE never comes and the volume can never be torn down.

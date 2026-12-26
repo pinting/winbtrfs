@@ -2577,19 +2577,19 @@ static NTSTATUS lock_volume(device_extension* Vcb, PIRP Irp) {
         return STATUS_DEVICE_NOT_READY;
     }
 
+    if (Vcb->locked) // for one only
+        return Vcb->locked_fileobj == IrpSp->FileObject ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+
     TRACE("locking volume\n");
 
     FsRtlNotifyVolumeEvent(IrpSp->FileObject, FSRTL_VOLUME_LOCK);
-
-    if (Vcb->locked)
-        return STATUS_SUCCESS;
 
     // opens hold tree_lock from their check of Vcb->locked until they count
     ExAcquireResourceExclusiveLite(&Vcb->tree_lock, true);
 
     ExAcquireResourceExclusiveLite(&Vcb->fileref_lock, true);
 
-    if (Vcb->root_fileref && Vcb->root_fileref->fcb && (Vcb->root_fileref->open_count > 0 || has_open_children(Vcb->root_fileref))) {
+    if (has_open_files(Vcb) || Vcb->volume_fcb->open_count > 1) {
         ExReleaseResourceLite(&Vcb->fileref_lock);
         Status = STATUS_ACCESS_DENIED;
         goto end;
