@@ -1633,6 +1633,8 @@ _Function_class_(KSTART_ROUTINE)
 #define COMMIT_IN_A_MOMENT 2
 void commit_soon(device_extension* Vcb, bool closed);
 bool keep_while_mapped(fcb* fcb);
+bool is_unused_orphan(_In_ fcb* fcb);
+void delete_unused_orphan(_In_ file_ref* fileref, _In_opt_ PIRP Irp);
 #define MAX_CACHED_ORPHANS 16 // at a time
 #define MAX_FCBS_FOR_CACHE 50000 // see worth_keeping
 #define SMALL_FILE_SIZE 0x100000

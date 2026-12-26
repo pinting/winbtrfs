@@ -3167,6 +3167,7 @@ static void unshare_file(PFILE_OBJECT FileObject, file_ref* fileref, open_contex
     IoRemoveShareAccess(FileObject, &fileref->fcb->share_access);
     InterlockedDecrement(&fileref->fcb->open_count);
     last = InterlockedDecrement(&fileref->open_count) == 0 && fileref->delete_on_close && !fileref->deleted;
+    last = last || is_unused_orphan(fileref->fcb);
     ExReleaseResourceLite(fileref->fcb->Header.Resource);
 
     if (last)
@@ -5262,6 +5263,7 @@ static void delete_abandoned(device_extension* Vcb, file_ref* fileref, PIRP Irp)
 
     ExReleaseResourceLite(&Vcb->fileref_lock);
 
+    delete_unused_orphan(fileref, Irp);
     free_fileref(fileref);
 }
 

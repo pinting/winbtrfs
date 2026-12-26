@@ -2793,6 +2793,36 @@ static NTSTATUS delete_fileref_fcb(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT
     return STATUS_SUCCESS;
 }
 
+// Whether a file has lost its last name while it was open, and nobody has it open any more. Called with the fcb's lock.
+bool is_unused_orphan(_In_ fcb* fcb) {
+    return !fcb->ads && fcb->inode_item.nlink == 0 && fcb->open_count == 0 && !fcb->deleted && !fcb->Vcb->removing &&
+           fcb != fcb->Vcb->volume_fcb && fcb != fcb->Vcb->dummy_fcb;
+}
+
+// Deletes such a file, if it is one, for those who had it open but get no cleanup. (free_mapped_orphans does if it's mapped.)
+void delete_unused_orphan(_In_ file_ref* fileref, _In_opt_ PIRP Irp) {
+    fcb* fcb = fileref->fcb;
+
+    ExAcquireResourceExclusiveLite(fcb->Header.Resource, true);
+
+    if (is_unused_orphan(fcb) && !keep_while_mapped(fcb)) {
+        LIST_ENTRY rollback;
+        NTSTATUS Status;
+
+        InitializeListHead(&rollback);
+
+        Status = delete_fileref_fcb(fileref, NULL, Irp, &rollback);
+        if (NT_SUCCESS(Status))
+            clear_rollback(&rollback);
+        else {
+            ERR("delete_fileref_fcb returned %08lx\n", Status);
+            do_rollback(fcb->Vcb, &rollback);
+        }
+    }
+
+    ExReleaseResourceLite(fcb->Header.Resource);
+}
+
 /* A deleted file's name has left its folder's lists. It's freed with the fileref, that is with tree_lock held exclusively:
  * fileref_lock may only be held shared here, and then somebody may just have found the name, and be about to open the file.
  * They get the fileref, which is marked as deleted. Its oldutf8 takes over the name if nothing is there yet. */
