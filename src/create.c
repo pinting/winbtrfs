@@ -2783,6 +2783,23 @@ static NTSTATUS file_create2(_In_ PIRP Irp, _Requires_exclusive_lock_held_(_Curr
     return STATUS_SUCCESS;
 }
 
+/* Whether the caller may add something to fcb: a file or folder to a folder, or a stream to a file. Who restores a backup
+ * may with the privilege for it, which the I/O manager has looked at already. */
+static bool may_create_in(fcb* fcb, ACCESS_MASK access, ULONG options, PIRP Irp, NTSTATUS* Status) {
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    ACCESS_STATE* as = IrpSp->Parameters.Create.SecurityContext->AccessState;
+    ACCESS_MASK granted;
+    bool ret;
+
+    SeLockSubjectContext(&as->SubjectSecurityContext);
+    ret = check_file_access(fcb, NULL, &as->SubjectSecurityContext, access,
+                            options & FILE_OPEN_FOR_BACKUP_INTENT ? as->PreviouslyGrantedAccess : 0,
+                            IrpSp->Flags & SL_FORCE_ACCESS_CHECK ? UserMode : Irp->RequestorMode, &granted, Status);
+    SeUnlockSubjectContext(&as->SubjectSecurityContext);
+
+    return ret;
+}
+
 static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_exclusive_lock_held_(_Curr_->fcb_lock) device_extension* Vcb,
                               file_ref** pfileref, file_ref** pparfileref, PUNICODE_STRING fpus, PUNICODE_STRING stream, PIRP Irp,
                               ULONG options, POOL_TYPE pool_type, bool case_sensitive, LIST_ENTRY* rollback) {
@@ -2803,7 +2820,6 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
     traverse_ptr tp;
     dir_child* dc;
     dir_child* existing_dc = NULL;
-    ACCESS_MASK granted_access;
 
     TRACE("fpus = %.*S\n", (int)(fpus->Length / sizeof(WCHAR)), fpus->Buffer);
     TRACE("stream = %.*S\n", (int)(stream->Length / sizeof(WCHAR)), stream->Buffer);
@@ -2842,22 +2858,8 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
 
         RtlCopyMemory(fpus2.Buffer, fpus->Buffer, fpus2.Length);
 
-        SeLockSubjectContext(&IrpSp->Parameters.Create.SecurityContext->AccessState->SubjectSecurityContext);
-
-        ExAcquireResourceSharedLite(parfileref->fcb->Header.Resource, true);
-
-        if (!SeAccessCheck(parfileref->fcb->sd, &IrpSp->Parameters.Create.SecurityContext->AccessState->SubjectSecurityContext,
-                           true, options & FILE_DIRECTORY_FILE ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE, 0, NULL,
-                           IoGetFileObjectGenericMapping(), IrpSp->Flags & SL_FORCE_ACCESS_CHECK ? UserMode : Irp->RequestorMode,
-                           &granted_access, &Status)) {
-            ExReleaseResourceLite(parfileref->fcb->Header.Resource);
-            SeUnlockSubjectContext(&IrpSp->Parameters.Create.SecurityContext->AccessState->SubjectSecurityContext);
+        if (!may_create_in(parfileref->fcb, options & FILE_DIRECTORY_FILE ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE, options, Irp, &Status))
             return Status;
-        }
-
-        ExReleaseResourceLite(parfileref->fcb->Header.Resource);
-
-        SeUnlockSubjectContext(&IrpSp->Parameters.Create.SecurityContext->AccessState->SubjectSecurityContext);
 
         Status = file_create2(Irp, Vcb, &fpus2, parfileref, options, NULL, 0, &newpar, case_sensitive, false, rollback);
 
@@ -2895,22 +2897,10 @@ static NTSTATUS create_stream(_Requires_lock_held_(_Curr_->tree_lock) _Requires_
         return STATUS_ACCESS_DENIED;
     }
 
-    SeLockSubjectContext(&IrpSp->Parameters.Create.SecurityContext->AccessState->SubjectSecurityContext);
-
-    ExAcquireResourceSharedLite(parfileref->fcb->Header.Resource, true);
-
-    if (!made && !SeAccessCheck(parfileref->fcb->sd, &IrpSp->Parameters.Create.SecurityContext->AccessState->SubjectSecurityContext,
-                       true, FILE_WRITE_DATA, 0, NULL, IoGetFileObjectGenericMapping(), IrpSp->Flags & SL_FORCE_ACCESS_CHECK ? UserMode : Irp->RequestorMode,
-                       &granted_access, &Status)) {
-        ExReleaseResourceLite(parfileref->fcb->Header.Resource);
-        SeUnlockSubjectContext(&IrpSp->Parameters.Create.SecurityContext->AccessState->SubjectSecurityContext);
+    if (!made && !may_create_in(parfileref->fcb, FILE_WRITE_DATA, options, Irp, &Status)) {
         free_fileref(parfileref);
         return Status;
     }
-
-    ExReleaseResourceLite(parfileref->fcb->Header.Resource);
-
-    SeUnlockSubjectContext(&IrpSp->Parameters.Create.SecurityContext->AccessState->SubjectSecurityContext);
 
     if ((stream->Length == sizeof(DOSATTRIB) - sizeof(WCHAR) && RtlCompareMemory(stream->Buffer, DOSATTRIB, stream->Length) == stream->Length) ||
         (stream->Length == sizeof(EA) - sizeof(WCHAR) && RtlCompareMemory(stream->Buffer, EA, stream->Length) == stream->Length) ||
@@ -3358,28 +3348,12 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
         // the stream's file, with a reference that is ours to give up (the directory's stays in parfileref)
         free_fileref(streampar);
     } else {
-        ACCESS_MASK granted_access;
-
         Status = check_file_name_valid(&fpus, false, false);
         if (!NT_SUCCESS(Status))
             goto end;
 
-        SeLockSubjectContext(&IrpSp->Parameters.Create.SecurityContext->AccessState->SubjectSecurityContext);
-
-        ExAcquireResourceSharedLite(parfileref->fcb->Header.Resource, true);
-
-        if (!SeAccessCheck(parfileref->fcb->sd, &IrpSp->Parameters.Create.SecurityContext->AccessState->SubjectSecurityContext,
-                           true, options & FILE_DIRECTORY_FILE ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE, 0, NULL,
-                           IoGetFileObjectGenericMapping(), IrpSp->Flags & SL_FORCE_ACCESS_CHECK ? UserMode : Irp->RequestorMode,
-                           &granted_access, &Status)) {
-            ExReleaseResourceLite(parfileref->fcb->Header.Resource);
-            SeUnlockSubjectContext(&IrpSp->Parameters.Create.SecurityContext->AccessState->SubjectSecurityContext);
+        if (!may_create_in(parfileref->fcb, options & FILE_DIRECTORY_FILE ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE, options, Irp, &Status))
             goto end;
-        }
-
-        ExReleaseResourceLite(parfileref->fcb->Header.Resource);
-
-        SeUnlockSubjectContext(&IrpSp->Parameters.Create.SecurityContext->AccessState->SubjectSecurityContext);
 
         if (Irp->AssociatedIrp.SystemBuffer && IrpSp->Parameters.Create.EaLength > 0) {
             ULONG offset;
