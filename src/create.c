@@ -4167,6 +4167,15 @@ static bool is_delete_pending(file_ref* fileref) {
     return false;
 }
 
+static NTSTATUS check_sharing(fcb* fcb, ACCESS_MASK access, USHORT share, PFILE_OBJECT FileObject) {
+    // A program that has mapped the file can write to it when it has closed its handles, too.
+    if (!(share & FILE_SHARE_WRITE) && access & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE | DELETE) &&
+        fcb->type != BTRFS_FT_DIR && MmDoesFileHaveUserWritableReferences(&fcb->nonpaged->segment_object))
+        return STATUS_SHARING_VIOLATION;
+
+    return IoCheckShareAccess(access, share, FileObject, &fcb->share_access, false);
+}
+
 // What FILE_CREATE is told if there is something of that name already.
 static NTSTATUS refuse_to_create(file_ref* fileref, UNICODE_STRING* fn, ULONG options, PIRP Irp) {
     NTSTATUS Status;
@@ -4342,13 +4351,13 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
     is_batch_oplock = FsRtlCurrentBatchOplock(fcb_oplock(fileref->fcb));
 
     if (!is_batch_oplock) {
-        Status = IoCheckShareAccess(shared, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access, false);
+        Status = check_sharing(fileref->fcb, shared, IrpSp->Parameters.Create.ShareAccess, FileObject);
 
         if (Status == STATUS_SHARING_VIOLATION && fFsRtlCurrentOplockH && !(IrpSp->Parameters.Create.Options & FILE_COMPLETE_IF_OPLOCKED))
             is_handle_oplock = fFsRtlCurrentOplockH(fcb_oplock(fileref->fcb));
 
         if (!NT_SUCCESS(Status) && !is_handle_oplock) {
-            TRACE("IoCheckShareAccess failed, returning %08lx\n", Status);
+            TRACE("check_sharing failed, returning %08lx\n", Status);
             goto unlock;
         }
     }
@@ -4400,7 +4409,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
         }
     }
 
-    Status = IoCheckShareAccess(shared, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access, false);
+    Status = check_sharing(fileref->fcb, shared, IrpSp->Parameters.Create.ShareAccess, FileObject);
 
     // (once it's open, it counts with the access that it has)
     if (NT_SUCCESS(Status))
