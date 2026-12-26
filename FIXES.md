@@ -233,6 +233,8 @@ image after the test.
 | `467f4d0b` | Any user could crash Windows (bugcheck 0x3B) by a write to a symlink that had been deleted while it was open. | The write makes a file of the symlink, which marked its directory entry as changed. The next commit deleted the entry a second time, by a name that was freed after the first. | Code review, F37 |
 | `48c14e0a` | On a volume without a free space tree (as Linux made them until 2021), each commit kept kernel memory for good: a piece for every piece of free space in the changed chunks. | The list of what is free, made to be written into the cache, was never freed. | Code review, B32 |
 | `bad1cb7a` | Bugcheck 0x3B when threads listed a folder through the same handle (one for asynchronous I/O). | Each could replace the handle's search pattern: two freed the same one. A mutex of the handle guards it. | F39 |
+| `4e34efa6` | On a busy computer the end of a send could hang for good, also the program that read it. | Whoever asked for more after the last piece waited with the lock held that the sending thread needed to end. | B17 |
+| `49accbc7` | Reading the user and group mappings could go on forever if their registry key was deleted meanwhile. | The loops only ended when there were no more entries, not after other errors. | Code review |
 
 ## Wrong results
 
