@@ -5596,7 +5596,7 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
     bool append = offset.LowPart == FILE_WRITE_TO_END_OF_FILE && offset.HighPart == -1;
     ULONG filter = 0, orig_length = *length;
     old_sizes old;
-    bool grown = false;
+    bool grown = false, write_out = false;
 
     TRACE("(%p, %p, %I64x, %p, %lx, %u, %u)\n", Vcb, FileObject, offset.QuadPart, buf, *length, paging_io, no_cache);
 
@@ -5731,7 +5731,16 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
             goto end;
         }
 
-        CcPurgeCacheSection(FileObject->SectionObjectPointer, &offset, *length, false);
+        // Somebody has mapped this part: its pages stay in memory with the old data, also for whoever maps the file
+        // later. So it's written into them, and from there to the disk.
+        if (!CcPurgeCacheSection(FileObject->SectionObjectPointer, &offset, *length, false)) {
+            // (not while pages are read in: another thread's read of the same page would wait for it, and we for that)
+            ExReleaseResourceLite(fcb->Header.PagingIoResource);
+            paging_lock = false;
+
+            no_cache = false;
+            write_out = true;
+        }
     }
 
     if (!paging_io && !fcb->ads && fcb->type == BTRFS_FT_SYMLINK)
@@ -5859,6 +5868,16 @@ NTSTATUS write_file2(device_extension* Vcb, PIRP Irp, LARGE_INTEGER offset, void
                 Irp->IoStatus.Information = *length;
 
                 note_write_time(fcb, ccb);
+
+                if (write_out) {
+                    IO_STATUS_BLOCK iosb;
+
+                    CcFlushCache(FileObject->SectionObjectPointer, &offset, *length, &iosb);
+                    Status = iosb.Status;
+
+                    if (!NT_SUCCESS(Status))
+                        ERR("CcFlushCache returned %08lx\n", Status);
+                }
             }
         } except (EXCEPTION_EXECUTE_HANDLER) {
             Status = GetExceptionCode();

@@ -438,6 +438,10 @@ static BOOLEAN __stdcall fast_io_write(PFILE_OBJECT FileObject, PLARGE_INTEGER F
     uint64_t start;
     bool ret;
 
+    // it has a cache map since it wrote to a mapped file (see write_file2), and still wants its data on the disk
+    if (FileObject->Flags & FO_NO_INTERMEDIATE_BUFFERING)
+        return false;
+
     FsRtlEnterFileSystem();
 
     if (!ExAcquireResourceSharedLite(&fcb->Vcb->tree_lock, Wait)) {
