@@ -530,7 +530,7 @@ static NTSTATUS clean_space_cache(device_extension* Vcb) {
                 ULONG datalen = (ULONG)sector_align(sizeof(DEVICE_MANAGE_DATA_SET_ATTRIBUTES), sizeof(uint64_t)) + (dev->num_trim_entries * sizeof(DEVICE_DATA_SET_RANGE)), i;
                 PIO_STACK_LOCATION IrpSp;
 
-                stripe->dmdsa = alloc_patiently(PagedPool, datalen);
+                stripe->dmdsa = alloc_patiently(NonPagedPool, datalen); // (as every SystemBuffer: drivers may read it at DISPATCH_LEVEL)
                 if (!stripe->dmdsa) {
                     ERR("out of memory\n");
                     trim_not_sent(&context);
