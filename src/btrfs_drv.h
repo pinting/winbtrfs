@@ -366,6 +366,7 @@ typedef struct {
     void* context;
     KEVENT cleared_event;
     bool cancelling;
+    bool finished; // the thread gives no more data, and buffer_event stays set
     LIST_ENTRY list_entry;
 } send_info;
 

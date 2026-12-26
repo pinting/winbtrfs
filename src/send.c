@@ -3745,12 +3745,12 @@ static void __stdcall send_thread(void* ctx) {
     Status = STATUS_SUCCESS;
 
 end:
-    if (!NT_SUCCESS(Status)) {
-        KeSetEvent(&context->buffer_event, 0, false);
+    if (!NT_SUCCESS(Status) && context->send->ccb)
+        context->send->ccb->send_status = Status;
 
-        if (context->send->ccb)
-            context->send->ccb->send_status = Status;
-    }
+    // Whoever has read the last piece may ask for more before we get the lock, and has it while waiting for us.
+    context->send->finished = true;
+    KeSetEvent(&context->buffer_event, 0, false);
 
     ExAcquireResourceExclusiveLite(&context->Vcb->send_load_lock, true);
 
@@ -4079,6 +4079,7 @@ NTSTATUS send_subvol(device_extension* Vcb, void* data, ULONG datalen, PFILE_OBJ
     ccb->send_status = STATUS_SUCCESS;
 
     send->cancelling = false;
+    send->finished = false;
 
     InterlockedIncrement(&Vcb->running_sends);
 
@@ -4160,6 +4161,12 @@ NTSTATUS read_send_buffer(device_extension* Vcb, PFILE_OBJECT FileObject, void* 
 
     KeWaitForSingleObject(&context->buffer_event, Executive, KernelMode, false, NULL);
 
+    if (ccb->send->finished && context->datalen == 0) {
+        Status = !NT_SUCCESS(ccb->send_status) ? ccb->send_status : STATUS_END_OF_FILE;
+        ExReleaseResourceLite(&Vcb->send_load_lock);
+        return Status;
+    }
+
     if (datalen == 0) {
         ExReleaseResourceLite(&Vcb->send_load_lock);
         return STATUS_SUCCESS;
@@ -4178,6 +4185,10 @@ NTSTATUS read_send_buffer(device_extension* Vcb, PFILE_OBJECT FileObject, void* 
 
         // This has to be inside the lock: after an error, the thread doesn't wait for us, and frees both.
         KeClearEvent(&context->buffer_event);
+
+        if (ccb->send->finished) // (it may have been set just before we cleared it)
+            KeSetEvent(&context->buffer_event, 0, false);
+
         KeSetEvent(&ccb->send->cleared_event, 0, false);
 
         ExReleaseResourceLite(&Vcb->send_load_lock);
