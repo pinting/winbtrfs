@@ -1748,6 +1748,7 @@ NTSTATUS add_changed_extent_ref(chunk* c, uint64_t address, uint64_t size,
                                 uint32_t count, bool no_csum, LIST_ENTRY* rollback);
 NTSTATUS find_extent_shared_tree_refcount(device_extension* Vcb, uint64_t address, uint64_t parent, uint64_t* count, PIRP Irp);
 NTSTATUS find_extent_shared_data_refcount(device_extension* Vcb, uint64_t address, uint64_t parent, uint32_t* count, PIRP Irp);
+NTSTATUS insert_data_ref(device_extension* Vcb, uint64_t address, struct btrfs_extent_data_ref* edr, PIRP Irp);
 uint64_t get_extent_data_ref_hash2(uint64_t root, uint64_t objid, uint64_t offset);
 changed_extent* get_changed_extent_item(chunk* c, uint64_t address, uint64_t size,
                                         bool no_csum);

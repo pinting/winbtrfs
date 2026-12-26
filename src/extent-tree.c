@@ -28,6 +28,90 @@ uint64_t get_extent_data_ref_hash2(uint64_t root, uint64_t objid, uint64_t offse
     return ((uint64_t)high_crc << 31) ^ (uint64_t)low_crc;
 }
 
+/* A file's reference to an extent that doesn't fit into the extent's item has one of its own, whose key is a hash. Another
+ * reference to the same extent can have the same hash, among the thousands that deduplication makes: that one has the next
+ * offset that was free, as Linux does it. So it's what is in the item that says whose it is. If there is none for this
+ * reference, *place is the offset for a new one. */
+#define MAX_SAME_HASH 64
+
+static NTSTATUS find_data_ref(device_extension* Vcb, uint64_t address, uint64_t root, uint64_t inode, uint64_t offset,
+                              traverse_ptr* tp, bool* found, uint64_t* place, PIRP Irp) {
+    uint64_t hash = get_extent_data_ref_hash2(root, inode, offset);
+    struct btrfs_key searchkey;
+    NTSTATUS Status;
+
+    *found = false;
+    *place = hash;
+
+    searchkey.objectid = address;
+    searchkey.type = BTRFS_EXTENT_DATA_REF_KEY;
+    searchkey.offset = hash;
+
+    Status = find_item(Vcb, Vcb->extent_root, tp, &searchkey, false, Irp);
+    if (!NT_SUCCESS(Status)) {
+        ERR("error - find_item returned %08lx\n", Status);
+        return Status;
+    }
+
+    while (true) {
+        const struct btrfs_key* key = &tp->item->key;
+        bool end;
+
+        if (keycmp(tp->item->key, searchkey) != -1) { // (find_item gives the item before, if there is none)
+            struct btrfs_extent_data_ref* edr = (struct btrfs_extent_data_ref*)tp->item->data;
+
+            if (key->objectid != address || key->type != BTRFS_EXTENT_DATA_REF_KEY || key->offset - hash >= MAX_SAME_HASH)
+                return STATUS_SUCCESS;
+
+            if (tp->item->size < sizeof(struct btrfs_extent_data_ref)) {
+                ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n", key->objectid, key->type, key->offset,
+                    tp->item->size, sizeof(struct btrfs_extent_data_ref));
+                return STATUS_INTERNAL_ERROR;
+            }
+
+            if (edr->root == root && edr->objectid == inode && edr->offset == offset) {
+                *found = true;
+                return STATUS_SUCCESS;
+            }
+
+            if (key->offset == *place)
+                (*place)++;
+        }
+
+        Status = advance_item(Vcb, tp, &end, Irp);
+        if (!NT_SUCCESS(Status))
+            return Status;
+
+        if (end)
+            return STATUS_SUCCESS;
+    }
+}
+
+// Adds an item for a reference that has none yet (see find_data_ref). It takes edr over if it succeeds.
+NTSTATUS insert_data_ref(device_extension* Vcb, uint64_t address, struct btrfs_extent_data_ref* edr, PIRP Irp) {
+    traverse_ptr tp;
+    uint64_t place;
+    bool found;
+    NTSTATUS Status;
+
+    Status = find_data_ref(Vcb, address, edr->root, edr->objectid, edr->offset, &tp, &found, &place, Irp);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    if (found) {
+        ERR("extent %I64x has a reference by root %I64x, inode %I64x, offset %I64x already\n", address, edr->root,
+            edr->objectid, edr->offset);
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    Status = insert_tree_item(Vcb, Vcb->extent_root, address, BTRFS_EXTENT_DATA_REF_KEY, place, edr,
+                              sizeof(struct btrfs_extent_data_ref), NULL, Irp);
+    if (!NT_SUCCESS(Status))
+        ERR("insert_tree_item returned %08lx\n", Status);
+
+    return Status;
+}
+
 NTSTATUS increase_extent_refcount_data(device_extension* Vcb, uint64_t address, uint64_t size, uint64_t root, uint64_t inode, uint64_t offset, uint32_t refcount, PIRP Irp) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
@@ -284,24 +368,15 @@ NTSTATUS increase_extent_refcount_data(device_extension* Vcb, uint64_t address, 
 
     if (inline_rc != ei->refs) {
         traverse_ptr tp2;
+        uint64_t place;
+        bool found;
 
-        searchkey.objectid = address;
-        searchkey.type = BTRFS_EXTENT_DATA_REF_KEY;
-        searchkey.offset = hash;
-
-        Status = find_item(Vcb, Vcb->extent_root, &tp2, &searchkey, false, Irp);
-        if (!NT_SUCCESS(Status)) {
-            ERR("error - find_item returned %08lx\n", Status);
+        Status = find_data_ref(Vcb, address, root, inode, offset, &tp2, &found, &place, Irp);
+        if (!NT_SUCCESS(Status))
             return Status;
-        }
 
-        if (!keycmp(tp2.item->key, searchkey)) {
+        if (found) {
             struct btrfs_extent_data_ref* edr2;
-
-            if (tp2.item->size < sizeof(struct btrfs_extent_data_ref)) {
-                ERR("(%I64x,%x,%I64x) was %x bytes, expecting %Ix\n", tp2.item->key.objectid, tp2.item->key.type, tp2.item->key.offset, tp2.item->size, sizeof(struct btrfs_extent_data_ref));
-                return STATUS_INTERNAL_ERROR;
-            }
 
             data2 = alloc_patiently(PagedPool, tp2.item->size);
             if (!data2) {
@@ -366,11 +441,10 @@ NTSTATUS increase_extent_refcount_data(device_extension* Vcb, uint64_t address, 
     data2->offset = offset;
     data2->count = refcount;
 
-    Status = insert_tree_item(Vcb, Vcb->extent_root, address, BTRFS_EXTENT_DATA_REF_KEY,
-                              hash, data2, sizeof(struct btrfs_extent_data_ref),
-                              NULL, Irp);
+    Status = insert_data_ref(Vcb, address, data2, Irp);
     if (!NT_SUCCESS(Status)) {
-        ERR("insert_tree_item returned %08lx\n", Status);
+        ERR("insert_data_ref returned %08lx\n", Status);
+        ExFreePool(data2);
         return Status;
     }
 
@@ -1387,6 +1461,9 @@ NTSTATUS decrease_extent_refcount_data(device_extension* Vcb, uint64_t address,
     uint64_t inline_rc;
     uint8_t* ptr;
     struct btrfs_extent_data_ref* sectedr;
+    struct btrfs_extent_item* newei;
+    uint64_t place;
+    bool found;
 
     searchkey.objectid = address;
     searchkey.type = BTRFS_EXTENT_ITEM_KEY;
@@ -1487,7 +1564,6 @@ NTSTATUS decrease_extent_refcount_data(device_extension* Vcb, uint64_t address,
 
                 if (sectedr->root == root && sectedr->objectid == inode && sectedr->offset == offset) {
                     uint16_t neweilen;
-                    struct btrfs_extent_item* newei;
 
                     if (ei->refs == refcount) {
                         Status = delete_tree_item(Vcb, &tp);
@@ -1582,64 +1658,22 @@ NTSTATUS decrease_extent_refcount_data(device_extension* Vcb, uint64_t address,
         return STATUS_INTERNAL_ERROR;
     }
 
-    searchkey.objectid = address;
-    searchkey.type = BTRFS_EXTENT_DATA_REF_KEY;
-    searchkey.offset = get_extent_data_ref_hash2(root, inode, offset);
-
-    Status = find_item(Vcb, Vcb->extent_root, &tp2, &searchkey, false, Irp);
-    if (!NT_SUCCESS(Status)) {
-        ERR("error - find_item returned %08lx\n", Status);
+    Status = find_data_ref(Vcb, address, root, inode, offset, &tp2, &found, &place, Irp);
+    if (!NT_SUCCESS(Status))
         return Status;
-    }
 
-    if (keycmp(tp2.item->key, searchkey)) {
-        ERR("(%I64x,%x,%I64x) not found\n", tp2.item->key.objectid,
-            tp2.item->key.type, tp2.item->key.offset);
-        return STATUS_INTERNAL_ERROR;
-    }
-
-    if (tp2.item->size < sizeof(struct btrfs_extent_data_ref)) {
-        ERR("(%I64x,%x,%I64x) was %u bytes, expected at least %Iu\n",
-            tp2.item->key.objectid, tp2.item->key.type, tp2.item->key.offset,
-            tp2.item->size, sizeof(struct btrfs_extent_data_ref));
-
+    if (!found) {
+        ERR("extent %I64x has no reference by root %I64x, inode %I64x, offset %I64x\n", address, root, inode, offset);
         return STATUS_INTERNAL_ERROR;
     }
 
     sectedr = (struct btrfs_extent_data_ref*)tp2.item->data;
 
-    if (sectedr->root == root && sectedr->objectid == inode && sectedr->offset == offset) {
-        struct btrfs_extent_item* newei;
-
-        if (ei->refs == refcount) {
-            Status = delete_tree_item(Vcb, &tp);
-            if (!NT_SUCCESS(Status)) {
-                ERR("delete_tree_item returned %08lx\n", Status);
-                return Status;
-            }
-
-            Status = delete_tree_item(Vcb, &tp2);
-            if (!NT_SUCCESS(Status)) {
-                ERR("delete_tree_item returned %08lx\n", Status);
-                return Status;
-            }
-
-            if (!superseded) {
-                Status = add_checksum_entry(Vcb, address,
-                                            (ULONG)(size >> Vcb->sector_shift),
-                                            NULL, Irp);
-                if (!NT_SUCCESS(Status))
-                    return Status;
-            }
-
-            return STATUS_SUCCESS;
-        }
-
-        if (sectedr->count < refcount) {
-            ERR("error - extent section has refcount %x, trying to reduce by %x\n",
-                sectedr->count, refcount);
-
-            return STATUS_INTERNAL_ERROR;
+    if (ei->refs == refcount) {
+        Status = delete_tree_item(Vcb, &tp);
+        if (!NT_SUCCESS(Status)) {
+            ERR("delete_tree_item returned %08lx\n", Status);
+            return Status;
         }
 
         Status = delete_tree_item(Vcb, &tp2);
@@ -1648,55 +1682,75 @@ NTSTATUS decrease_extent_refcount_data(device_extension* Vcb, uint64_t address,
             return Status;
         }
 
-        if (sectedr->count > refcount) {
-            struct btrfs_extent_data_ref* newedr = alloc_patiently(PagedPool, tp2.item->size);
-            if (!newedr) {
-                ERR("out of memory\n");
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-
-            RtlCopyMemory(newedr, sectedr, tp2.item->size);
-
-            newedr->count -= refcount;
-
-            Status = insert_tree_item(Vcb, Vcb->extent_root, tp2.item->key.objectid,
-                                      tp2.item->key.type, tp2.item->key.offset,
-                                      newedr, tp2.item->size, NULL, Irp);
-            if (!NT_SUCCESS(Status)) {
-                ERR("insert_tree_item returned %08lx\n", Status);
+        if (!superseded) {
+            Status = add_checksum_entry(Vcb, address,
+                                        (ULONG)(size >> Vcb->sector_shift),
+                                        NULL, Irp);
+            if (!NT_SUCCESS(Status))
                 return Status;
-            }
         }
 
-        newei = alloc_patiently(PagedPool, tp.item->size);
-        if (!newei) {
+        return STATUS_SUCCESS;
+    }
+
+    if (sectedr->count < refcount) {
+        ERR("error - extent section has refcount %x, trying to reduce by %x\n",
+            sectedr->count, refcount);
+
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    Status = delete_tree_item(Vcb, &tp2);
+    if (!NT_SUCCESS(Status)) {
+        ERR("delete_tree_item returned %08lx\n", Status);
+        return Status;
+    }
+
+    if (sectedr->count > refcount) {
+        struct btrfs_extent_data_ref* newedr = alloc_patiently(PagedPool, tp2.item->size);
+        if (!newedr) {
             ERR("out of memory\n");
             return STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        RtlCopyMemory(newei, tp.item->data, tp.item->size);
+        RtlCopyMemory(newedr, sectedr, tp2.item->size);
 
-        newei->refs -= refcount;
+        newedr->count -= refcount;
 
-        Status = delete_tree_item(Vcb, &tp);
-        if (!NT_SUCCESS(Status)) {
-            ERR("delete_tree_item returned %08lx\n", Status);
-            return Status;
-        }
-
-        Status = insert_tree_item(Vcb, Vcb->extent_root, tp.item->key.objectid,
-                                  tp.item->key.type, tp.item->key.offset, newei,
-                                  tp.item->size, NULL, Irp);
+        Status = insert_tree_item(Vcb, Vcb->extent_root, tp2.item->key.objectid,
+                                  tp2.item->key.type, tp2.item->key.offset,
+                                  newedr, tp2.item->size, NULL, Irp);
         if (!NT_SUCCESS(Status)) {
             ERR("insert_tree_item returned %08lx\n", Status);
             return Status;
         }
-
-        return STATUS_SUCCESS;
-    } else {
-        ERR("error - hash collision?\n");
-        return STATUS_INTERNAL_ERROR;
     }
+
+    newei = alloc_patiently(PagedPool, tp.item->size);
+    if (!newei) {
+        ERR("out of memory\n");
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlCopyMemory(newei, tp.item->data, tp.item->size);
+
+    newei->refs -= refcount;
+
+    Status = delete_tree_item(Vcb, &tp);
+    if (!NT_SUCCESS(Status)) {
+        ERR("delete_tree_item returned %08lx\n", Status);
+        return Status;
+    }
+
+    Status = insert_tree_item(Vcb, Vcb->extent_root, tp.item->key.objectid,
+                              tp.item->key.type, tp.item->key.offset, newei,
+                              tp.item->size, NULL, Irp);
+    if (!NT_SUCCESS(Status)) {
+        ERR("insert_tree_item returned %08lx\n", Status);
+        return Status;
+    }
+
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS decrease_extent_refcount_shared_data(device_extension* Vcb, uint64_t address,
@@ -2561,7 +2615,8 @@ static NTSTATUS find_extent_data_refcount(device_extension* Vcb, uint64_t addres
     NTSTATUS Status;
     struct btrfs_key searchkey;
     traverse_ptr tp;
-    uint64_t inline_rc;
+    uint64_t inline_rc, place;
+    bool found;
 
     *count = 0;
 
@@ -2655,26 +2710,12 @@ static NTSTATUS find_extent_data_refcount(device_extension* Vcb, uint64_t addres
             return STATUS_SUCCESS;
     }
 
-    searchkey.objectid = address;
-    searchkey.type = BTRFS_EXTENT_DATA_REF_KEY;
-    searchkey.offset = get_extent_data_ref_hash2(root, objid, offset);
+    Status = find_data_ref(Vcb, address, root, objid, offset, &tp, &found, &place, Irp);
 
-    Status = find_item(Vcb, Vcb->extent_root, &tp, &searchkey, false, Irp);
-    if (!NT_SUCCESS(Status)) {
-        ERR("error - find_item returned %08lx\n", Status);
-        return Status;
-    }
-
-    if (!keycmp(searchkey, tp.item->key)) {
-        if (tp.item->size < sizeof(struct btrfs_extent_data_ref)) {
-            ERR("(%I64x,%x,%I64x) has size %u, not %Iu as expected\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, sizeof(struct btrfs_extent_data_ref));
-            return STATUS_INTERNAL_ERROR;
-        }
-
+    if (NT_SUCCESS(Status) && found)
         *count = ((struct btrfs_extent_data_ref*)tp.item->data)->count;
-    }
 
-    return STATUS_SUCCESS;
+    return Status;
 }
 
 NTSTATUS get_extent_refcount(device_extension* Vcb, uint64_t address, uint64_t size, uint64_t* rc, PIRP Irp) {

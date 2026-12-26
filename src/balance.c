@@ -1600,6 +1600,24 @@ fail:
     return Status;
 }
 
+/* The order of references in the extent tree: by type, then backwards by hash. Those of the same hash are in order, too, so that
+ * what one file has in several leaves comes together and becomes one reference. */
+static bool ref_comes_before(const data_reloc_ref* ref, const data_reloc_ref* ref2) {
+    if (ref->type != ref2->type)
+        return ref->type < ref2->type;
+
+    if (ref->hash != ref2->hash || ref->type != BTRFS_EXTENT_DATA_REF_KEY)
+        return ref->hash > ref2->hash;
+
+    if (ref->edr.root != ref2->edr.root)
+        return ref->edr.root > ref2->edr.root;
+
+    if (ref->edr.objectid != ref2->edr.objectid)
+        return ref->edr.objectid > ref2->edr.objectid;
+
+    return ref->edr.offset > ref2->edr.offset;
+}
+
 static void sort_data_reloc_refs(data_reloc* dr) {
     LIST_ENTRY newlist, *le;
 
@@ -1623,7 +1641,7 @@ static void sort_data_reloc_refs(data_reloc* dr) {
         while (le != &newlist) {
             data_reloc_ref* ref2 = CONTAINING_RECORD(le, data_reloc_ref, list_entry);
 
-            if (ref->type < ref2->type || (ref->type == ref2->type && ref->hash > ref2->hash)) {
+            if (ref_comes_before(ref, ref2)) {
                 InsertHeadList(le->Blink, &ref->list_entry);
                 inserted = true;
                 break;
@@ -1778,12 +1796,10 @@ static NTSTATUS add_data_reloc_extent_item(_Requires_exclusive_lock_held_(_Curr_
 
                     RtlCopyMemory(edr, &ref->edr, sizeof(struct btrfs_extent_data_ref));
 
-                    Status = insert_tree_item(Vcb, Vcb->extent_root, dr->new_address,
-                                              BTRFS_EXTENT_DATA_REF_KEY, ref->hash, edr,
-                                              sizeof(struct btrfs_extent_data_ref),
-                                              NULL, NULL);
+                    Status = insert_data_ref(Vcb, dr->new_address, edr, NULL);
                     if (!NT_SUCCESS(Status)) {
-                        ERR("insert_tree_item returned %08lx\n", Status);
+                        ERR("insert_data_ref returned %08lx\n", Status);
+                        ExFreePool(edr);
                         return Status;
                     }
 
