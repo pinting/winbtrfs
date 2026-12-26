@@ -22,10 +22,9 @@
 #include <ntddscsi.h>
 #include <ntddstor.h>
 
-/* cf. __MAX_CSUM_ITEMS in Linux - it needs sizeof(struct btrfs_item) bytes free
- * so it can do a split. Linux tries to get it so a run will fit in a
- * sector, but the MAX_CSUM_ITEMS logic is wrong... */
-#define MAX_CSUM_SIZE (4096 - sizeof(struct btrfs_header) - (2 * sizeof(struct btrfs_item)))
+/* The checksums in one item: as many as btrfs check allows in a node of 4 KiB, the smallest there is, and in larger ones,
+ * too. Of the room for them, one is left out. */
+#define MAX_CSUM_ITEMS(csum_size) ((4096 - sizeof(struct btrfs_header) - (2 * sizeof(struct btrfs_item))) / (csum_size) - 1)
 
 // #define DEBUG_WRITE_LOOPS
 
@@ -2836,7 +2835,7 @@ NTSTATUS add_checksum_entry(device_extension* Vcb, uint64_t address, ULONG lengt
             void* data = csum;
 
             do {
-                uint16_t il = (uint16_t)min(length2, MAX_CSUM_SIZE / Vcb->csum_size);
+                uint16_t il = (uint16_t)min(length2, MAX_CSUM_ITEMS(Vcb->csum_size));
 
                 void* checksums = alloc_patiently(PagedPool, il * Vcb->csum_size);
                 if (!checksums) {
@@ -2986,10 +2985,7 @@ NTSTATUS add_checksum_entry(device_extension* Vcb, uint64_t address, ULONG lengt
                 uint64_t off;
                 void* data;
 
-                if (runlength * Vcb->csum_size > MAX_CSUM_SIZE)
-                    rl = (uint16_t)(MAX_CSUM_SIZE / Vcb->csum_size);
-                else
-                    rl = (uint16_t)runlength;
+                rl = (uint16_t)min(runlength, MAX_CSUM_ITEMS(Vcb->csum_size));
 
                 data = alloc_patiently(PagedPool, Vcb->csum_size * rl);
                 if (!data) {
