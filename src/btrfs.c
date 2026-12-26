@@ -6213,7 +6213,9 @@ exit:
     return Status;
 }
 
-void do_shutdown(PIRP Irp) {
+/* All volumes are dismounted. When Windows goes down, the devices stay: it sends its power requests to all of them after
+ * this, and stopped (bugcheck 0xA0) when it got to volsnap's device, which is attached to our volume device. */
+void do_shutdown(PIRP Irp, bool unloading) {
     device_extension* Vcb;
     bus_device_extension* bde;
 
@@ -6273,7 +6275,8 @@ void do_shutdown(PIRP Irp) {
                 IoReleaseVpbSpinLock(irql);
             }
 
-            if (InterlockedDecrement(&vde->open_count) == 0)
+            // (otherwise our count stays, so that no close frees it)
+            if (unloading && InterlockedDecrement(&vde->open_count) == 0)
                 free_vol(vde);
         }
 
@@ -6318,6 +6321,9 @@ void do_shutdown(PIRP Irp) {
         notification_entry = NULL;
     }
 
+    if (!unloading)
+        return;
+
     bde = busobj->DeviceExtension;
 
     if (bde->attached_device)
@@ -6347,7 +6353,7 @@ static NTSTATUS __stdcall drv_shutdown(_In_ PDEVICE_OBJECT DeviceObject, _In_ PI
 
     Status = STATUS_SUCCESS;
 
-    do_shutdown(Irp);
+    do_shutdown(Irp, false);
 
 end:
     Irp->IoStatus.Status = Status;
