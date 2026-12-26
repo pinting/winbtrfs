@@ -343,6 +343,23 @@ static NTSTATUS set_disposition_information(device_extension* Vcb, PIRP Irp, PFI
 
     TRACE("changing delete_on_close to %s for fcb %p\n", flags & FILE_DISPOSITION_DELETE ? "true" : "false", fcb);
 
+    // somebody else has deleted it, with POSIX semantics
+    if (fileref->deleted || fcb->deleted) {
+        bool with_its_file = fcb->ads && fileref->parent && fileref->parent->deleted;
+
+        // (a stream that goes with its file can't be kept, but NTFS doesn't say so)
+        Status = with_its_file && !(flags & FILE_DISPOSITION_DELETE) ? STATUS_SUCCESS : STATUS_FILE_DELETED;
+        goto end;
+    }
+
+    // it stays: nothing below is against that
+    if (!(flags & FILE_DISPOSITION_DELETE)) {
+        fileref->delete_on_close = false;
+        FileObject->DeletePending = false;
+        Status = STATUS_SUCCESS;
+        goto end;
+    }
+
     if (fcb->ads) {
         if (fileref->parent)
             atts = fileref->parent->fcb->atts;
