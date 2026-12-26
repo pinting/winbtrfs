@@ -31,6 +31,7 @@ image after the test.
 | `631132dc` | A file with a small beginning and space allocated behind it could grow, and writing to it then went over the end of a buffer (bugcheck 0x50). Creating a file with a small allocation size gave one with that many zeros in it. | An inline extent was taken for a file's only one, which nothing ensured. One function decides now whether data may be inline, and older files are converted before they change. | F45 |
 | `0de0963e` | A read or write with a bad buffer crashed Windows (bugcheck 0x44, sometimes 0xC2). | If such a request couldn't be queued, it was completed at once and its status returned, though it had been marked as pending: Windows finished it twice. | F45 |
 | `7a5ff3ea` | A program could empty a file (CREATE_ALWAYS with GENERIC_READ) that another had open without sharing it for writing. | Only the access that was asked for was checked against the others' sharing. | F15 (create_share_test), F37 |
+| `f90f3997` | A crafted volume with the old free space cache could have kernel memory read and changed beyond the end of a buffer. | How many entries and bitmaps the cache has was taken from the disk and not compared with the size of the file. | Code review |
 
 ## Data loss and corruption
 
@@ -135,6 +136,9 @@ image after the test.
 | `be27318f` | A program that wants nobody to write to a file while it reads it, such as for a backup, got one that another program could still change through a view. | Windows leaves it to the file system to look for views whose handles are closed. | F14 (user mappings), F37 |
 | `deaf0c32` | Any program could give a file an extended attribute with a name longer than Btrfs allows. btrfs check: "overlong xattr name". | Only the name's and value's length together was checked. | F45 |
 | `26a98df4` | Two programs that format, check or write to a whole volume could work on it at the same time: both could open it for themselves alone, and both could lock it. | Handles of the volume weren't counted nor checked against each other, and a lock was granted if there was one already. | F14 (OpenVolumeTest), F37 |
+| `d05f1527` | On a volume with much deduplicated data or many reflink copies, a commit could fail and leave the volume read-only, or record wrong reference counts (btrfs check: "referencer count mismatch"). | The references to an extent have a hash of 32 bits as their key. Two with the same one were taken for one. Linux gives the second one the next free key. | Code review, B31 |
+| `4c487777` | A write that couldn't read the references of an extent went on, and the next commit recorded a wrong count. | The lookup said 0 both for no references and for a failed read. | Code review |
+| `cae81d5d` | On a nearly full volume without a free space tree, space in use could be taken for free. | If there was no room for one chunk's cache, none was written, and it was forgotten which ones were outdated. The next commit declared all of them valid. | Code review |
 
 ## Crashes and hangs
 
@@ -227,6 +231,7 @@ image after the test.
 | `6e497e47` | Windows crashed (bugcheck 0xA0, INTERNAL_POWER_ERROR) at each restart with a mounted Btrfs volume. | At a shutdown the driver deleted its devices as if it were unloaded, but Windows sends power requests to all devices after that. They stay now. | F7 (restart with mounted volumes) |
 | `0b528a24` | Any user could crash Windows (bugcheck 0x3B): open a file that has two names, delete the one it was opened by, and link it over the other one. | The other name was deleted first, though it was the same file's. That left the file without any name, and the first one's directory entry, which was gone, was read for the list of names. | F45 (random requests of a standard user), F37 |
 | `467f4d0b` | Any user could crash Windows (bugcheck 0x3B) by a write to a symlink that had been deleted while it was open. | The write makes a file of the symlink, which marked its directory entry as changed. The next commit deleted the entry a second time, by a name that was freed after the first. | Code review, F37 |
+| `48c14e0a` | On a volume without a free space tree (as Linux made them until 2021), each commit kept kernel memory for good: a piece for every piece of free space in the changed chunks. | The list of what is free, made to be written into the cache, was never freed. | Code review, B32 |
 
 ## Wrong results
 
