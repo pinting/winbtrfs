@@ -232,6 +232,7 @@ image after the test.
 | `0b528a24` | Any user could crash Windows (bugcheck 0x3B): open a file that has two names, delete the one it was opened by, and link it over the other one. | The other name was deleted first, though it was the same file's. That left the file without any name, and the first one's directory entry, which was gone, was read for the list of names. | F45 (random requests of a standard user), F37 |
 | `467f4d0b` | Any user could crash Windows (bugcheck 0x3B) by a write to a symlink that had been deleted while it was open. | The write makes a file of the symlink, which marked its directory entry as changed. The next commit deleted the entry a second time, by a name that was freed after the first. | Code review, F37 |
 | `48c14e0a` | On a volume without a free space tree (as Linux made them until 2021), each commit kept kernel memory for good: a piece for every piece of free space in the changed chunks. | The list of what is free, made to be written into the cache, was never freed. | Code review, B32 |
+| `bad1cb7a` | Bugcheck 0x3B when threads listed a folder through the same handle (one for asynchronous I/O). | Each could replace the handle's search pattern: two freed the same one. A mutex of the handle guards it. | F39 |
 
 ## Wrong results
 
