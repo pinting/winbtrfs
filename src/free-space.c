@@ -1446,7 +1446,7 @@ NTSTATUS allocate_cache(device_extension* Vcb, bool* changed, PIRP Irp) {
     while (le != &Vcb->chunks) {
         chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
 
-        if (c->space_changed && c->chunk_item->length >= 0x6400000) { // 100MB
+        if ((c->space_changed || c->cache_outdated) && c->chunk_item->length >= 0x6400000) { // 100MB
             bool b;
 
             acquire_chunk_lock(c, Vcb);
@@ -2537,7 +2537,7 @@ NTSTATUS update_chunk_caches(device_extension* Vcb, PIRP Irp) {
     while (le != &Vcb->chunks) {
         c = CONTAINING_RECORD(le, chunk, list_entry);
 
-        if (c->space_changed && c->chunk_item->length >= 0x6400000) { // 100MB
+        if ((c->space_changed || c->cache_outdated) && c->chunk_item->length >= 0x6400000) { // 100MB
             acquire_chunk_lock(c, Vcb);
             Status = update_chunk_cache(Vcb, c, &now, &batchlist, Irp);
             release_chunk_lock(c, Vcb);

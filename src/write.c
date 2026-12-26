@@ -1133,6 +1133,7 @@ static NTSTATUS alloc_chunk2(device_extension* Vcb, uint64_t flags, chunk** pc, 
     c->cache_loaded = true;
     c->changed = false;
     c->space_changed = false;
+    c->cache_outdated = false;
     c->using_fst_bitmaps = false;
     c->balance_num = 0;
 

@@ -595,6 +595,7 @@ typedef struct {
     bool cache_loaded;
     bool changed;
     bool space_changed;
+    bool cache_outdated; // the free space cache on the disk is from before the last change
     bool using_fst_bitmaps;
     bool space_given_back; // of a dropped chunk, see release_dropped_chunks
     uint64_t last_alloc;

@@ -8492,6 +8492,14 @@ static NTSTATUS do_write2(device_extension* Vcb, PIRP Irp) {
 
     release_dropped_chunks(Vcb);
 
+    // If there was no room for one chunk's cache, none was written. The next commit that has room makes all caches valid,
+    // so it has to write these too, whether it changes the chunks or not.
+    for (le = Vcb->chunks.Flink; le != &Vcb->chunks; le = le->Flink) {
+        chunk* c = CONTAINING_RECORD(le, chunk, list_entry);
+
+        c->cache_outdated = no_cache && (c->cache_outdated || c->space_changed);
+    }
+
     Status = clean_space_cache(Vcb);
     if (!NT_SUCCESS(Status))
         goto end;
