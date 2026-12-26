@@ -3930,7 +3930,7 @@ static NTSTATUS set_link_information(device_extension* Vcb, PIRP Irp, PFILE_OBJE
             if (!(flags & FILE_LINK_REPLACE_IF_EXISTS)) {
                 Status = STATUS_OBJECT_NAME_COLLISION;
                 goto end;
-            } else if (fileref == oldfileref) { // it's there already
+            } else if (oldfileref->fcb == fcb) { // it's there already (and might be the only name the file has left)
                 if (related) {
                     free_fileref(related);
                     related = NULL;
