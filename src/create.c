@@ -4122,6 +4122,71 @@ static void __stdcall oplock_complete(PVOID Context, PIRP Irp) {
     KeSetEvent(&ctx->event, 0, false);
 }
 
+static bool is_link(fcb* fcb) {
+    return fcb->type == BTRFS_FT_SYMLINK || fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT;
+}
+
+// Has Windows go on where the link leads: STATUS_REPARSE, unless the link can't be read.
+static NTSTATUS follow_link(fcb* fcb, UNICODE_STRING* fn, PIRP Irp) {
+    REPARSE_DATA_BUFFER* data;
+    NTSTATUS Status;
+
+    /* How reparse points work from the point of view of the filesystem appears to
+     * undocumented. When returning STATUS_REPARSE, MSDN encourages us to return
+     * IO_REPARSE in Irp->IoStatus.Information, but that means we have to do our own
+     * translation. If we instead return the reparse tag in Information, and store
+     * a pointer to the reparse data buffer in Irp->Tail.Overlay.AuxiliaryBuffer,
+     * IopSymlinkProcessReparse will do the translation for us. */
+
+    ExAcquireResourceSharedLite(fcb->Header.Resource, true);
+    Status = get_reparse_block(fcb, (uint8_t**)&data);
+    ExReleaseResourceLite(fcb->Header.Resource);
+
+    if (!NT_SUCCESS(Status)) {
+        ERR("get_reparse_block returned %08lx\n", Status);
+        return Status;
+    }
+
+    Irp->IoStatus.Information = data->ReparseTag;
+
+    if (fn->Length >= sizeof(WCHAR) && fn->Buffer[(fn->Length / sizeof(WCHAR)) - 1] == '\\')
+        data->Reserved = sizeof(WCHAR);
+
+    Irp->Tail.Overlay.AuxiliaryBuffer = (void*)data;
+
+    return STATUS_REPARSE;
+}
+
+// The file, or a folder that it's in, goes when its last handle is closed.
+static bool is_delete_pending(file_ref* fileref) {
+    for (file_ref* fr = fileref; fr; fr = fr->parent) {
+        if (fr->delete_on_close)
+            return true;
+    }
+
+    return false;
+}
+
+// What FILE_CREATE is told if there is something of that name already.
+static NTSTATUS refuse_to_create(file_ref* fileref, UNICODE_STRING* fn, ULONG options, PIRP Irp) {
+    NTSTATUS Status;
+
+    // (programs try again then, as the name is about to be free)
+    if (is_delete_pending(fileref))
+        return STATUS_DELETE_PENDING;
+
+    if (fileref->fcb->type == BTRFS_FT_DIR && options & FILE_NON_DIRECTORY_FILE)
+        return STATUS_FILE_IS_A_DIRECTORY;
+
+    if (!is_link(fileref->fcb) || options & FILE_OPEN_REPARSE_POINT)
+        return STATUS_OBJECT_NAME_COLLISION;
+
+    // the new file is made where the link leads, if there is none
+    Status = follow_link(fileref->fcb, fn, Irp);
+
+    return Status == STATUS_REPARSE || out_of_resources(Status) ? Status : STATUS_OBJECT_NAME_COLLISION;
+}
+
 static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, file_ref* fileref, ACCESS_MASK* granted_access,
                            PFILE_OBJECT FileObject, UNICODE_STRING* fn, ULONG options, PIRP Irp, LIST_ENTRY* rollback,
                            open_context* ctx) {
@@ -4183,14 +4248,10 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
 
     TRACE("deleted = %s\n", fileref->deleted ? "true" : "false");
 
-    sf = fileref;
-    while (sf) {
-        if (sf->delete_on_close) {
-            TRACE("could not open as deletion pending\n");
-            Status = STATUS_DELETE_PENDING;
-            goto end;
-        }
-        sf = sf->parent;
+    if (is_delete_pending(fileref)) {
+        TRACE("could not open as deletion pending\n");
+        Status = STATUS_DELETE_PENDING;
+        goto end;
     }
 
     readonly = (!fileref->fcb->ads && fileref->fcb->atts & FILE_ATTRIBUTE_READONLY && !(IrpSp->Flags & SL_IGNORE_READONLY_ATTRIBUTE)) ||
@@ -4240,31 +4301,14 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
         }
     }
 
-    if ((fileref->fcb->type == BTRFS_FT_SYMLINK || fileref->fcb->atts & FILE_ATTRIBUTE_REPARSE_POINT) && !(options & FILE_OPEN_REPARSE_POINT))  {
-        REPARSE_DATA_BUFFER* data;
+    if (is_link(fileref->fcb) && !(options & FILE_OPEN_REPARSE_POINT)) {
+        Status = follow_link(fileref->fcb, fn, Irp);
 
-        /* How reparse points work from the point of view of the filesystem appears to
-            * undocumented. When returning STATUS_REPARSE, MSDN encourages us to return
-            * IO_REPARSE in Irp->IoStatus.Information, but that means we have to do our own
-            * translation. If we instead return the reparse tag in Information, and store
-            * a pointer to the reparse data buffer in Irp->Tail.Overlay.AuxiliaryBuffer,
-            * IopSymlinkProcessReparse will do the translation for us. */
-
-        Status = get_reparse_block(fileref->fcb, (uint8_t**)&data);
-        if (!NT_SUCCESS(Status)) {
-            ERR("get_reparse_block returned %08lx\n", Status);
-            Status = STATUS_SUCCESS;
-        } else {
-            Irp->IoStatus.Information = data->ReparseTag;
-
-            if (fn->Buffer[(fn->Length / sizeof(WCHAR)) - 1] == '\\')
-                data->Reserved = sizeof(WCHAR);
-
-            Irp->Tail.Overlay.AuxiliaryBuffer = (void*)data;
-
-            Status = STATUS_REPARSE;
+        // (what was asked for isn't the link itself, but where it leads)
+        if (Status == STATUS_REPARSE || out_of_resources(Status))
             goto end;
-        }
+
+        Status = STATUS_SUCCESS;
     }
 
     if (fileref->fcb->type == BTRFS_FT_DIR && !fileref->fcb->ads) {
@@ -4972,8 +5016,7 @@ loaded:
 
     if (NT_SUCCESS(Status)) {
         if (RequestedDisposition == FILE_CREATE) {
-            TRACE("file already exists, returning STATUS_OBJECT_NAME_COLLISION\n");
-            Status = STATUS_OBJECT_NAME_COLLISION;
+            Status = refuse_to_create(fileref, &fn, options, Irp);
 
             free_fileref(fileref);
 
