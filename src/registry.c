@@ -622,7 +622,7 @@ static void read_mappings(PUNICODE_STRING regpath) {
             }
 
             i = i + 1;
-        } while (Status != STATUS_NO_MORE_ENTRIES);
+        } while (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW); // (that one is too long to be a mapping)
 
         ExFreePool(kvfi);
     }
@@ -701,7 +701,7 @@ static void read_group_mappings(PUNICODE_STRING regpath) {
             }
 
             i = i + 1;
-        } while (Status != STATUS_NO_MORE_ENTRIES);
+        } while (NT_SUCCESS(Status) || Status == STATUS_BUFFER_OVERFLOW); // (that one is too long to be a mapping)
 
         ExFreePool(kvfi);
     } else if (dispos == REG_CREATED_NEW_KEY) {
