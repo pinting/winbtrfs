@@ -338,3 +338,4 @@ image after the test.
 | `6e041d55` | WSL and others that ask what they may do with a file were told what the handle was opened for. | The handle's access was given as the effective one. | F14 (StatInformationTest), F37 |
 | `00260256` | The size of a file that was deleted while it's open couldn't be set. Programs make temporary files that way. | Setting the size looked at whether the name was gone, not at whether the file was. | F37 |
 | `76b762be` | Programs that open files by their short IDs through a handle of the volume, as on NTFS, couldn't. | The ID says which subvolume it is of, but the folder's handle was asked. | Code review, F37 |
+| `75dc7c65` | btrfs check called a volume with nodes of 4 KiB (as with mixed block groups) damaged: "csum too large". | An item could have one checksum more than Linux puts there. | B33 |
