@@ -1794,6 +1794,12 @@ static NTSTATUS copy_space_list(LIST_ENTRY* old_list, LIST_ENTRY* new_list) {
     return STATUS_SUCCESS;
 }
 
+static void free_space_list(LIST_ENTRY* list) {
+    while (!IsListEmpty(list)) {
+        ExFreePool(CONTAINING_RECORD(RemoveHeadList(list), space, list_entry));
+    }
+}
+
 static NTSTATUS update_chunk_cache(device_extension* Vcb, chunk* c, struct btrfs_timespec* now,
                                    LIST_ENTRY* batchlist, PIRP Irp) {
     NTSTATUS Status;
@@ -1803,7 +1809,7 @@ static NTSTATUS update_chunk_cache(device_extension* Vcb, chunk* c, struct btrfs
     void* data;
     uint64_t num_entries, *cachegen, off;
     uint32_t *checksums, num_sectors;
-    LIST_ENTRY space_list, deleting;
+    LIST_ENTRY space_list;
 
     data = alloc_patiently(NonPagedPool, (ULONG)c->cache->inode_item.size);
     if (!data) {
@@ -1814,7 +1820,6 @@ static NTSTATUS update_chunk_cache(device_extension* Vcb, chunk* c, struct btrfs
     RtlZeroMemory(data, (ULONG)c->cache->inode_item.size);
 
     InitializeListHead(&space_list);
-    InitializeListHead(&deleting);
 
     Status = copy_space_list(&c->space, &space_list);
     if (!NT_SUCCESS(Status)) {
@@ -1822,18 +1827,7 @@ static NTSTATUS update_chunk_cache(device_extension* Vcb, chunk* c, struct btrfs
         goto end;
     }
 
-    Status = copy_space_list(&c->deleting, &deleting);
-    if (!NT_SUCCESS(Status)) {
-        ERR("copy_space_list returned %08lx\n", Status);
-
-        while (!IsListEmpty(&space_list)) {
-            ExFreePool(CONTAINING_RECORD(RemoveHeadList(&space_list), space, list_entry));
-        }
-
-        goto end;
-    }
-
-    Status = space_list_merge(&space_list, NULL, &deleting);
+    Status = space_list_merge(&space_list, NULL, &c->deleting);
     if (!NT_SUCCESS(Status))
         goto end;
 
@@ -1857,6 +1851,7 @@ static NTSTATUS update_chunk_cache(device_extension* Vcb, chunk* c, struct btrfs
         num_entries++;
 
         off += sizeof(struct btrfs_free_space_entry);
+        ExFreePool(s);
     }
 
     // update INODE_ITEM
@@ -1936,6 +1931,7 @@ static NTSTATUS update_chunk_cache(device_extension* Vcb, chunk* c, struct btrfs
     Status = STATUS_SUCCESS;
 
 end:
+    free_space_list(&space_list);
     ExFreePool(data);
 
     return Status;
