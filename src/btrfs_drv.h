@@ -374,6 +374,7 @@ typedef struct _ccb {
     CSHORT NodeSize;
     ULONG disposition;
     ULONG options;
+    KMUTEX query_dir_mutex; // for the next four: a handle for asynchronous I/O can list its folder in several threads
     uint64_t query_dir_offset;
     UNICODE_STRING query_string;
     bool has_wildcard;

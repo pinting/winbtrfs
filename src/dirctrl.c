@@ -736,7 +736,7 @@ next:
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS query_directory(PIRP Irp) {
+static NTSTATUS list_directory(PIRP Irp) {
     PIO_STACK_LOCATION IrpSp;
     NTSTATUS Status, status2;
     fcb* fcb;
@@ -1080,6 +1080,23 @@ end:
     ExReleaseResourceLite(&Vcb->tree_lock);
 
     TRACE("returning %08lx\n", Status);
+
+    return Status;
+}
+
+static NTSTATUS query_directory(PIRP Irp) {
+    ccb* ccb = IoGetCurrentIrpStackLocation(Irp)->FileObject->FsContext2;
+    NTSTATUS Status;
+
+    if (!ccb)
+        return STATUS_INVALID_PARAMETER;
+
+    // The search pattern and the position belong to the handle. Two threads could free the same pattern otherwise.
+    KeWaitForSingleObject(&ccb->query_dir_mutex, Executive, KernelMode, false, NULL);
+
+    Status = list_directory(Irp);
+
+    KeReleaseMutex(&ccb->query_dir_mutex, false);
 
     return Status;
 }

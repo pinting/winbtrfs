@@ -3401,6 +3401,7 @@ static NTSTATUS file_create(PIRP Irp, _Requires_lock_held_(_Curr_->tree_lock) _R
 
     ccb->NodeType = BTRFS_NODE_TYPE_CCB;
     ccb->NodeSize = sizeof(*ccb);
+    KeInitializeMutex(&ccb->query_dir_mutex, 0);
     ccb->disposition = disposition;
     ccb->options = options;
     ccb->query_dir_offset = 0;
@@ -4026,6 +4027,7 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
 
     ccb->NodeType = BTRFS_NODE_TYPE_CCB;
     ccb->NodeSize = sizeof(*ccb);
+    KeInitializeMutex(&ccb->query_dir_mutex, 0);
     ccb->disposition = RequestedDisposition;
     ccb->options = options;
     ccb->query_dir_offset = 0;
@@ -5438,6 +5440,7 @@ again:
 
         ccb->NodeType = BTRFS_NODE_TYPE_CCB;
         ccb->NodeSize = sizeof(*ccb);
+        KeInitializeMutex(&ccb->query_dir_mutex, 0);
         ccb->disposition = RequestedDisposition;
         ccb->options = RequestedOptions;
         ccb->access = IrpSp->Parameters.Create.SecurityContext->AccessState->PreviouslyGrantedAccess;
