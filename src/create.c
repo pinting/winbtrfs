@@ -4193,6 +4193,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
     NTSTATUS Status;
     file_ref* sf;
     bool readonly, underway = false, is_batch_oplock, is_handle_oplock = false;
+    ACCESS_MASK shared; // what the others who have the file open must allow
     bool empties = RequestedDisposition == FILE_SUPERSEDE || RequestedDisposition == FILE_OVERWRITE || RequestedDisposition == FILE_OVERWRITE_IF;
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
 
@@ -4322,6 +4323,9 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
         goto end;
     }
 
+    // Whoever empties the file writes to it, whatever access they've asked for.
+    shared = *granted_access | (empties ? FILE_WRITE_DATA : 0);
+
     // From the look at the sharing and the oplocks until this open counts, nobody else may open the file (which can have
     // other names), get an oplock or close it.
     ExAcquireResourceExclusiveLite(fileref->fcb->Header.Resource, true);
@@ -4338,8 +4342,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
     is_batch_oplock = FsRtlCurrentBatchOplock(fcb_oplock(fileref->fcb));
 
     if (!is_batch_oplock) {
-        Status = IoCheckShareAccess(*granted_access, IrpSp->Parameters.Create.ShareAccess,
-                                    FileObject, &fileref->fcb->share_access, false);
+        Status = IoCheckShareAccess(shared, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access, false);
 
         if (Status == STATUS_SHARING_VIOLATION && fFsRtlCurrentOplockH && !(IrpSp->Parameters.Create.Options & FILE_COMPLETE_IF_OPLOCKED))
             is_handle_oplock = fFsRtlCurrentOplockH(fcb_oplock(fileref->fcb));
@@ -4397,7 +4400,11 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
         }
     }
 
-    Status = IoCheckShareAccess(*granted_access, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access, true);
+    Status = IoCheckShareAccess(shared, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access, false);
+
+    // (once it's open, it counts with the access that it has)
+    if (NT_SUCCESS(Status))
+        Status = IoCheckShareAccess(*granted_access, IrpSp->Parameters.Create.ShareAccess, FileObject, &fileref->fcb->share_access, true);
 
     if (NT_SUCCESS(Status)) {
         InterlockedIncrement(&fileref->open_count);
