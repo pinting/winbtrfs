@@ -4881,15 +4881,17 @@ static NTSTATUS open_file(PDEVICE_OBJECT DeviceObject, _Requires_lock_held_(_Cur
             uint64_t id, inode;
             root* subvol;
 
-            if (!related) {
-                WARN("cannot open by short file ID unless related fileref also provided\n");
+            RtlCopyMemory(&id, fn.Buffer, sizeof(uint64_t));
+            inode = id & 0xffffffffff;
+
+            // (a handle of the volume has no fileref: it does for an ID that says which subvolume it is of)
+            if (!related && (id >> 40 == 0 || inode == 0)) {
+                WARN("short file ID %I64x says nothing without a related fileref\n", id);
                 Status = STATUS_INVALID_PARAMETER;
                 goto exit;
             }
 
-            id = *(uint64_t*)fn.Buffer;
-            inode = id & 0xffffffffff;
-            subvol = related->fcb->subvol;
+            subvol = related ? related->fcb->subvol : NULL;
 
             // the upper bits are the subvolume's (see make_file_id); without them, it's the one of the handle given
             if (id >> 40 != 0 && inode != 0) {
@@ -4899,7 +4901,7 @@ static NTSTATUS open_file(PDEVICE_OBJECT DeviceObject, _Requires_lock_held_(_Cur
                     root* r = CONTAINING_RECORD(le, root, list_entry);
 
                     if ((r->id == BTRFS_FS_TREE_OBJECTID || (r->id >= 0x100 && r->id < 0x8000000000000000)) &&
-                        (r->id & 0xffffff) == id >> 40 && (!subvol || r == related->fcb->subvol))
+                        (r->id & 0xffffff) == id >> 40 && (!subvol || (related && r == related->fcb->subvol)))
                         subvol = r;
                 }
 
@@ -4909,7 +4911,7 @@ static NTSTATUS open_file(PDEVICE_OBJECT DeviceObject, _Requires_lock_held_(_Cur
                 }
             }
 
-            if (related->fcb == Vcb->root_fileref->fcb && inode == 0)
+            if (inode == 0 && related->fcb == Vcb->root_fileref->fcb)
                 inode = Vcb->root_fileref->fcb->inode;
 
             if (inode == 0) { // we use 0 to mean the parent of a subvolume
