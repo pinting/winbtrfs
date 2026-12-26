@@ -4151,7 +4151,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
             bool allowed;
 
             SeLockSubjectContext(&as->SubjectSecurityContext);
-            allowed = check_file_access(sd_fileref->fcb, sd_fileref->parent && !fileref->fcb->ads ? sd_fileref->parent->fcb : NULL,
+            allowed = check_file_access(sd_fileref->fcb, sd_fileref->parent ? sd_fileref->parent->fcb : NULL,
                                         &as->SubjectSecurityContext, needed,
                                         options & FILE_OPEN_FOR_BACKUP_INTENT ? as->PreviouslyGrantedAccess : 0,
                                         IrpSp->Flags & SL_FORCE_ACCESS_CHECK ? UserMode : Irp->RequestorMode, &granted, &Status);
@@ -4168,7 +4168,7 @@ static NTSTATUS open_file2(device_extension* Vcb, ULONG RequestedDisposition, fi
 
         SeLockSubjectContext(&as->SubjectSecurityContext);
 
-        if (!check_file_access(sd_fileref->fcb, sd_fileref->parent && !fileref->fcb->ads ? sd_fileref->parent->fcb : NULL,
+        if (!check_file_access(sd_fileref->fcb, sd_fileref->parent ? sd_fileref->parent->fcb : NULL,
                                &as->SubjectSecurityContext, IrpSp->Parameters.Create.SecurityContext->DesiredAccess,
                                options & FILE_OPEN_FOR_BACKUP_INTENT ? as->PreviouslyGrantedAccess : 0,
                                IrpSp->Flags & SL_FORCE_ACCESS_CHECK ? UserMode : Irp->RequestorMode, granted_access, &Status)) {
