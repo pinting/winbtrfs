@@ -30,6 +30,7 @@ image after the test.
 | `9d03da1b` | Any user could hang the machine for minutes, or crash it, with a sparse file of an enormous size. | Windows' cache manager walks through a file's size in small steps, with the volume's locks held. A file can have 64 TiB now. | F45 |
 | `631132dc` | A file with a small beginning and space allocated behind it could grow, and writing to it then went over the end of a buffer (bugcheck 0x50). Creating a file with a small allocation size gave one with that many zeros in it. | An inline extent was taken for a file's only one, which nothing ensured. One function decides now whether data may be inline, and older files are converted before they change. | F45 |
 | `0de0963e` | A read or write with a bad buffer crashed Windows (bugcheck 0x44, sometimes 0xC2). | If such a request couldn't be queued, it was completed at once and its status returned, though it had been marked as pending: Windows finished it twice. | F45 |
+| `7a5ff3ea` | A program could empty a file (CREATE_ALWAYS with GENERIC_READ) that another had open without sharing it for writing. | Only the access that was asked for was checked against the others' sharing. | F15 (create_share_test), F37 |
 
 ## Data loss and corruption
 
@@ -128,6 +129,10 @@ image after the test.
 | `a97d42cf` | A rename that ran out of memory halfway could leave a folder with a wrong size (btrfs check: "dir isize wrong") or a file in no folder. The file that was to be replaced could be gone. | The folders were changed first, what the rename needed was allocated on the way. It's all allocated beforehand now. | F25 (Driver Verifier's low resources simulation) |
 | `6efd3079` | A stream renamed to be its file's data could leave the file with a size but no data when writing it failed. | The change was half done by then and stayed. The volume is read-only after that now and the disk keeps what it had. | Code review |
 | `5950c44a` | A folder could get two files of the same name (btrfs check: "dup filename") by a rename or a new hard link. | Any error of the lookup, such as want of memory, was taken for "the name is free". | F25, code review |
+| `a3aa0ede` | An unbuffered write to a file that a program had mapped was not seen by anybody who mapped or read the file through the cache. The old contents could also be written back over it. | A page that's mapped can't be thrown out of memory, and that this failed was ignored. The write goes into the page now, and from there to the disk. | F15 (rdwr_mmap_test), F37 |
+| `be27318f` | A program that wants nobody to write to a file while it reads it, such as for a backup, got one that another program could still change through a view. | Windows leaves it to the file system to look for views whose handles are closed. | F14 (user mappings), F37 |
+| `deaf0c32` | Any program could give a file an extended attribute with a name longer than Btrfs allows. btrfs check: "overlong xattr name". | Only the name's and value's length together was checked. | F45 |
+| `26a98df4` | Two programs that format, check or write to a whole volume could work on it at the same time: both could open it for themselves alone, and both could lock it. | Handles of the volume weren't counted nor checked against each other, and a lock was granted if there was one already. | F14 (OpenVolumeTest), F37 |
 
 ## Crashes and hangs
 
@@ -217,6 +222,7 @@ image after the test.
 | `a2ac644c` | FSCTL_BTRFS_CREATE_SUBVOL on a handle of a folder's stream crashed Windows, for any user that may write there. Such a stream could also be listed like a folder. | A stream had the type of the file or folder it belongs to, so every check for a folder let a folder's stream through. Now a stream is always plain data. | F45, F37 |
 | `b4f4781d` | When memory ran out while btrfs receive set a file's ACL, the next access to that file crashed Windows. | The old security descriptor was freed before the new one was made. | Code review |
 | `5555cb6e` | A few failed mounts of a Btrfs volume on a plain disk crashed Windows (bugcheck 0x18). | Since `6d83bb91` a failed mount always gave back a reference to the VPB. IoCreateStreamFileObject takes one only if the device it's given has a VPB. | F24 (Driver Verifier's low resources simulation) |
+| `6e497e47` | Windows crashed (bugcheck 0xA0, INTERNAL_POWER_ERROR) at each restart with a mounted Btrfs volume. | At a shutdown the driver deleted its devices as if it were unloaded, but Windows sends power requests to all devices after that. They stay now. | F7 (restart with mounted volumes) |
 
 ## Wrong results
 
@@ -314,3 +320,10 @@ image after the test.
 | `45fbe6da` | A folder in which a file had been renamed stayed in memory until the dismount. | The rename never released its reference to the folder. | Code review |
 | `8aef2f9a` | Windows could mount RAW on a Btrfs volume whose first trees couldn't be loaded for want of memory. | The mount said "internal error" whatever the reason was. | Code review |
 | `0f299a57` | With little memory, who opened a symlink or junction could get the link itself instead of what it leads to. | A link that couldn't be read was opened as if it had been asked for. | Code review |
+| `762274ce` | A backup program couldn't restore files into a folder whose ACL left it out. | The privilege to restore counted for files that exist, not for new ones. | F15 (create_restore_test), F37 |
+| `aba06d64` | Deleting a stream was refused to who had the right through the folder only. | FILE_DELETE_CHILD was left out for streams. | F15 (winfstest) |
+| `1a514dd9` | A new file couldn't be made through a symlink whose target didn't exist yet. For a file that was being deleted, programs were told that it exists, and didn't try again. | Whatever had the name, the answer was "name collision". | F15 (winfstest), F37 |
+| `4234bd10` | Taking back the deletion of a file that was gone already reported success. For a read-only file, taking it back failed. | Neither was looked at apart from deleting. | F15 (delete_ex_test), F37 |
+| `28a0c107` | A program that had opened a file for writing its data only couldn't make it sparse, nor remove its reparse point. | The right to write attributes was asked for, where NTFS takes either. | F14 (sparse files, reparse points), F37 |
+| `f8e4d08a` | The names of a file with several hard links couldn't be listed at times. | The gaps between the entries were left out of the size that the driver asked for, if not even the first name fitted. | F14 (HardLinkInformationTest), F37 |
+| `6e041d55` | WSL and others that ask what they may do with a file were told what the handle was opened for. | The handle's access was given as the effective one. | F14 (StatInformationTest), F37 |
