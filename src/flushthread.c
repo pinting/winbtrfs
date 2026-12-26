@@ -1033,7 +1033,12 @@ static NTSTATUS reduce_tree_extent(device_extension* Vcb, uint64_t address, tree
 
     TRACE("(%p, %I64x, %p)\n", Vcb, address, t);
 
-    rc = get_extent_refcount(Vcb, address, Vcb->superblock.nodesize, Irp);
+    Status = get_extent_refcount(Vcb, address, Vcb->superblock.nodesize, &rc, Irp);
+    if (!NT_SUCCESS(Status)) {
+        ERR("get_extent_refcount returned %08lx\n", Status);
+        return Status;
+    }
+
     if (rc == 0) {
         ERR("error - refcount for extent %I64x was 0\n", address);
         return STATUS_INTERNAL_ERROR;
@@ -1190,8 +1195,19 @@ static bool shared_tree_is_unique(device_extension* Vcb, tree* t, PIRP Irp) {
 
 static NTSTATUS update_tree_extents(device_extension* Vcb, tree* t, PIRP Irp) {
     NTSTATUS Status;
-    uint64_t rc = get_extent_refcount(Vcb, t->header.bytenr, Vcb->superblock.nodesize, Irp);
-    uint64_t flags = get_extent_flags(Vcb, t->header.bytenr, Irp);
+    uint64_t rc, flags;
+
+    Status = get_extent_refcount(Vcb, t->header.bytenr, Vcb->superblock.nodesize, &rc, Irp);
+    if (!NT_SUCCESS(Status)) {
+        ERR("get_extent_refcount returned %08lx\n", Status);
+        return Status;
+    }
+
+    Status = get_extent_flags(Vcb, t->header.bytenr, &flags, Irp);
+    if (!NT_SUCCESS(Status)) {
+        ERR("get_extent_flags returned %08lx\n", Status);
+        return Status;
+    }
 
     if (rc == 0) {
         ERR("refcount for extent %I64x was 0\n", t->header.bytenr);
@@ -1263,7 +1279,13 @@ static NTSTATUS update_tree_extents(device_extension* Vcb, tree* t, PIRP Irp) {
                             }
 
                             if ((flags & BTRFS_BLOCK_FLAG_FULL_BACKREF && unique) || !(t->header.flags & BTRFS_BACKREF_REV_MASK)) {
-                                uint64_t sdrrc = find_extent_shared_data_refcount(Vcb, ed->disk_bytenr, t->header.bytenr, Irp);
+                                uint32_t sdrrc;
+
+                                Status = find_extent_shared_data_refcount(Vcb, ed->disk_bytenr, t->header.bytenr, &sdrrc, Irp);
+                                if (!NT_SUCCESS(Status)) {
+                                    ERR("find_extent_shared_data_refcount returned %08lx\n", Status);
+                                    return Status;
+                                }
 
                                 if (sdrrc > 0) {
                                     Status = decrease_extent_refcount_shared_data(Vcb, ed->disk_bytenr,
@@ -1343,7 +1365,13 @@ static NTSTATUS update_tree_extents(device_extension* Vcb, tree* t, PIRP Irp) {
                     }
 
                     if (unique || !(t->header.flags & BTRFS_BACKREF_REV_MASK)) {
-                        uint64_t sbrrc = find_extent_shared_tree_refcount(Vcb, td->treeholder.address, t->header.bytenr, Irp);
+                        uint64_t sbrrc;
+
+                        Status = find_extent_shared_tree_refcount(Vcb, td->treeholder.address, t->header.bytenr, &sbrrc, Irp);
+                        if (!NT_SUCCESS(Status)) {
+                            ERR("find_extent_shared_tree_refcount returned %08lx\n", Status);
+                            return Status;
+                        }
 
                         if (sbrrc > 0) {
                             Status = decrease_extent_refcount_shared_block(Vcb, td->treeholder.address,
@@ -1363,7 +1391,13 @@ static NTSTATUS update_tree_extents(device_extension* Vcb, tree* t, PIRP Irp) {
         }
 
         if (unique) {
-            uint64_t sbrrc = find_extent_shared_tree_refcount(Vcb, t->header.bytenr, t->parent->header.bytenr, Irp);
+            uint64_t sbrrc;
+
+            Status = find_extent_shared_tree_refcount(Vcb, t->header.bytenr, t->parent->header.bytenr, &sbrrc, Irp);
+            if (!NT_SUCCESS(Status)) {
+                ERR("find_extent_shared_tree_refcount returned %08lx\n", Status);
+                return Status;
+            }
 
             if (sbrrc == 1) {
                 Status = decrease_extent_refcount_shared_block(Vcb, t->header.bytenr,
@@ -1421,7 +1455,12 @@ static NTSTATUS update_tree_extents(device_extension* Vcb, tree* t, PIRP Irp) {
     if ((rc > 1 || t->header.owner != t->root->id) && !(flags & BTRFS_BLOCK_FLAG_FULL_BACKREF)) {
         if (t->header.owner == t->root->id) {
             flags |= BTRFS_BLOCK_FLAG_FULL_BACKREF;
-            update_extent_flags(Vcb, t->header.bytenr, flags, Irp);
+
+            Status = update_extent_flags(Vcb, t->header.bytenr, flags, Irp);
+            if (!NT_SUCCESS(Status)) {
+                ERR("update_extent_flags returned %08lx\n", Status);
+                return Status;
+            }
         }
 
         if (t->header.level > 0) {

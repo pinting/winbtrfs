@@ -2554,11 +2554,16 @@ NTSTATUS decrease_extent_refcount_shared_block(device_extension* Vcb, uint64_t a
     return STATUS_SUCCESS;
 }
 
-static uint32_t find_extent_data_refcount(device_extension* Vcb, uint64_t address, uint64_t size, uint64_t root, uint64_t objid, uint64_t offset, PIRP Irp) {
+/* How often something refers to an extent, 0 if it doesn't. What can't be read is an error, not 0: the count that a commit
+ * writes is made from it. */
+static NTSTATUS find_extent_data_refcount(device_extension* Vcb, uint64_t address, uint64_t size, uint64_t root, uint64_t objid,
+                                          uint64_t offset, uint32_t* count, PIRP Irp) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
     traverse_ptr tp;
     uint64_t inline_rc;
+
+    *count = 0;
 
     searchkey.objectid = address;
     searchkey.type = BTRFS_EXTENT_ITEM_KEY;
@@ -2567,17 +2572,17 @@ static uint32_t find_extent_data_refcount(device_extension* Vcb, uint64_t addres
     Status = find_item(Vcb, Vcb->extent_root, &tp, &searchkey, false, Irp);
     if (!NT_SUCCESS(Status)) {
         ERR("error - find_item returned %08lx\n", Status);
-        return 0;
+        return Status;
     }
 
     if (tp.item->key.objectid != searchkey.objectid || tp.item->key.type != searchkey.type) {
         TRACE("could not find address %I64x in extent tree\n", address);
-        return 0;
+        return STATUS_SUCCESS;
     }
 
     if (tp.item->key.offset != size) {
         ERR("extent %I64x had size %I64x, not %I64x as expected\n", address, tp.item->key.offset, size);
-        return 0;
+        return STATUS_INTERNAL_ERROR;
     }
 
     inline_rc = 0;
@@ -2594,7 +2599,7 @@ static uint32_t find_extent_data_refcount(device_extension* Vcb, uint64_t addres
                 ERR("(%I64x,%x,%I64x) was truncated\n", tp.item->key.objectid,
                     tp.item->key.type, tp.item->key.offset);
 
-                return 0;
+                return STATUS_INTERNAL_ERROR;
             }
 
             ptr += sizeof(struct btrfs_extent_inline_ref);
@@ -2607,15 +2612,17 @@ static uint32_t find_extent_data_refcount(device_extension* Vcb, uint64_t addres
                     if (len < sizeof(struct btrfs_extent_data_ref) - sizeof(uint64_t)) {
                         ERR("(%I64x,%x,%I64x) was truncated\n", tp.item->key.objectid,
                             tp.item->key.type, tp.item->key.offset);
-                        return 0;
+                        return STATUS_INTERNAL_ERROR;
                     }
 
                     ptr += sizeof(struct btrfs_extent_data_ref) - sizeof(uint64_t);
                     len -= sizeof(struct btrfs_extent_data_ref) - sizeof(uint64_t);
                     inline_rc += sectedr->count;
 
-                    if (sectedr->root == root && sectedr->objectid == objid && sectedr->offset == offset)
-                        return sectedr->count;
+                    if (sectedr->root == root && sectedr->objectid == objid && sectedr->offset == offset) {
+                        *count = sectedr->count;
+                        return STATUS_SUCCESS;
+                    }
 
                     break;
                 }
@@ -2626,7 +2633,7 @@ static uint32_t find_extent_data_refcount(device_extension* Vcb, uint64_t addres
                     if (len < sizeof(struct btrfs_shared_data_ref)) {
                         ERR("(%I64x,%x,%I64x) was truncated\n", tp.item->key.objectid,
                             tp.item->key.type, tp.item->key.offset);
-                        return 0;
+                        return STATUS_INTERNAL_ERROR;
                     }
 
                     ptr += sizeof(struct btrfs_shared_data_ref);
@@ -2640,12 +2647,12 @@ static uint32_t find_extent_data_refcount(device_extension* Vcb, uint64_t addres
                     ERR("(%I64x,%x,%I64x): unexpected type %x\n",
                         tp.item->key.objectid, tp.item->key.type,
                         tp.item->key.offset, eir->type);
-                    return 0;
+                    return STATUS_INTERNAL_ERROR;
             }
         }
 
         if (inline_rc == ei->refs)
-            return 0;
+            return STATUS_SUCCESS;
     }
 
     searchkey.objectid = address;
@@ -2655,23 +2662,22 @@ static uint32_t find_extent_data_refcount(device_extension* Vcb, uint64_t addres
     Status = find_item(Vcb, Vcb->extent_root, &tp, &searchkey, false, Irp);
     if (!NT_SUCCESS(Status)) {
         ERR("error - find_item returned %08lx\n", Status);
-        return 0;
+        return Status;
     }
 
     if (!keycmp(searchkey, tp.item->key)) {
-        if (tp.item->size < sizeof(struct btrfs_extent_data_ref))
+        if (tp.item->size < sizeof(struct btrfs_extent_data_ref)) {
             ERR("(%I64x,%x,%I64x) has size %u, not %Iu as expected\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, sizeof(struct btrfs_extent_data_ref));
-        else {
-            struct btrfs_extent_data_ref* edr = (struct btrfs_extent_data_ref*)tp.item->data;
-
-            return edr->count;
+            return STATUS_INTERNAL_ERROR;
         }
+
+        *count = ((struct btrfs_extent_data_ref*)tp.item->data)->count;
     }
 
-    return 0;
+    return STATUS_SUCCESS;
 }
 
-uint64_t get_extent_refcount(device_extension* Vcb, uint64_t address, uint64_t size, PIRP Irp) {
+NTSTATUS get_extent_refcount(device_extension* Vcb, uint64_t address, uint64_t size, uint64_t* rc, PIRP Irp) {
     struct btrfs_key searchkey;
     traverse_ptr tp;
     NTSTATUS Status;
@@ -2684,37 +2690,40 @@ uint64_t get_extent_refcount(device_extension* Vcb, uint64_t address, uint64_t s
     Status = find_item(Vcb, Vcb->extent_root, &tp, &searchkey, false, Irp);
     if (!NT_SUCCESS(Status)) {
         ERR("error - find_item returned %08lx\n", Status);
-        return 0;
+        return Status;
     }
 
     if (Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA && tp.item->key.objectid == address &&
         tp.item->key.type == BTRFS_METADATA_ITEM_KEY && tp.item->size >= sizeof(struct btrfs_extent_item)) {
         ei = (struct btrfs_extent_item*)tp.item->data;
+        *rc = ei->refs;
 
-        return ei->refs;
+        return STATUS_SUCCESS;
     }
 
     if (tp.item->key.objectid != address || tp.item->key.type != BTRFS_EXTENT_ITEM_KEY) {
         ERR("couldn't find (%I64x,%x,%I64x) in extent tree\n", address, BTRFS_EXTENT_ITEM_KEY, size);
-        return 0;
+        return STATUS_INTERNAL_ERROR;
     } else if (tp.item->key.offset != size) {
         ERR("extent %I64x had size %I64x, not %I64x as expected\n", address, tp.item->key.offset, size);
-        return 0;
+        return STATUS_INTERNAL_ERROR;
     }
 
     if (tp.item->size == sizeof(struct btrfs_extent_item_v0)) {
         struct btrfs_extent_item_v0* eiv0 = (struct btrfs_extent_item_v0*)tp.item->data;
+        *rc = eiv0->refs;
 
-        return eiv0->refs;
+        return STATUS_SUCCESS;
     } else if (tp.item->size < sizeof(struct btrfs_extent_item)) {
         ERR("(%I64x,%x,%I64x) was %x bytes, expected at least %Ix\n", tp.item->key.objectid, tp.item->key.type,
                                                                       tp.item->key.offset, tp.item->size, sizeof(struct btrfs_extent_item));
-        return 0;
+        return STATUS_INTERNAL_ERROR;
     }
 
     ei = (struct btrfs_extent_item*)tp.item->data;
+    *rc = ei->refs;
 
-    return ei->refs;
+    return STATUS_SUCCESS;
 }
 
 bool is_extent_unique(device_extension* Vcb, uint64_t address, uint64_t size, PIRP Irp) {
@@ -2727,13 +2736,13 @@ bool is_extent_unique(device_extension* Vcb, uint64_t address, uint64_t size, PI
     uint8_t* ptr;
     bool b;
 
-    rc = get_extent_refcount(Vcb, address, size, Irp);
+    Status = get_extent_refcount(Vcb, address, size, &rc, Irp);
+
+    if (!NT_SUCCESS(Status) || rc == 0)
+        return false;
 
     if (rc == 1)
         return true;
-
-    if (rc == 0)
-        return false;
 
     searchkey.objectid = address;
     searchkey.type = BTRFS_EXTENT_ITEM_KEY;
@@ -2859,7 +2868,7 @@ bool is_extent_unique(device_extension* Vcb, uint64_t address, uint64_t size, PI
     return false;
 }
 
-uint64_t get_extent_flags(device_extension* Vcb, uint64_t address, PIRP Irp) {
+NTSTATUS get_extent_flags(device_extension* Vcb, uint64_t address, uint64_t* flags, PIRP Irp) {
     struct btrfs_key searchkey;
     traverse_ptr tp;
     NTSTATUS Status;
@@ -2872,35 +2881,38 @@ uint64_t get_extent_flags(device_extension* Vcb, uint64_t address, PIRP Irp) {
     Status = find_item(Vcb, Vcb->extent_root, &tp, &searchkey, false, Irp);
     if (!NT_SUCCESS(Status)) {
         ERR("error - find_item returned %08lx\n", Status);
-        return 0;
+        return Status;
     }
 
     if (Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA && tp.item->key.objectid == address &&
         tp.item->key.type == BTRFS_METADATA_ITEM_KEY && tp.item->size >= sizeof(struct btrfs_extent_item)) {
         ei = (struct btrfs_extent_item*)tp.item->data;
+        *flags = ei->flags;
 
-        return ei->flags;
+        return STATUS_SUCCESS;
     }
 
     if (tp.item->key.objectid != address || tp.item->key.type != BTRFS_EXTENT_ITEM_KEY) {
         ERR("couldn't find %I64x in extent tree\n", address);
-        return 0;
+        return STATUS_INTERNAL_ERROR;
     }
 
-    if (tp.item->size == sizeof(struct btrfs_extent_item_v0))
-        return 0;
-    else if (tp.item->size < sizeof(struct btrfs_extent_item)) {
+    if (tp.item->size == sizeof(struct btrfs_extent_item_v0)) {
+        *flags = 0;
+        return STATUS_SUCCESS;
+    } else if (tp.item->size < sizeof(struct btrfs_extent_item)) {
         ERR("(%I64x,%x,%I64x) was %x bytes, expected at least %Ix\n", tp.item->key.objectid, tp.item->key.type,
                                                                       tp.item->key.offset, tp.item->size, sizeof(struct btrfs_extent_item));
-        return 0;
+        return STATUS_INTERNAL_ERROR;
     }
 
     ei = (struct btrfs_extent_item*)tp.item->data;
+    *flags = ei->flags;
 
-    return ei->flags;
+    return STATUS_SUCCESS;
 }
 
-void update_extent_flags(device_extension* Vcb, uint64_t address, uint64_t flags, PIRP Irp) {
+NTSTATUS update_extent_flags(device_extension* Vcb, uint64_t address, uint64_t flags, PIRP Irp) {
     struct btrfs_key searchkey;
     traverse_ptr tp;
     NTSTATUS Status;
@@ -2913,31 +2925,33 @@ void update_extent_flags(device_extension* Vcb, uint64_t address, uint64_t flags
     Status = find_item(Vcb, Vcb->extent_root, &tp, &searchkey, false, Irp);
     if (!NT_SUCCESS(Status)) {
         ERR("error - find_item returned %08lx\n", Status);
-        return;
+        return Status;
     }
 
     if (Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA && tp.item->key.objectid == address &&
         tp.item->key.type == BTRFS_METADATA_ITEM_KEY && tp.item->size >= sizeof(struct btrfs_extent_item)) {
         ei = (struct btrfs_extent_item*)tp.item->data;
         ei->flags = flags;
-        return;
+        return STATUS_SUCCESS;
     }
 
     if (tp.item->key.objectid != address || tp.item->key.type != BTRFS_EXTENT_ITEM_KEY) {
         ERR("couldn't find %I64x in extent tree\n", address);
-        return;
+        return STATUS_INTERNAL_ERROR;
     }
 
     if (tp.item->size == sizeof(struct btrfs_extent_item_v0))
-        return;
+        return STATUS_SUCCESS;
     else if (tp.item->size < sizeof(struct btrfs_extent_item)) {
         ERR("(%I64x,%x,%I64x) was %x bytes, expected at least %Ix\n", tp.item->key.objectid, tp.item->key.type,
                                                                       tp.item->key.offset, tp.item->size, sizeof(struct btrfs_extent_item));
-        return;
+        return STATUS_INTERNAL_ERROR;
     }
 
     ei = (struct btrfs_extent_item*)tp.item->data;
     ei->flags = flags;
+
+    return STATUS_SUCCESS;
 }
 
 #define CHANGED_INDEX_SIZE 4096
@@ -3151,7 +3165,15 @@ NTSTATUS update_changed_extent_ref(device_extension* Vcb, chunk* c, uint64_t add
         le = le->Flink;
     }
 
-    old_count = find_extent_data_refcount(Vcb, address, size, root, objid, offset, Irp);
+    Status = find_extent_data_refcount(Vcb, address, size, root, objid, offset, &old_count, Irp);
+    if (!NT_SUCCESS(Status)) {
+        ERR("find_extent_data_refcount returned %08lx\n", Status);
+
+        if (rollback)
+            ExFreePool(ri);
+
+        goto end;
+    }
 
     if (old_count > 0) {
         cer = alloc_patiently(PagedPool, sizeof(changed_extent_ref));
@@ -3297,7 +3319,7 @@ NTSTATUS add_changed_extent_ref(chunk* c, uint64_t address, uint64_t size,
     return STATUS_SUCCESS;
 }
 
-uint64_t find_extent_shared_tree_refcount(device_extension* Vcb, uint64_t address, uint64_t parent, PIRP Irp) {
+NTSTATUS find_extent_shared_tree_refcount(device_extension* Vcb, uint64_t address, uint64_t parent, uint64_t* count, PIRP Irp) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
     traverse_ptr tp;
@@ -3306,6 +3328,8 @@ uint64_t find_extent_shared_tree_refcount(device_extension* Vcb, uint64_t addres
     uint32_t len;
     uint8_t* ptr;
 
+    *count = 0;
+
     searchkey.objectid = address;
     searchkey.type = Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA ? BTRFS_METADATA_ITEM_KEY : BTRFS_EXTENT_ITEM_KEY;
     searchkey.offset = 0xffffffffffffffff;
@@ -3313,22 +3337,22 @@ uint64_t find_extent_shared_tree_refcount(device_extension* Vcb, uint64_t addres
     Status = find_item(Vcb, Vcb->extent_root, &tp, &searchkey, false, Irp);
     if (!NT_SUCCESS(Status)) {
         ERR("error - find_item returned %08lx\n", Status);
-        return 0;
+        return Status;
     }
 
     if (tp.item->key.objectid != searchkey.objectid || (tp.item->key.type != BTRFS_EXTENT_ITEM_KEY && tp.item->key.type != BTRFS_METADATA_ITEM_KEY)) {
         TRACE("could not find address %I64x in extent tree\n", address);
-        return 0;
+        return STATUS_SUCCESS;
     }
 
     if (tp.item->key.type == BTRFS_EXTENT_ITEM_KEY && tp.item->key.offset != Vcb->superblock.nodesize) {
         ERR("extent %I64x had size %I64x, not %x as expected\n", address, tp.item->key.offset, Vcb->superblock.nodesize);
-        return 0;
+        return STATUS_INTERNAL_ERROR;
     }
 
     if (tp.item->size < sizeof(struct btrfs_extent_item)) {
         ERR("(%I64x,%x,%I64x): size was %u, expected at least %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, sizeof(struct btrfs_extent_item));
-        return 0;
+        return STATUS_INTERNAL_ERROR;
     }
 
     ei = (struct btrfs_extent_item*)tp.item->data;
@@ -3341,7 +3365,7 @@ uint64_t find_extent_shared_tree_refcount(device_extension* Vcb, uint64_t addres
         if (tp.item->size < sizeof(struct btrfs_extent_item) + sizeof(struct btrfs_tree_block_info)) {
             ERR("(%I64x,%x,%I64x): size was %u, expected at least %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset,
                                                                           tp.item->size, sizeof(struct btrfs_extent_item) + sizeof(struct btrfs_tree_block_info));
-            return 0;
+            return STATUS_INTERNAL_ERROR;
         }
 
         len -= sizeof(struct btrfs_tree_block_info);
@@ -3353,7 +3377,7 @@ uint64_t find_extent_shared_tree_refcount(device_extension* Vcb, uint64_t addres
 
         if (len < sizeof(struct btrfs_extent_inline_ref)) {
             ERR("(%I64x,%x,%I64x) was truncated\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset);
-            return 0;
+            return STATUS_INTERNAL_ERROR;
         }
 
         ptr += sizeof(struct btrfs_extent_inline_ref);
@@ -3365,7 +3389,7 @@ uint64_t find_extent_shared_tree_refcount(device_extension* Vcb, uint64_t addres
 
                 if (len < sizeof(struct btrfs_shared_data_ref)) {
                     ERR("(%I64x,%x,%I64x) was truncated\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset);
-                    return 0;
+                    return STATUS_INTERNAL_ERROR;
                 }
 
                 sdr = (struct btrfs_shared_data_ref*)ptr;
@@ -3382,7 +3406,7 @@ uint64_t find_extent_shared_tree_refcount(device_extension* Vcb, uint64_t addres
 
                 if (len < sizeof(struct btrfs_extent_data_ref) - sizeof(uint64_t)) {
                     ERR("(%I64x,%x,%I64x) was truncated\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset);
-                    return 0;
+                    return STATUS_INTERNAL_ERROR;
                 }
 
                 edr = (struct btrfs_extent_data_ref*)&eir->offset;
@@ -3399,8 +3423,10 @@ uint64_t find_extent_shared_tree_refcount(device_extension* Vcb, uint64_t addres
                 break;
 
             case BTRFS_SHARED_BLOCK_REF_KEY: {
-                if (eir->offset == parent)
-                    return 1;
+                if (eir->offset == parent) {
+                    *count = 1;
+                    return STATUS_SUCCESS;
+                }
 
                 inline_rc++;
                 break;
@@ -3408,12 +3434,12 @@ uint64_t find_extent_shared_tree_refcount(device_extension* Vcb, uint64_t addres
 
             default:
                 ERR("unknown extent item type %x\n", eir->type);
-                return 0;
+                return STATUS_INTERNAL_ERROR;
         }
     }
 
     if (inline_rc == ei->refs)
-        return 0;
+        return STATUS_SUCCESS;
 
     searchkey.objectid = address;
     searchkey.type = BTRFS_SHARED_BLOCK_REF_KEY;
@@ -3422,16 +3448,16 @@ uint64_t find_extent_shared_tree_refcount(device_extension* Vcb, uint64_t addres
     Status = find_item(Vcb, Vcb->extent_root, &tp, &searchkey, false, Irp);
     if (!NT_SUCCESS(Status)) {
         ERR("error - find_item returned %08lx\n", Status);
-        return 0;
+        return Status;
     }
 
     if (!keycmp(searchkey, tp.item->key))
-        return 1;
+        *count = 1;
 
-    return 0;
+    return STATUS_SUCCESS;
 }
 
-uint32_t find_extent_shared_data_refcount(device_extension* Vcb, uint64_t address, uint64_t parent, PIRP Irp) {
+NTSTATUS find_extent_shared_data_refcount(device_extension* Vcb, uint64_t address, uint64_t parent, uint32_t* count, PIRP Irp) {
     NTSTATUS Status;
     struct btrfs_key searchkey;
     traverse_ptr tp;
@@ -3440,6 +3466,8 @@ uint32_t find_extent_shared_data_refcount(device_extension* Vcb, uint64_t addres
     uint32_t len;
     uint8_t* ptr;
 
+    *count = 0;
+
     searchkey.objectid = address;
     searchkey.type = Vcb->superblock.incompat_flags & BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA ? BTRFS_METADATA_ITEM_KEY : BTRFS_EXTENT_ITEM_KEY;
     searchkey.offset = 0xffffffffffffffff;
@@ -3447,17 +3475,17 @@ uint32_t find_extent_shared_data_refcount(device_extension* Vcb, uint64_t addres
     Status = find_item(Vcb, Vcb->extent_root, &tp, &searchkey, false, Irp);
     if (!NT_SUCCESS(Status)) {
         ERR("error - find_item returned %08lx\n", Status);
-        return 0;
+        return Status;
     }
 
     if (tp.item->key.objectid != searchkey.objectid || (tp.item->key.type != BTRFS_EXTENT_ITEM_KEY && tp.item->key.type != BTRFS_METADATA_ITEM_KEY)) {
         TRACE("could not find address %I64x in extent tree\n", address);
-        return 0;
+        return STATUS_SUCCESS;
     }
 
     if (tp.item->size < sizeof(struct btrfs_extent_item)) {
         ERR("(%I64x,%x,%I64x): size was %u, expected at least %Iu\n", tp.item->key.objectid, tp.item->key.type, tp.item->key.offset, tp.item->size, sizeof(struct btrfs_extent_item));
-        return 0;
+        return STATUS_INTERNAL_ERROR;
     }
 
     ei = (struct btrfs_extent_item*)tp.item->data;
@@ -3473,7 +3501,7 @@ uint32_t find_extent_shared_data_refcount(device_extension* Vcb, uint64_t addres
             ERR("(%I64x,%x,%I64x) was truncated\n", tp.item->key.objectid,
                 tp.item->key.type, tp.item->key.offset);
 
-            return 0;
+            return STATUS_INTERNAL_ERROR;
         }
 
         ptr += sizeof(struct btrfs_extent_inline_ref);
@@ -3486,7 +3514,7 @@ uint32_t find_extent_shared_data_refcount(device_extension* Vcb, uint64_t addres
                 if (len < sizeof(struct btrfs_extent_data_ref) - sizeof(uint64_t)) {
                     ERR("(%I64x,%x,%I64x) was truncated\n", tp.item->key.objectid,
                         tp.item->key.type, tp.item->key.offset);
-                    return 0;
+                    return STATUS_INTERNAL_ERROR;
                 }
 
                 ptr += sizeof(struct btrfs_extent_data_ref) - sizeof(uint64_t);
@@ -3502,15 +3530,17 @@ uint32_t find_extent_shared_data_refcount(device_extension* Vcb, uint64_t addres
                 if (len < sizeof(struct btrfs_shared_data_ref)) {
                     ERR("(%I64x,%x,%I64x) was truncated\n", tp.item->key.objectid,
                         tp.item->key.type, tp.item->key.offset);
-                    return 0;
+                    return STATUS_INTERNAL_ERROR;
                 }
 
                 ptr += sizeof(struct btrfs_shared_data_ref);
                 len -= sizeof(struct btrfs_shared_data_ref);
                 inline_rc += sdr->count;
 
-                if (eir->offset == parent)
-                    return sdr->count;
+                if (eir->offset == parent) {
+                    *count = sdr->count;
+                    return STATUS_SUCCESS;
+                }
 
                 break;
             }
@@ -3519,14 +3549,14 @@ uint32_t find_extent_shared_data_refcount(device_extension* Vcb, uint64_t addres
                 ERR("(%I64x,%x,%I64x): unexpected type %x\n",
                     tp.item->key.objectid, tp.item->key.type,
                     tp.item->key.offset, eir->type);
-                return 0;
+                return STATUS_INTERNAL_ERROR;
         }
     }
 
     // FIXME - what if old?
 
     if (inline_rc == ei->refs)
-        return 0;
+        return STATUS_SUCCESS;
 
     searchkey.objectid = address;
     searchkey.type = BTRFS_SHARED_DATA_REF_KEY;
@@ -3535,7 +3565,7 @@ uint32_t find_extent_shared_data_refcount(device_extension* Vcb, uint64_t addres
     Status = find_item(Vcb, Vcb->extent_root, &tp, &searchkey, false, Irp);
     if (!NT_SUCCESS(Status)) {
         ERR("error - find_item returned %08lx\n", Status);
-        return 0;
+        return Status;
     }
 
     if (!keycmp(searchkey, tp.item->key)) {
@@ -3543,12 +3573,11 @@ uint32_t find_extent_shared_data_refcount(device_extension* Vcb, uint64_t addres
             ERR("(%I64x,%x,%I64x) has size %u, not %Iu as expected\n",
                 tp.item->key.objectid, tp.item->key.type, tp.item->key.offset,
                 tp.item->size, sizeof(struct btrfs_shared_data_ref));
-        } else {
-            struct btrfs_shared_data_ref* sdr = (struct btrfs_shared_data_ref*)tp.item->data;
-
-            return sdr->count;
+            return STATUS_INTERNAL_ERROR;
         }
+
+        *count = ((struct btrfs_shared_data_ref*)tp.item->data)->count;
     }
 
-    return 0;
+    return STATUS_SUCCESS;
 }

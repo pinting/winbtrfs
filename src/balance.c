@@ -475,7 +475,13 @@ static NTSTATUS add_metadata_reloc_extent_item(_Requires_exclusive_lock_held_(_C
             struct btrfs_key_ptr* in = (struct btrfs_key_ptr*)&mr->data[1];
 
             for (i = 0; i < mr->data->nritems; i++) {
-                uint64_t sbrrc = find_extent_shared_tree_refcount(Vcb, in[i].blockptr, mr->address, NULL);
+                uint64_t sbrrc;
+
+                Status = find_extent_shared_tree_refcount(Vcb, in[i].blockptr, mr->address, &sbrrc, NULL);
+                if (!NT_SUCCESS(Status)) {
+                    ERR("find_extent_shared_tree_refcount returned %08lx\n", Status);
+                    return Status;
+                }
 
                 if (sbrrc > 0) {
                     Status = increase_extent_refcount_shared_block(Vcb, in[i].blockptr, mr->new_address,
@@ -503,7 +509,13 @@ static NTSTATUS add_metadata_reloc_extent_item(_Requires_exclusive_lock_held_(_C
 
                     if (ed->type == BTRFS_FILE_EXTENT_REG || ed->type == BTRFS_FILE_EXTENT_PREALLOC) {
                         if (ed->disk_num_bytes > 0) { // not sparse
-                            uint32_t sdrrc = find_extent_shared_data_refcount(Vcb, ed->disk_bytenr, mr->address, NULL);
+                            uint32_t sdrrc;
+
+                            Status = find_extent_shared_data_refcount(Vcb, ed->disk_bytenr, mr->address, &sdrrc, NULL);
+                            if (!NT_SUCCESS(Status)) {
+                                ERR("find_extent_shared_data_refcount returned %08lx\n", Status);
+                                return Status;
+                            }
 
                             if (sdrrc > 0) {
                                 chunk* c;

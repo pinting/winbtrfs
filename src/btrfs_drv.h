@@ -1733,10 +1733,10 @@ NTSTATUS decrease_extent_refcount_tree(device_extension* Vcb, uint64_t address,
                                        uint64_t root, PIRP Irp);
 NTSTATUS decrease_extent_refcount_shared_block(device_extension* Vcb, uint64_t address,
                                                uint64_t offset, PIRP Irp);
-uint64_t get_extent_refcount(device_extension* Vcb, uint64_t address, uint64_t size, PIRP Irp);
+NTSTATUS get_extent_refcount(device_extension* Vcb, uint64_t address, uint64_t size, uint64_t* rc, PIRP Irp);
 bool is_extent_unique(device_extension* Vcb, uint64_t address, uint64_t size, PIRP Irp);
-uint64_t get_extent_flags(device_extension* Vcb, uint64_t address, PIRP Irp);
-void update_extent_flags(device_extension* Vcb, uint64_t address, uint64_t flags, PIRP Irp);
+NTSTATUS get_extent_flags(device_extension* Vcb, uint64_t address, uint64_t* flags, PIRP Irp);
+NTSTATUS update_extent_flags(device_extension* Vcb, uint64_t address, uint64_t flags, PIRP Irp);
 void add_changed_extent(chunk* c, changed_extent* ce) __attribute__((nonnull(1,2)));
 void remove_changed_extent(chunk* c, changed_extent* ce) __attribute__((nonnull(1,2)));
 NTSTATUS update_changed_extent_ref(device_extension* Vcb, chunk* c, uint64_t address,
@@ -1746,8 +1746,8 @@ NTSTATUS update_changed_extent_ref(device_extension* Vcb, chunk* c, uint64_t add
 NTSTATUS add_changed_extent_ref(chunk* c, uint64_t address, uint64_t size,
                                 uint64_t root, uint64_t objid, uint64_t offset,
                                 uint32_t count, bool no_csum, LIST_ENTRY* rollback);
-uint64_t find_extent_shared_tree_refcount(device_extension* Vcb, uint64_t address, uint64_t parent, PIRP Irp);
-uint32_t find_extent_shared_data_refcount(device_extension* Vcb, uint64_t address, uint64_t parent, PIRP Irp);
+NTSTATUS find_extent_shared_tree_refcount(device_extension* Vcb, uint64_t address, uint64_t parent, uint64_t* count, PIRP Irp);
+NTSTATUS find_extent_shared_data_refcount(device_extension* Vcb, uint64_t address, uint64_t parent, uint32_t* count, PIRP Irp);
 uint64_t get_extent_data_ref_hash2(uint64_t root, uint64_t objid, uint64_t offset);
 changed_extent* get_changed_extent_item(chunk* c, uint64_t address, uint64_t size,
                                         bool no_csum);
