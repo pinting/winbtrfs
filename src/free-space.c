@@ -599,6 +599,11 @@ NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load
         if ((off + sizeof(struct btrfs_free_space_entry)) >> Vcb->sector_shift != off >> Vcb->sector_shift)
             off = sector_align(off, Vcb->superblock.sectorsize);
 
+        if (off + sizeof(struct btrfs_free_space_entry) > size) {
+            WARN("free space cache for %I64x has more entries than it has room for\n", c->offset);
+            goto clearcache;
+        }
+
         fse = (struct btrfs_free_space_entry*)&data[off];
 
         if (fse->type == BTRFS_FREE_SPACE_EXTENT) {
@@ -628,7 +633,11 @@ NTSTATUS load_stored_free_space_cache(device_extension* Vcb, chunk* c, bool load
             fse = (struct btrfs_free_space_entry*)&data[off];
 
             if (fse->type == BTRFS_FREE_SPACE_BITMAP) {
-                // FIXME - make sure we don't overflow the buffer here
+                if (bmpnum >= num_sectors) {
+                    WARN("free space cache for %I64x has more bitmaps than it has room for\n", c->offset);
+                    goto clearcache;
+                }
+
                 load_free_space_bitmap(Vcb, c, fse->offset, &data[bmpnum << Vcb->sector_shift], &total_space);
                 bmpnum++;
             }
