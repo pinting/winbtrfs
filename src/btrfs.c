@@ -1877,6 +1877,11 @@ void mark_fcb_dirty(_In_ fcb* fcb) {
 }
 
 void mark_fileref_dirty(_In_ file_ref* fileref) {
+    // The name has gone, and a commit has written that already: there's nothing left to write, nor the name to do it with.
+    // (Somebody who still has the file open has changed what it is.)
+    if (fileref->deleted && !fileref->dc && !fileref->oldutf8.Buffer)
+        return;
+
     if (!fileref->dirty) {
         ExAcquireResourceExclusiveLite(&fileref->fcb->Vcb->dirty_filerefs_lock, true);
 
