@@ -2812,7 +2812,10 @@ void retire_dir_child(_In_ file_ref* fileref) {
     ExReleaseResourceLite(&fileref->fcb->Vcb->name_lock);
 }
 
-NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject, _In_ bool make_orphan, _In_opt_ PIRP Irp, _In_ LIST_ENTRY* rollback) {
+/* Deletes a name, and with the last one the file, unless somebody has it open or mapped: then it's an orphan, which the last
+ * cleanup deletes (or free_mapped_orphans). Whether somebody has is only certain here, with the fcb's lock, which cleanup has
+ * while it counts: a caller that had looked before could leave the file to a handle that was closed meanwhile. */
+NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject, _In_opt_ PIRP Irp, _In_ LIST_ENTRY* rollback) {
     LARGE_INTEGER time;
     struct btrfs_timespec now;
     NTSTATUS Status;
@@ -2846,7 +2849,7 @@ NTSTATUS delete_fileref(_In_ file_ref* fileref, _In_opt_ PFILE_OBJECT FileObject
             fileref->fcb->inode_item_changed = true;
 
             // (somebody may still have the file open by another name, also by one that has been deleted)
-            if (fileref->fcb->inode_item.nlink > 1 || make_orphan || fileref->fcb->open_count > 0) {
+            if (fileref->fcb->inode_item.nlink > 1 || fileref->fcb->open_count > 0 || keep_while_mapped(fileref->fcb)) {
                 fileref->fcb->inode_item.nlink--;
                 fileref->fcb->inode_item.transid = fileref->fcb->Vcb->superblock.generation;
                 fileref->fcb->inode_item.sequence++;
@@ -3119,9 +3122,7 @@ static NTSTATUS __stdcall drv_cleanup(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIR
                                     send_notification_fileref(fileref, fcb->type == BTRFS_FT_DIR ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED, NULL);
                             }
 
-                            Status = delete_fileref(fileref, FileObject, (oc > 0 && fileref->posix_delete) ||
-                                                    (fileref->fcb->inode_item.nlink <= 1 && keep_while_mapped(fileref->fcb)),
-                                                    Irp, &rollback);
+                            Status = delete_fileref(fileref, FileObject, Irp, &rollback);
                         }
 
                         if (!NT_SUCCESS(Status)) {

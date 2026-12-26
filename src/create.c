@@ -3938,7 +3938,7 @@ static NTSTATUS open_file3(device_extension* Vcb, PIRP Irp, ACCESS_MASK granted_
                     if (dc->fileref) {
                         queue_notification_fcb(fileref, FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_ACTION_REMOVED_STREAM, &dc->name);
 
-                        Status = delete_fileref(dc->fileref, NULL, false, NULL, rollback);
+                        Status = delete_fileref(dc->fileref, NULL, NULL, rollback);
 
                         if (fr2)
                             free_fileref(fr2); // (it's reaped later)
@@ -5251,7 +5251,7 @@ static void delete_abandoned(device_extension* Vcb, file_ref* fileref, PIRP Irp)
         else
             send_notification_fileref(fileref, fcb->type == BTRFS_FT_DIR ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED, NULL);
 
-        Status = delete_fileref(fileref, NULL, fcb->inode_item.nlink <= 1 && keep_while_mapped(fcb), Irp, &rollback);
+        Status = delete_fileref(fileref, NULL, Irp, &rollback);
         if (NT_SUCCESS(Status))
             clear_rollback(&rollback);
         else {
