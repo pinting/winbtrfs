@@ -5169,9 +5169,7 @@ static NTSTATUS fill_in_hard_link_information(FILE_LINKS_INFORMATION* fli, file_
                     if (!deleted) {
                         TRACE("fn = %.*S (found = %u)\n", (int)(fn->Length / sizeof(WCHAR)), fn->Buffer, found);
 
-                        if (feli)
-                            bytes_needed = (LONG)sector_align(bytes_needed, 8);
-
+                        bytes_needed = (LONG)sector_align(bytes_needed, 8); // (also if the ones before didn't fit)
                         bytes_needed += sizeof(FILE_LINK_ENTRY_INFORMATION) + fn->Length - sizeof(WCHAR);
 
                         if (bytes_needed > *length)
