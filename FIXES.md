@@ -223,6 +223,8 @@ image after the test.
 | `b4f4781d` | When memory ran out while btrfs receive set a file's ACL, the next access to that file crashed Windows. | The old security descriptor was freed before the new one was made. | Code review |
 | `5555cb6e` | A few failed mounts of a Btrfs volume on a plain disk crashed Windows (bugcheck 0x18). | Since `6d83bb91` a failed mount always gave back a reference to the VPB. IoCreateStreamFileObject takes one only if the device it's given has a VPB. | F24 (Driver Verifier's low resources simulation) |
 | `6e497e47` | Windows crashed (bugcheck 0xA0, INTERNAL_POWER_ERROR) at each restart with a mounted Btrfs volume. | At a shutdown the driver deleted its devices as if it were unloaded, but Windows sends power requests to all devices after that. They stay now. | F7 (restart with mounted volumes) |
+| `0b528a24` | Any user could crash Windows (bugcheck 0x3B): open a file that has two names, delete the one it was opened by, and link it over the other one. | The other name was deleted first, though it was the same file's. That left the file without any name, and the first one's directory entry, which was gone, was read for the list of names. | F45 (random requests of a standard user), F37 |
+| `467f4d0b` | Any user could crash Windows (bugcheck 0x3B) by a write to a symlink that had been deleted while it was open. | The write makes a file of the symlink, which marked its directory entry as changed. The next commit deleted the entry a second time, by a name that was freed after the first. | Code review, F37 |
 
 ## Wrong results
 
@@ -327,3 +329,5 @@ image after the test.
 | `28a0c107` | A program that had opened a file for writing its data only couldn't make it sparse, nor remove its reparse point. | The right to write attributes was asked for, where NTFS takes either. | F14 (sparse files, reparse points), F37 |
 | `f8e4d08a` | The names of a file with several hard links couldn't be listed at times. | The gaps between the entries were left out of the size that the driver asked for, if not even the first name fitted. | F14 (HardLinkInformationTest), F37 |
 | `6e041d55` | WSL and others that ask what they may do with a file were told what the handle was opened for. | The handle's access was given as the effective one. | F14 (StatInformationTest), F37 |
+| `00260256` | The size of a file that was deleted while it's open couldn't be set. Programs make temporary files that way. | Setting the size looked at whether the name was gone, not at whether the file was. | F37 |
+| `76b762be` | Programs that open files by their short IDs through a handle of the volume, as on NTFS, couldn't. | The ID says which subvolume it is of, but the folder's handle was asked. | Code review, F37 |
