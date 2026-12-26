@@ -722,7 +722,7 @@ NTSTATUS delete_reparse_point(PIRP Irp) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (Irp->RequestorMode == UserMode && !(ccb->access & FILE_WRITE_ATTRIBUTES)) {
+    if (Irp->RequestorMode == UserMode && !(ccb->access & (FILE_WRITE_ATTRIBUTES | FILE_WRITE_DATA))) {
         WARN("insufficient privileges\n");
         return STATUS_ACCESS_DENIED;
     }
