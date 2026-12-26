@@ -5405,6 +5405,27 @@ static NTSTATUS fill_in_file_id_information(FILE_ID_INFORMATION* fii, fcb* fcb, 
     return STATUS_SUCCESS;
 }
 
+// What the caller may do with the file, whatever they have opened it for.
+static ACCESS_MASK get_effective_access(fcb* fcb, ccb* ccb) {
+    SECURITY_SUBJECT_CONTEXT subjcont;
+    ACCESS_MASK granted = 0;
+    NTSTATUS Status;
+
+    if (fcb == fcb->Vcb->dummy_fcb)
+        return ccb->access;
+
+    SeCaptureSubjectContext(&subjcont);
+    SeLockSubjectContext(&subjcont);
+
+    if (!check_file_access(fcb, NULL, &subjcont, MAXIMUM_ALLOWED, 0, UserMode, &granted, &Status))
+        granted = 0;
+
+    SeUnlockSubjectContext(&subjcont);
+    SeReleaseSubjectContext(&subjcont);
+
+    return granted;
+}
+
 static NTSTATUS fill_in_file_stat_information(FILE_STAT_INFORMATION* fsi, fcb* fcb, ccb* ccb, LONG* length) {
     struct btrfs_inode_item* ii;
 
@@ -5457,7 +5478,7 @@ static NTSTATUS fill_in_file_stat_information(FILE_STAT_INFORMATION* fsi, fcb* f
 
     fsi->NumberOfLinks = fcb->inode_item.nlink;
 
-    fsi->EffectiveAccess = ccb->access;
+    fsi->EffectiveAccess = get_effective_access(fcb, ccb);
 
     *length -= sizeof(FILE_STAT_INFORMATION);
 
@@ -5516,7 +5537,7 @@ static NTSTATUS fill_in_file_stat_lx_information(FILE_STAT_LX_INFORMATION* fsli,
 
     fsli->NumberOfLinks = fcb->inode_item.nlink;
 
-    fsli->EffectiveAccess = ccb->access;
+    fsli->EffectiveAccess = get_effective_access(fcb, ccb);
     fsli->LxFlags = LX_FILE_METADATA_HAS_UID | LX_FILE_METADATA_HAS_GID | LX_FILE_METADATA_HAS_MODE | LX_FILE_METADATA_HAS_DEVICE_ID;
 
     if (fcb->case_sensitive)
