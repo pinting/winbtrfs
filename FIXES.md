@@ -235,6 +235,8 @@ image after the test.
 | `bad1cb7a` | Bugcheck 0x3B when threads listed a folder through the same handle (one for asynchronous I/O). | Each could replace the handle's search pattern: two freed the same one. A mutex of the handle guards it. | F39 |
 | `4e34efa6` | On a busy computer the end of a send could hang for good, also the program that read it. | Whoever asked for more after the last piece waited with the lock held that the sending thread needed to end. | B17 |
 | `49accbc7` | Reading the user and group mappings could go on forever if their registry key was deleted meanwhile. | The loops only ended when there were no more entries, not after other errors. | Code review |
+| `7f562f14` | The volume could hang after a commit that had run out of memory. | The lock of the chunks stayed taken when the free space lists couldn't be merged. | Code review |
+| `852487f2` | A TRIM could stop Windows (bugcheck 0xA or 0xD1) with drivers that read its ranges at DISPATCH_LEVEL. | The ranges were in paged memory. | Code review |
 
 ## Wrong results
 
